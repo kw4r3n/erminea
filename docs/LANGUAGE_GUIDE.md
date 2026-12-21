@@ -113,7 +113,10 @@ erminea canon-sexp spec/my_module.spec.ermn
 
 ## 5. Bounded Imperative Procedures `(proc ...)`
 
-Procedures inside `(single_owner ...)` compile to `static inline` C11 functions `<spec>_proc_<name>(...)` only after Bitwuzla proves every safety and postcondition obligation (`UNSAT`).
+Procedures inside `(single_owner ...)` compile to two `static inline` C11 functions only after Bitwuzla proves every safety and postcondition obligation (`UNSAT`):
+
+- `<spec>_req_<name>(...)` -> `bool`: Pure, non-aborting precondition predicate over `uint32_t` lengths and `const` pointers (omits `(out ...)` parameters; rejects `NULL` non-empty slices and evaluates `(requires ...)` cleanly so C11 host boundaries never duplicate magic-number bounds).
+- `<spec>_proc_<name>(...)` -> `<ret_c>`: Formally proved zero-overhead kernel (asserts `<spec>_req_<name>(...)` in debug builds).
 
 ### 5.1 Parameters, Return Types & Contracts
 
@@ -208,16 +211,23 @@ Erminea intentionally excludes **heap-allocated strings/collections**, **general
 Keep memory allocation in a 15-line C11 helper while proving all cursor arithmetic, escaping, and NUL-termination inside a stateless `.ermn` procedure:
 
 ```c
-/* Companion C11 wrapper around a stateless `.ermn` serializer (`#define MY_CODEC_STATELESS 1`) */
-static bool my_codec_format_growable(const uint8_t *raw, uint32_t raw_len, char **buf, uint32_t *cap) {
+/* Companion C11 wrapper using `host/c/erminea_glue.h` + generated `<spec>_req_<proc>` (`#define MY_CODEC_STATELESS 1`) */
+#include "erminea_glue.h"
+
+static bool my_codec_format_growable(const void *raw, size_t raw_len, char **buf, uint32_t *cap) {
+    uint32_t n32 = 0u;
+    const uint8_t *raw_u8 = erminea_u8_slice(raw, raw_len);
+    if (!erminea_u32_slice_len(raw, raw_len, &n32) ||
+        !my_codec_req_encode_bounded(raw_u8, n32, (const uint8_t *)(*buf), *cap)) return false;
     uint32_t out_len = 0u, needed = 0u;
-    uint8_t status = my_codec_proc_encode_bounded(raw, raw_len, (uint8_t *)(*buf), *cap, &out_len, &needed);
+    uint8_t status = my_codec_proc_encode_bounded(raw_u8, n32, (uint8_t *)(*buf), *cap, &out_len, &needed);
     if (status == MY_CODEC_STATUS_NEED_GROW) {
-        char * grown = (char *)realloc(*buf, (size_t)needed);
+        char *grown = (char *)realloc(*buf, (size_t)needed);
         if (!grown) return false;
         *buf = grown;
         *cap = needed;
-        status = my_codec_proc_encode_bounded(raw, raw_len, (uint8_t *)(*buf), *cap, &out_len, &needed);
+        if (!my_codec_req_encode_bounded(raw_u8, n32, (const uint8_t *)(*buf), *cap)) return false;
+        status = my_codec_proc_encode_bounded(raw_u8, n32, (uint8_t *)(*buf), *cap, &out_len, &needed);
     }
     return status == MY_CODEC_STATUS_OK;
 }

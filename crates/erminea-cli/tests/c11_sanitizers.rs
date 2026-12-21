@@ -1040,19 +1040,37 @@ fn stateless_host_spec_c11_codegen_without_schedule_passes_ubsan_and_strict_prot
     let j = parse_json(&String::from_utf8_lossy(&emit.stdout)).expect("parse json");
     assert_eq!(j.get("layout").and_then(JsonValue::as_str), Some("stateless"));
 
+    let glue_inc = repo_root().join("host/c");
     let c_harness = tmp.path().join("harness.c");
     fs::write(
         &c_harness,
         r#"
 #include <assert.h>
+#include "erminea_glue.h"
 #include "pure_codec.h"
 
 int main(void) {
     assert(PURE_CODEC_STATELESS == 1);
+    assert(pure_codec_req_magic_tag());
     assert(pure_codec_proc_magic_tag() == 0xA5u);
-    const uint8_t pkt[3] = { 0xA5u, 0x12u, 0x34u };
+
+    /* Generated `<prefix>_req_<name>` + external `erminea_glue.h` boundary checks */
+    uint32_t n32 = 0u;
+    assert(erminea_u32_slice_len(NULL, 0u, &n32) && n32 == 0u);
+    assert(pure_codec_req_parse_tagged_u16_be(erminea_u8_slice(NULL, 0u), n32));
+    assert(!erminea_u32_slice_len(NULL, 3u, &n32));
+    assert(!pure_codec_req_parse_tagged_u16_be(NULL, 3u));
+    assert(!pure_codec_req_parse_tagged_u16_be(erminea_u8_slice("x", 1u), 5000u));
+    if (sizeof(size_t) > 4u) {
+        const size_t huge = ((size_t)UINT32_MAX) + 5u;
+        assert(!erminea_u32_slice_len("x", huge, &n32));
+    }
+
+    const char pkt[3] = { (char)0xA5, (char)0x12, (char)0x34 };
     uint16_t val = 0u;
-    if (!pure_codec_proc_parse_tagged_u16_be(pkt, 3u, &val)) return 1;
+    if (!erminea_u32_slice_len(pkt, sizeof(pkt), &n32) ||
+        !pure_codec_req_parse_tagged_u16_be(erminea_u8_slice(pkt, sizeof(pkt)), n32)) return 1;
+    if (!pure_codec_proc_parse_tagged_u16_be(erminea_u8_slice(pkt, sizeof(pkt)), n32, &val)) return 1;
     if (val != 0x1234u) return 2;
     const uint8_t bad[2] = { 0xA5u, 0x00u };
     if (pure_codec_proc_parse_tagged_u16_be(bad, 2u, &val) != 0u || val != 0u) return 3;
@@ -1075,6 +1093,8 @@ int main(void) {
             "-fno-sanitize-recover=all",
             "-I",
         ])
+        .arg(&glue_inc)
+        .arg("-I")
         .arg(tmp.path())
         .arg(&c_harness)
         .arg("-o")

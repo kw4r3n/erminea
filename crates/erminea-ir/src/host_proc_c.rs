@@ -1064,18 +1064,166 @@ pub fn emit_host_procs_c11(
     let mut seq = 0usize;
 
     for pr in &so.procs {
+        let touched_fts = proc_touched_foreign_tables(spec, pr);
+        let touches_tbl_cols = has_tbl && (!pr.reads.is_empty() || !pr.writes.is_empty());
+
+        // 1. Emit pure specification precondition predicate `<prefix>_req_<name>(...)`
+        //    (excludes `(out ...)` write-only parameters; all table/slice inputs are `const`).
+        let mut req_sig_params = Vec::new();
+        let mut req_call_args = Vec::new();
+        if has_tbl {
+            req_sig_params.push(format!("const {tname} *_t"));
+            req_call_args.push("_t".to_string());
+        }
+        for (ft, _) in &touched_fts {
+            req_sig_params.push(format!("const {} *_fk_tbl_{}", ft.name, ft.name));
+            req_call_args.push(format!("_fk_tbl_{}", ft.name));
+        }
+        for p in &pr.params {
+            match &p.ty {
+                ProcParamTy::Scalar(s) => {
+                    req_sig_params.push(format!("{} _v_{}", s.c_type(), p.name));
+                    req_call_args.push(format!("_v_{}", p.name));
+                }
+                ProcParamTy::OutScalar(_) => {}
+                ProcParamTy::Slice { elem, .. } | ProcParamTy::MutSlice { elem, .. } => {
+                    req_sig_params.push(format!("const {} *_v_{}", elem.c_type(), p.name));
+                    req_call_args.push(format!("_v_{}", p.name));
+                }
+            }
+        }
+        let req_sig_str = if req_sig_params.is_empty() {
+            "void".to_string()
+        } else {
+            req_sig_params.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "static inline bool {prefix}_req_{}({req_sig_str}) {{",
+            pr.name,
+        );
+        if has_tbl {
+            out.push_str("    (void)_t;\n");
+        }
+        for (ft, _) in &touched_fts {
+            let _ = writeln!(out, "    (void)_fk_tbl_{};", ft.name);
+        }
+        for p in &pr.params {
+            if !matches!(p.ty, ProcParamTy::OutScalar(_)) {
+                let _ = writeln!(out, "    (void)_v_{};", p.name);
+            }
+        }
+        if touches_tbl_cols {
+            out.push_str("    if (_t == NULL) return false;\n");
+        }
+        for (ft, _) in &touched_fts {
+            let _ = writeln!(out, "    if (_fk_tbl_{} == NULL) return false;", ft.name);
+        }
+        for p in &pr.params {
+            if let ProcParamTy::Slice { elem, len_param }
+            | ProcParamTy::MutSlice { elem, len_param } = &p.ty
+            {
+                let pnm = &p.name;
+                let _ = writeln!(
+                    out,
+                    "    if (_v_{len_param} > 0u && _v_{pnm} == NULL) return false;"
+                );
+                if pr.requires.is_some() {
+                    let cty = elem.c_type();
+                    let _ = writeln!(
+                        out,
+                        "    static const {cty} _ermn_empty_{pnm} = ({cty})0;\n    if (_v_{pnm} == NULL) _v_{pnm} = &_ermn_empty_{pnm};"
+                    );
+                }
+            }
+        }
+        if let Some(req) = &pr.requires {
+            if has_tbl {
+                if tbl.dynamic_cap {
+                    out.push_str("    const uint32_t _v_table_cap = _t ? _t->cap : 0u;\n");
+                } else {
+                    let _ = writeln!(out, "    const uint32_t _v_table_cap = {}u;", tbl.cap);
+                }
+                out.push_str("    (void)_v_table_cap;\n");
+            }
+            if touches_tbl_cols {
+                match mode {
+                    HostLayoutMode::Aos => {
+                        let _ = writeln!(
+                            out,
+                            "    const {tname}_AosRow *_rows = _t->_priv_rows;\n    (void)_rows;"
+                        );
+                    }
+                    HostLayoutMode::Soa => {
+                        for col_nm in pr.writes.iter().chain(pr.reads.iter()) {
+                            let fd = tbl.find_field(col_nm).unwrap();
+                            if let HostFieldTy::Scalar(s) = fd.ty {
+                                let _ = writeln!(
+                                    out,
+                                    "    const {} *_col_{col_nm} = _t->_priv_col_{col_nm};\n    (void)_col_{col_nm};",
+                                    s.c_type()
+                                );
+                            }
+                        }
+                    }
+                    HostLayoutMode::Groups(gs) => {
+                        for g in gs {
+                            let touched = g
+                                .fields
+                                .iter()
+                                .any(|f| pr.writes.contains(f) || pr.reads.contains(f));
+                            if !touched {
+                                continue;
+                            }
+                            if g.fields.len() == 1 {
+                                let fnm = &g.fields[0];
+                                let fd = tbl.find_field(fnm).unwrap();
+                                if let HostFieldTy::Scalar(s) = fd.ty {
+                                    let _ = writeln!(
+                                        out,
+                                        "    const {} *_col_{fnm} = _t->_priv_col_{fnm};\n    (void)_col_{fnm};",
+                                        s.c_type()
+                                    );
+                                }
+                            } else {
+                                let gnm = &g.name;
+                                let _ = writeln!(
+                                    out,
+                                    "    const {tname}_Grp_{gnm} *_grp_{gnm} = _t->_priv_grp_{gnm};\n    (void)_grp_{gnm};"
+                                );
+                            }
+                        }
+                    }
+                    HostLayoutMode::AoSoA8Interleaved => unreachable!(),
+                }
+            }
+            for (ft_nm, fld_nm) in pr.fk_writes.iter().chain(pr.fk_reads.iter()) {
+                let ft = spec.find_foreign_table(ft_nm).unwrap();
+                let ff = ft.find_field(fld_nm).unwrap();
+                let _ = writeln!(
+                    out,
+                    "    const {} *_fk_{ft_nm}_{fld_nm} = _fk_tbl_{ft_nm}->_priv_col_{fld_nm};\n    (void)_fk_{ft_nm}_{fld_nm};",
+                    ff.ty.c_type()
+                );
+            }
+            let req_raw = emit_proc_expr_c(spec, req, mode);
+            let req_c = strip_outer_parens(&req_raw);
+            let _ = writeln!(out, "    return {req_c};");
+        } else {
+            out.push_str("    return true;\n");
+        }
+        out.push_str("}\n\n");
+
+        // 2. Emit formally proved kernel `<prefix>_proc_<name>(...)`.
         let mut sig_params = Vec::new();
         if has_tbl {
             let tbl_qual = if pr.writes.is_empty() { "const " } else { "" };
             sig_params.push(format!("{tbl_qual}{tname} *_t"));
         }
-
-        let touched_fts = proc_touched_foreign_tables(spec, pr);
         for (ft, is_w) in &touched_fts {
             let fqual = if *is_w { "" } else { "const " };
             sig_params.push(format!("{fqual}{} *_fk_tbl_{}", ft.name, ft.name));
         }
-
         for p in &pr.params {
             match &p.ty {
                 ProcParamTy::Scalar(s) => {
@@ -1220,11 +1368,12 @@ pub fn emit_host_procs_c11(
             );
         }
 
-        if let Some(req) = &pr.requires {
-            let req_raw = emit_proc_expr_c(spec, req, mode);
-            let req_c = strip_outer_parens(&req_raw);
-            let _ = writeln!(out, "    assert({req_c});");
-        }
+        let _ = writeln!(
+            out,
+            "    assert({prefix}_req_{}({}));",
+            pr.name,
+            req_call_args.join(", ")
+        );
 
         let ps_opt = sched.find_proc_schedule(&pr.name);
         if matches!(ps_opt.map(|p| p.vectorize), Some(ProcVectorizeMode::Force)) {
