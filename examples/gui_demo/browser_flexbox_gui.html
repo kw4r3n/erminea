@@ -1,0 +1,1102 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Erminea Zero-Readback WebGPU GUI — 65,536 Proved FlexBox Cards</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #070b12;
+      color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      padding: 10px 16px;
+      background: #0f1624;
+      border-bottom: 1px solid #1e293b;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand { display: flex; flex-direction: column; gap: 2px; }
+    .brand h1 { margin: 0; font-size: 0.98rem; color: #38bdf8; }
+    .brand .sub { font-size: 0.73rem; color: #94a3b8; }
+    .controls { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+    button, select {
+      background: #1e293b;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font: inherit;
+      font-size: 0.78rem;
+      cursor: pointer;
+    }
+    button.primary { background: #0284c7; border-color: #38bdf8; font-weight: 600; }
+    button.danger { background: #7f1d1d; border-color: #ef4444; }
+    button:hover, select:hover { filter: brightness(1.12); }
+    .hud {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(125px, 1fr));
+      gap: 8px;
+      padding: 8px 16px;
+      background: #0b101b;
+      border-bottom: 1px solid #1e293b;
+    }
+    .metric {
+      background: #121a2a;
+      border: 1px solid #1e293b;
+      border-radius: 6px;
+      padding: 7px 10px;
+    }
+    .metric .k { font-size: 0.68rem; color: #94a3b8; }
+    .metric .v { font-size: 0.9rem; font-weight: 700; color: #34d399; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .viewport {
+      position: relative;
+      flex: 1;
+      width: 100%;
+      overflow: hidden;
+      cursor: crosshair;
+    }
+    canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .hint {
+      position: absolute;
+      left: 14px;
+      bottom: 12px;
+      background: rgba(15, 22, 36, 0.88);
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 7px 11px;
+      font-size: 0.73rem;
+      color: #cbd5e1;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Erminea Zero-Readback WebGPU GUI + Bitwuzla QF_ABVFP Proved Actions</h1>
+      <div class="sub">Data-Parallel WGSL Kernel (0 B Readback) + Proved O(1) 4-Byte Surgical VRAM Actions (select / toggle_pin / delete / restore)</div>
+    </div>
+    <div class="controls">
+      <label>Pipeline:
+        <select id="selMode">
+          <option value="zero_readback" selected>WebGPU Zero-Readback (0 B D2H)</option>
+          <option value="webgpu_readback">WebGPU + mapAsync &rarr; Canvas2D</option>
+          <option value="wasm_canvas2d">Wasm SIMD128 &rarr; Canvas2D</option>
+        </select>
+      </label>
+      <label>Boxes:
+        <select id="selCount">
+          <option value="1024">1,024</option>
+          <option value="4096">4,096</option>
+          <option value="16384" selected>16,384</option>
+          <option value="65536">65,536</option>
+        </select>
+      </label>
+      <label>Brush:
+        <select id="selTool">
+          <option value="0" selected>Flex Lens</option>
+          <option value="1">Pinch</option>
+          <option value="2">Ripple</option>
+        </select>
+      </label>
+      <button id="btnPin" title="Shortcut: P or Right-Click">Pin/Unpin (P)</button>
+      <button id="btnDelete" class="danger" title="Shortcut: Delete / Backspace">Delete (Del)</button>
+      <button id="btnRestore" title="Shortcut: R">Restore (R)</button>
+      <button id="btnFit">Fit</button>
+      <button id="btnReset" class="primary">Reset</button>
+    </div>
+  </header>
+
+  <div class="hud">
+    <div class="metric"><div class="k">Pipeline / Adapter</div><div class="v" id="stPipe">Initializing...</div></div>
+    <div class="metric"><div class="k">FPS / Frame Interval</div><div class="v" id="stFps">-- FPS</div></div>
+    <div class="metric"><div class="k">CPU Encode / Draw</div><div class="v" id="stCpu">-- ms</div></div>
+    <div class="metric"><div class="k">GPU Compute + Render</div><div class="v" id="stGpu">-- us</div></div>
+    <div class="metric"><div class="k">D2H Readback</div><div class="v" id="stBytes">0 B / frame</div></div>
+    <div class="metric"><div class="k">Proved Selection / Action Status</div><div class="v" id="stAct">None selected</div></div>
+  </div>
+
+  <div class="viewport" id="viewport">
+    <canvas id="gpuCanvas"></canvas>
+    <canvas id="cpuCanvas" style="display:none"></canvas>
+    <div class="hint">
+      Click Card: Select (White Border) &nbsp;|&nbsp; Right-Click or [P]: Toggle Pin (Gold) &nbsp;|&nbsp; [Del/Backspace]: Delete Selected (Blocked if PINNED!) &nbsp;|&nbsp; [R]: Restore &nbsp;|&nbsp; Drag: Flex Sculpt &nbsp;|&nbsp; Shift+Drag / Wheel: Pan &amp; Zoom
+    </div>
+  </div>
+
+  <script>
+    if (location.search.includes("autorun_bench=1")) {
+      window.addEventListener("error", (e) => {
+        fetch("/report", { method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify({ ok: false, stage: "window.error", error: String(e.error && e.error.stack ? e.error.stack : e.message) }) });
+      });
+      window.addEventListener("unhandledrejection", (e) => {
+        fetch("/report", { method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify({ ok: false, stage: "unhandledrejection", error: String(e.reason && e.reason.stack ? e.reason.stack : e.reason) }) });
+      });
+    }
+  </script>
+  <script type="module">
+    import {
+      UiFlexBoxLayoutBrowserAuto,
+      ACTION_NAMES,
+      TILE_STEPS,
+    } from "./ui_flex_box_layout_webgpu.mjs";
+
+    const CELL_W = 460.0;
+    const CELL_H = 290.0;
+
+    const SLACK_FIELD_WGSL = /* wgsl */`
+      struct UiUniforms {
+        capacity: u32,
+        grid_cols: u32,
+        tool_mode: u32,
+        mouse_down: u32,
+        cell_w: f32,
+        cell_h: f32,
+        mouse_wx: f32,
+        mouse_wy: f32,
+        brush_radius: f32,
+        time_sec: f32,
+        canvas_w: f32,
+        canvas_h: f32,
+        pan_x: f32,
+        pan_y: f32,
+        zoom: f32,
+        reduce_step_idx: u32,
+        has_selection: u32,
+        selected_id: u32,
+        _pad0: u32,
+        _pad1: u32,
+      };
+
+      @group(0) @binding(0) var<storage, read> min_w: array<f32>;
+      @group(0) @binding(1) var<storage, read> max_w: array<f32>;
+      @group(0) @binding(2) var<storage, read> computed_w: array<f32>;
+      @group(0) @binding(3) var<storage, read_write> parent_slack: array<f32>;
+      @group(0) @binding(4) var<uniform> ui: UiUniforms;
+
+      @compute @workgroup_size(64, 1, 1)
+      fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
+        let i: u32 = gid3.x;
+        if (i >= ui.capacity) { return; }
+
+        let col: u32 = i % ui.grid_cols;
+        let row: u32 = i / ui.grid_cols;
+        let cx: f32 = (f32(col) + 0.5) * ui.cell_w;
+        let cy: f32 = (f32(row) + 0.5) * ui.cell_h;
+
+        let dx: f32 = cx - ui.mouse_wx;
+        let dy: f32 = cy - ui.mouse_wy;
+        let dist: f32 = sqrt(dx * dx + dy * dy);
+        let influence: f32 = 1.0 - smoothstep(0.0, ui.brush_radius, dist);
+
+        let lo: f32 = min_w[i];
+        let hi: f32 = max_w[i];
+        let cur: f32 = computed_w[i];
+        let rest: f32 = mix(lo, hi, 0.24);
+        let boost: f32 = select(0.78, 1.0, ui.mouse_down != 0u);
+
+        var goal_w: f32 = rest;
+        if (ui.tool_mode == 0u) {
+          goal_w = mix(rest, hi, influence * boost);
+        } else if (ui.tool_mode == 1u) {
+          goal_w = mix(rest, lo, influence * boost);
+        } else {
+          let wave: f32 = 0.5 + 0.5 * sin(dist * 0.0035 - ui.time_sec * 8.0);
+          goal_w = mix(rest, mix(lo, hi, wave), influence);
+        }
+
+        parent_slack[i] = clamp((goal_w - cur) * 0.0022, -3.2, 5.2);
+      }
+    `;
+
+    const CARD_RENDER_WGSL = /* wgsl */`
+      struct UiUniforms {
+        capacity: u32,
+        grid_cols: u32,
+        tool_mode: u32,
+        mouse_down: u32,
+        cell_w: f32,
+        cell_h: f32,
+        mouse_wx: f32,
+        mouse_wy: f32,
+        brush_radius: f32,
+        time_sec: f32,
+        canvas_w: f32,
+        canvas_h: f32,
+        pan_x: f32,
+        pan_y: f32,
+        zoom: f32,
+        reduce_step_idx: u32,
+        has_selection: u32,
+        selected_id: u32,
+        _pad0: u32,
+        _pad1: u32,
+      };
+
+      @group(0) @binding(0) var<storage, read> style_flags: array<u32>;
+      @group(0) @binding(1) var<storage, read> min_w: array<f32>;
+      @group(0) @binding(2) var<storage, read> max_w: array<f32>;
+      @group(0) @binding(3) var<storage, read> computed_w: array<f32>;
+      @group(0) @binding(4) var<storage, read> computed_h: array<f32>;
+      @group(0) @binding(5) var<storage, read> final_out: array<f32>;
+      @group(0) @binding(6) var<uniform> ui: UiUniforms;
+
+      struct VsOut {
+        @builtin(position) pos: vec4<f32>,
+        @location(0) local_px: vec2<f32>,
+        @location(1) half_ext: vec2<f32>,
+        @location(2) ratio: f32,
+        @location(3) is_pinned: f32,
+        @location(4) is_min_hit: f32,
+        @location(5) is_selected: f32,
+      };
+
+      @vertex
+      fn vs_main(
+        @builtin(vertex_index) vid: u32,
+        @builtin(instance_index) iid: u32,
+      ) -> VsOut {
+        var out: VsOut;
+        let flags: u32 = style_flags[iid];
+        if ((flags & 1u) == 0u) {
+          out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+          return out;
+        }
+
+        var quad = array<vec2<f32>, 6>(
+          vec2<f32>(-0.5, -0.5),
+          vec2<f32>( 0.5, -0.5),
+          vec2<f32>( 0.5,  0.5),
+          vec2<f32>(-0.5, -0.5),
+          vec2<f32>( 0.5,  0.5),
+          vec2<f32>(-0.5,  0.5),
+        );
+        let q: vec2<f32> = quad[vid];
+
+        let col: u32 = iid % ui.grid_cols;
+        let row: u32 = iid / ui.grid_cols;
+        let cx: f32 = (f32(col) + 0.5) * ui.cell_w;
+        let cy: f32 = (f32(row) + 0.5) * ui.cell_h;
+
+        let w: f32 = computed_w[iid];
+        let h: f32 = computed_h[iid];
+        let wx: f32 = cx + q.x * w;
+        let wy: f32 = cy + q.y * h;
+
+        let sx: f32 = (wx - ui.pan_x) * ui.zoom + ui.canvas_w * 0.5;
+        let sy: f32 = (wy - ui.pan_y) * ui.zoom + ui.canvas_h * 0.5;
+
+        let ndc_x: f32 = (sx / ui.canvas_w) * 2.0 - 1.0;
+        let ndc_y: f32 = 1.0 - (sy / ui.canvas_h) * 2.0;
+
+        let lo: f32 = min_w[iid];
+        let hi: f32 = max_w[iid];
+        let global_min: f32 = final_out[ui.reduce_step_idx];
+
+        out.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+        out.local_px = q * vec2<f32>(w, h);
+        out.half_ext = 0.5 * vec2<f32>(w, h);
+        out.ratio = clamp((w - lo) / max(1.0, hi - lo), 0.0, 1.0);
+        out.is_pinned = select(0.0, 1.0, (flags & 2u) != 0u);
+        out.is_min_hit = select(0.0, 1.0, ((flags & 5u) == 5u) && (abs(w - global_min) < 0.4));
+        out.is_selected = select(0.0, 1.0, (ui.has_selection == 1u) && (iid == ui.selected_id));
+        return out;
+      }
+
+      @fragment
+      fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
+        let radius: f32 = min(14.0, min(vin.half_ext.x, vin.half_ext.y) * 0.35);
+        let q: vec2<f32> = abs(vin.local_px) - (vin.half_ext - vec2<f32>(radius));
+        let sdf: f32 = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+        if (sdf > 0.5) {
+          discard;
+        }
+
+        let cold = vec3<f32>(0.11, 0.17, 0.28);
+        let mid  = vec3<f32>(0.05, 0.46, 0.78);
+        let hot  = vec3<f32>(0.18, 0.84, 0.62);
+        var body: vec3<f32> = select(
+          mix(cold, mid, vin.ratio * 2.0),
+          mix(mid, hot, (vin.ratio - 0.5) * 2.0),
+          vin.ratio > 0.5
+        );
+
+        if (vin.local_px.y < -vin.half_ext.y + 24.0) {
+          body = body * 1.28 + vec3<f32>(0.04, 0.05, 0.07);
+        }
+        if (vin.is_selected > 0.5) {
+          body = body * 1.25 + vec3<f32>(0.08, 0.10, 0.16);
+        }
+
+        var border_col = vec3<f32>(0.24, 0.36, 0.52);
+        var border_w: f32 = 3.2;
+        if (vin.is_pinned > 0.5) {
+          border_col = vec3<f32>(0.96, 0.68, 0.18);
+          border_w = 5.5;
+        }
+        if (vin.is_min_hit > 0.5) {
+          border_col = vec3<f32>(0.45, 0.96, 1.0);
+          border_w = 6.5;
+        }
+        if (vin.is_selected > 0.5) {
+          border_col = vec3<f32>(1.0, 1.0, 1.0);
+          border_w = 9.0;
+        }
+
+        let edge_t: f32 = smoothstep(-border_w, -0.5, sdf);
+        let rgb: vec3<f32> = mix(body, border_col, edge_t);
+        return vec4<f32>(rgb, 1.0);
+      }
+    `;
+
+    const flex = await UiFlexBoxLayoutBrowserAuto.create();
+    const viewport = document.getElementById("viewport");
+    const gpuCanvas = document.getElementById("gpuCanvas");
+    const cpuCanvas = document.getElementById("cpuCanvas");
+    const cpuCtx = cpuCanvas.getContext("2d");
+    const stActEl = document.getElementById("stAct");
+
+    let mode = flex.gpuReady ? "zero_readback" : "wasm_canvas2d";
+    if (!flex.gpuReady) {
+      document.getElementById("selMode").value = "wasm_canvas2d";
+      for (const v of ["zero_readback", "webgpu_readback"]) {
+        const opt = document.querySelector(`#selMode option[value="${v}"]`);
+        if (opt) opt.disabled = true;
+      }
+    }
+
+    let count = 16384;
+    let gridCols = Math.ceil(Math.sqrt(count * 1.6));
+    let gridRows = Math.ceil(count / gridCols);
+    let toolMode = 0;
+    let lastDeletedId = null;
+
+    let panX = (gridCols * CELL_W) * 0.5;
+    let panY = (gridRows * CELL_H) * 0.5;
+    let zoom = 0.12;
+    let mouseScreenX = 480;
+    let mouseScreenY = 300;
+    let mouseDown = false;
+    let isPanning = false;
+    let downScreenX = 0;
+    let downScreenY = 0;
+    let lastDragX = 0;
+    let lastDragY = 0;
+
+    let wasmArena = null;
+    let gpuContext = null;
+    let swapFormat = null;
+    let uiUniformBuf = null;
+    let slackPipeline = null;
+    let slackBindGroup = null;
+    let renderPipeline = null;
+    let renderBindGroup = null;
+    let guiQuerySet = null;
+    let guiQueryResolve = null;
+    let guiQueryRead = null;
+    let guiQueryPending = false;
+    let lastGpuTotalUs = null;
+    let offscreenBenchView = null;
+
+    function updateActionStatus(note = "") {
+      const st = flex.state;
+      if (note) {
+        stActEl.textContent = note;
+        return;
+      }
+      if (st.has_selection === 1) {
+        const id = st.selected_id;
+        const fl = wasmArena.columns.style_flags[id];
+        const pinTxt = (fl & 2) ? " [PINNED]" : "";
+        stActEl.textContent = `Card #${id}${pinTxt}`;
+      } else {
+        stActEl.textContent = "None selected";
+      }
+    }
+
+    function resizeCanvases() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(320, Math.floor(viewport.clientWidth * dpr));
+      const h = Math.max(240, Math.floor(viewport.clientHeight * dpr));
+      if (gpuCanvas.width !== w || gpuCanvas.height !== h) {
+        gpuCanvas.width = w;
+        gpuCanvas.height = h;
+        cpuCanvas.width = w;
+        cpuCanvas.height = h;
+      }
+    }
+    resizeCanvases();
+    window.addEventListener("resize", resizeCanvases);
+
+    function fitViewport() {
+      gridCols = Math.ceil(Math.sqrt(count * 1.6));
+      gridRows = Math.ceil(count / gridCols);
+      const worldW = gridCols * CELL_W;
+      const worldH = gridRows * CELL_H;
+      panX = worldW * 0.5;
+      panY = worldH * 0.5;
+      zoom = Math.min(gpuCanvas.width / worldW, gpuCanvas.height / worldH) * 0.92;
+    }
+
+    if (flex.gpuReady) {
+      const dev = flex.webgpu.device;
+      gpuContext = gpuCanvas.getContext("webgpu");
+      swapFormat = navigator.gpu.getPreferredCanvasFormat();
+      gpuContext.configure({
+        device: dev,
+        format: swapFormat,
+        alphaMode: "opaque",
+      });
+
+      uiUniformBuf = dev.createBuffer({
+        size: 80,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+
+      const slackMod = dev.createShaderModule({ code: SLACK_FIELD_WGSL });
+      slackPipeline = await dev.createComputePipelineAsync({
+        layout: "auto",
+        compute: { module: slackMod, entryPoint: "main" },
+      });
+
+      const renderMod = dev.createShaderModule({ code: CARD_RENDER_WGSL });
+      renderPipeline = await dev.createRenderPipelineAsync({
+        layout: "auto",
+        vertex: { module: renderMod, entryPoint: "vs_main" },
+        fragment: {
+          module: renderMod,
+          entryPoint: "fs_main",
+          targets: [{ format: swapFormat }],
+        },
+        primitive: { topology: "triangle-list" },
+      });
+
+      if (flex.webgpu.hasTimestamps && !flex.webgpu.isSoftwareAdapter) {
+        guiQuerySet = dev.createQuerySet({ type: "timestamp", count: 4 });
+        guiQueryResolve = dev.createBuffer({
+          size: 32,
+          usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+        });
+        guiQueryRead = dev.createBuffer({
+          size: 32,
+          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+        });
+      }
+    }
+
+    function initBoxes(n) {
+      count = n;
+      lastDeletedId = null;
+      flex.resetState();
+      fitViewport();
+      wasmArena = flex.wasm.allocViews(n, 1);
+      const cols = wasmArena.columns;
+      for (let i = 0; i < n; i++) {
+        const h = Math.imul(i + 1, 2654435761) >>> 0;
+        const pinned = (h & 7) === 0;
+        cols.style_flags[i] = pinned ? 3 : 5;
+        const lo = 44.0 + (h & 63);
+        const hi = 240.0 + ((h >>> 6) % 190);
+        cols.min_w[i] = lo;
+        cols.max_w[i] = hi;
+        cols.flex_grow[i] = pinned ? 0.25 : (0.55 + ((h >>> 14) & 7) * 0.32);
+        cols.parent_slack[i] = 0.0;
+        const w0 = lo + (hi - lo) * 0.24;
+        cols.computed_w[i] = w0;
+        cols.computed_h[i] = w0 * 0.625;
+      }
+
+      if (flex.gpuReady) {
+        const dev = flex.webgpu.device;
+        const vram = flex.webgpu.uploadColumns({ ...cols, capacity: n, numTiles: 1 });
+        slackBindGroup = dev.createBindGroup({
+          layout: slackPipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: vram.columns.min_w } },
+            { binding: 1, resource: { buffer: vram.columns.max_w } },
+            { binding: 2, resource: { buffer: vram.columns.computed_w } },
+            { binding: 3, resource: { buffer: vram.columns.parent_slack } },
+            { binding: 4, resource: { buffer: uiUniformBuf } },
+          ],
+        });
+        renderBindGroup = dev.createBindGroup({
+          layout: renderPipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: vram.columns.style_flags } },
+            { binding: 1, resource: { buffer: vram.columns.min_w } },
+            { binding: 2, resource: { buffer: vram.columns.max_w } },
+            { binding: 3, resource: { buffer: vram.columns.computed_w } },
+            { binding: 4, resource: { buffer: vram.columns.computed_h } },
+            { binding: 5, resource: { buffer: vram.finalOutBuffer } },
+            { binding: 6, resource: { buffer: uiUniformBuf } },
+          ],
+        });
+      }
+      updateActionStatus();
+    }
+
+    function applyModeVisibility() {
+      const useGpuCanvas = mode === "zero_readback" && flex.gpuReady;
+      gpuCanvas.style.display = useGpuCanvas ? "block" : "none";
+      cpuCanvas.style.display = useGpuCanvas ? "none" : "block";
+    }
+
+    function screenToWorld(sx, sy) {
+      return {
+        wx: (sx - gpuCanvas.width * 0.5) / zoom + panX,
+        wy: (sy - gpuCanvas.height * 0.5) / zoom + panY,
+      };
+    }
+
+    function pickCardAtScreen(sx, sy) {
+      const { wx, wy } = screenToWorld(sx, sy);
+      if (wx < 0 || wy < 0) return null;
+      const col = Math.floor(wx / CELL_W);
+      const row = Math.floor(wy / CELL_H);
+      if (col < 0 || col >= gridCols || row < 0) return null;
+      const id = row * gridCols + col;
+      if (id < 0 || id >= count) return null;
+      return id;
+    }
+
+    function invokeTogglePin(targetId = null) {
+      const id = targetId !== null ? targetId : (flex.state.has_selection === 1 ? flex.state.selected_id : null);
+      if (id === null) {
+        updateActionStatus("Select a card first");
+        return false;
+      }
+      const ok = flex.applyAction("toggle_pin", { target: id }, wasmArena.columns);
+      if (ok) {
+        const pinned = (wasmArena.columns.style_flags[id] & 2) !== 0;
+        updateActionStatus(`Card #${id} ${pinned ? "PINNED" : "UNPINNED"}`);
+      } else {
+        updateActionStatus(`Guard blocked pin #${id}`);
+      }
+      return ok;
+    }
+
+    function invokeDeleteSelected() {
+      if (flex.state.has_selection !== 1) {
+        updateActionStatus("No card selected");
+        return false;
+      }
+      const id = flex.state.selected_id;
+      const ok = flex.applyAction("delete_box", { target: id }, wasmArena.columns);
+      if (ok) {
+        lastDeletedId = id;
+        updateActionStatus(`Deleted #${id} (unselected)`);
+      } else {
+        updateActionStatus(`Blocked: #${id} is PINNED`);
+      }
+      return ok;
+    }
+
+    function invokeRestoreLast() {
+      if (lastDeletedId === null) {
+        updateActionStatus("Nothing to restore");
+        return false;
+      }
+      const id = lastDeletedId;
+      const ok = flex.applyAction("restore_box", { target: id }, wasmArena.columns);
+      if (ok) {
+        flex.applyAction("select_box", { target: id }, wasmArena.columns);
+        lastDeletedId = null;
+        updateActionStatus(`Restored & selected #${id}`);
+      }
+      return ok;
+    }
+
+    const uniformBufData = new ArrayBuffer(80);
+    const u32View = new Uint32Array(uniformBufData);
+    const f32View = new Float32Array(uniformBufData);
+
+    function writeUiUniforms(timeSec) {
+      const { wx, wy } = screenToWorld(mouseScreenX, mouseScreenY);
+      const brushRadius = Math.max(CELL_W * 3.5, (Math.min(gpuCanvas.width, gpuCanvas.height) * 0.24) / zoom);
+      const st = flex.state;
+      u32View[0] = count >>> 0;
+      u32View[1] = gridCols >>> 0;
+      u32View[2] = toolMode >>> 0;
+      u32View[3] = mouseDown ? 1 : 0;
+      f32View[4] = CELL_W;
+      f32View[5] = CELL_H;
+      f32View[6] = wx;
+      f32View[7] = wy;
+      f32View[8] = brushRadius;
+      f32View[9] = timeSec;
+      f32View[10] = gpuCanvas.width;
+      f32View[11] = gpuCanvas.height;
+      f32View[12] = panX;
+      f32View[13] = panY;
+      f32View[14] = zoom;
+      u32View[15] = (TILE_STEPS - 1) >>> 0;
+      u32View[16] = st.has_selection >>> 0;
+      u32View[17] = st.selected_id >>> 0;
+      u32View[18] = 0;
+      u32View[19] = 0;
+      flex.webgpu.device.queue.writeBuffer(uiUniformBuf, 0, uniformBufData);
+    }
+
+    function updateCpuSlackField(timeSec) {
+      const { wx, wy } = screenToWorld(mouseScreenX, mouseScreenY);
+      const brushRadius = Math.max(CELL_W * 3.5, (Math.min(cpuCanvas.width, cpuCanvas.height) * 0.24) / zoom);
+      const cols = wasmArena.columns;
+      const boost = mouseDown ? 1.0 : 0.78;
+      for (let i = 0; i < count; i++) {
+        const c = i % gridCols;
+        const r = (i / gridCols) | 0;
+        const cx = (c + 0.5) * CELL_W;
+        const cy = (r + 0.5) * CELL_H;
+        const dist = Math.hypot(cx - wx, cy - wy);
+        const t = Math.max(0.0, Math.min(1.0, dist / brushRadius));
+        const influence = 1.0 - t * t * (3.0 - 2.0 * t);
+        const lo = cols.min_w[i];
+        const hi = cols.max_w[i];
+        const rest = lo + (hi - lo) * 0.24;
+        let goalW = rest;
+        if (toolMode === 0) {
+          goalW = rest + (hi - rest) * (influence * boost);
+        } else if (toolMode === 1) {
+          goalW = rest + (lo - rest) * (influence * boost);
+        } else {
+          const wave = 0.5 + 0.5 * Math.sin(dist * 0.0035 - timeSec * 8.0);
+          const wTarget = lo + (hi - lo) * wave;
+          goalW = rest + (wTarget - rest) * influence;
+        }
+        const sl = (goalW - cols.computed_w[i]) * 0.0022;
+        cols.parent_slack[i] = sl < -3.2 ? -3.2 : (sl > 5.2 ? 5.2 : sl);
+      }
+    }
+
+    function drawCanvas2D(globalMin) {
+      const w = cpuCanvas.width;
+      const h = cpuCanvas.height;
+      cpuCtx.fillStyle = "#070b12";
+      cpuCtx.fillRect(0, 0, w, h);
+      const cols = wasmArena.columns;
+      const st = flex.state;
+      const halfW = w * 0.5;
+      const halfH = h * 0.5;
+      for (let i = 0; i < count; i++) {
+        const flags = cols.style_flags[i];
+        if ((flags & 1) === 0) continue;
+        const c = i % gridCols;
+        const r = (i / gridCols) | 0;
+        const bw = cols.computed_w[i];
+        const bh = cols.computed_h[i];
+        const sx = (((c + 0.5) * CELL_W - bw * 0.5) - panX) * zoom + halfW;
+        const sy = (((r + 0.5) * CELL_H - bh * 0.5) - panY) * zoom + halfH;
+        const sw = bw * zoom;
+        const sh = bh * zoom;
+        if (sx + sw < 0 || sy + sh < 0 || sx > w || sy > h) continue;
+        const ratio = Math.max(0, Math.min(1, (bw - cols.min_w[i]) / Math.max(1, cols.max_w[i] - cols.min_w[i])));
+        const g = Math.round(55 + ratio * 155);
+        const b = Math.round(90 + (1 - Math.abs(ratio - 0.5)) * 130);
+        cpuCtx.fillStyle = (flags & 2) ? "#ca8a04" : `rgb(24,${g},${b})`;
+        cpuCtx.fillRect(sx, sy, Math.max(1, sw), Math.max(1, sh));
+        if (st.has_selection === 1 && st.selected_id === i) {
+          cpuCtx.strokeStyle = "#ffffff";
+          cpuCtx.lineWidth = 2;
+          cpuCtx.strokeRect(sx, sy, Math.max(2, sw), Math.max(2, sh));
+          cpuCtx.lineWidth = 1;
+        } else if (((flags & 5) === 5) && Math.abs(bw - globalMin) < 0.4 && sw > 3) {
+          cpuCtx.strokeStyle = "#7dd3fc";
+          cpuCtx.strokeRect(sx, sy, sw, sh);
+        }
+      }
+    }
+
+    function renderZeroReadbackFrame(timeSec, sampleTimestamps) {
+      const dev = flex.webgpu.device;
+      const t0 = performance.now();
+      writeUiUniforms(timeSec);
+
+      const encoder = dev.createCommandEncoder();
+      const doTs = Boolean(sampleTimestamps && guiQuerySet && !guiQueryPending);
+
+      const slackPass = encoder.beginComputePass(
+        doTs ? { timestampWrites: { querySet: guiQuerySet, beginningOfPassWriteIndex: 0 } } : undefined
+      );
+      slackPass.setPipeline(slackPipeline);
+      slackPass.setBindGroup(0, slackBindGroup);
+      slackPass.dispatchWorkgroups(Math.ceil(count / 64));
+      slackPass.end();
+
+      flex.webgpu.encodeComputePass(encoder, {
+        capacity: count,
+        numTiles: 1,
+        timestampWrites: doTs ? { querySet: guiQuerySet, endOfPassWriteIndex: 1 } : undefined,
+      });
+
+      const view = offscreenBenchView ?? gpuContext.getCurrentTexture().createView();
+      const renderPass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view,
+          clearValue: { r: 0.027, g: 0.043, b: 0.071, a: 1.0 },
+          loadOp: "clear",
+          storeOp: "store",
+        }],
+        timestampWrites: doTs
+          ? { querySet: guiQuerySet, beginningOfPassWriteIndex: 2, endOfPassWriteIndex: 3 }
+          : undefined,
+      });
+      renderPass.setPipeline(renderPipeline);
+      renderPass.setBindGroup(0, renderBindGroup);
+      renderPass.draw(6, count);
+      renderPass.end();
+
+      if (doTs) {
+        guiQueryPending = true;
+        encoder.resolveQuerySet(guiQuerySet, 0, 4, guiQueryResolve, 0);
+        encoder.copyBufferToBuffer(guiQueryResolve, 0, guiQueryRead, 0, 32);
+      }
+
+      dev.queue.submit([encoder.finish()]);
+
+      if (doTs) {
+        guiQueryRead.mapAsync(GPUMapMode.READ).then(() => {
+          const q = new BigUint64Array(guiQueryRead.getMappedRange(0, 32));
+          const compUs = q[1] >= q[0] ? Number(q[1] - q[0]) / 1000.0 : 0;
+          const rendUs = q[3] >= q[2] ? Number(q[3] - q[2]) / 1000.0 : 0;
+          lastGpuTotalUs = { computeUs: compUs, renderUs: rendUs, totalUs: compUs + rendUs };
+          guiQueryRead.unmap();
+          guiQueryPending = false;
+        }).catch(() => {
+          guiQueryPending = false;
+        });
+      }
+
+      return performance.now() - t0;
+    }
+
+    initBoxes(count);
+    applyModeVisibility();
+
+    viewport.addEventListener("contextmenu", (e) => e.preventDefault());
+    viewport.addEventListener("pointermove", (e) => {
+      const rect = viewport.getBoundingClientRect();
+      const dpr = gpuCanvas.width / Math.max(1, rect.width);
+      const sx = (e.clientX - rect.left) * dpr;
+      const sy = (e.clientY - rect.top) * dpr;
+      if (isPanning) {
+        panX -= (sx - lastDragX) / zoom;
+        panY -= (sy - lastDragY) / zoom;
+        lastDragX = sx;
+        lastDragY = sy;
+      }
+      mouseScreenX = sx;
+      mouseScreenY = sy;
+    });
+    viewport.addEventListener("pointerdown", (e) => {
+      viewport.setPointerCapture(e.pointerId);
+      const rect = viewport.getBoundingClientRect();
+      const dpr = gpuCanvas.width / Math.max(1, rect.width);
+      const sx = (e.clientX - rect.left) * dpr;
+      const sy = (e.clientY - rect.top) * dpr;
+      downScreenX = sx;
+      downScreenY = sy;
+      lastDragX = sx;
+      lastDragY = sy;
+      if (e.button === 2) {
+        const hit = pickCardAtScreen(sx, sy);
+        if (hit !== null) {
+          flex.applyAction("select_box", { target: hit }, wasmArena.columns);
+          invokeTogglePin(hit);
+        }
+        return;
+      }
+      if (e.shiftKey || e.button === 1) {
+        isPanning = true;
+      } else {
+        mouseDown = true;
+      }
+    });
+    viewport.addEventListener("pointerup", (e) => {
+      const rect = viewport.getBoundingClientRect();
+      const dpr = gpuCanvas.width / Math.max(1, rect.width);
+      const sx = (e.clientX - rect.left) * dpr;
+      const sy = (e.clientY - rect.top) * dpr;
+      if (e.button === 0 && !isPanning && Math.hypot(sx - downScreenX, sy - downScreenY) < 6.0) {
+        const hit = pickCardAtScreen(sx, sy);
+        if (hit !== null && flex.applyAction("select_box", { target: hit }, wasmArena.columns)) {
+          updateActionStatus();
+        } else {
+          flex.applyAction("clear_selection", {}, wasmArena.columns);
+          updateActionStatus("Cleared selection");
+        }
+      }
+      mouseDown = false;
+      isPanning = false;
+    });
+    viewport.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const before = screenToWorld(mouseScreenX, mouseScreenY);
+      const factor = e.deltaY < 0 ? 1.14 : (1.0 / 1.14);
+      zoom = Math.max(0.03, Math.min(3.5, zoom * factor));
+      const after = screenToWorld(mouseScreenX, mouseScreenY);
+      panX += before.wx - after.wx;
+      panY += before.wy - after.wy;
+    }, { passive: false });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "p" || e.key === "P") {
+        invokeTogglePin();
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        invokeDeleteSelected();
+      } else if (e.key === "r" || e.key === "R") {
+        invokeRestoreLast();
+      } else if (e.key === "Escape") {
+        flex.applyAction("clear_selection", {}, wasmArena.columns);
+        updateActionStatus();
+      }
+    });
+
+    document.getElementById("selMode").addEventListener("change", (e) => {
+      mode = e.target.value;
+      if (mode === "zero_readback" && flex.gpuReady) {
+        flex.webgpu.uploadColumns({ ...wasmArena.columns, capacity: count, numTiles: 1 });
+      }
+      applyModeVisibility();
+    });
+    document.getElementById("selCount").addEventListener("change", (e) => initBoxes(Number(e.target.value)));
+    document.getElementById("selTool").addEventListener("change", (e) => { toolMode = Number(e.target.value); });
+    document.getElementById("btnPin").addEventListener("click", () => invokeTogglePin());
+    document.getElementById("btnDelete").addEventListener("click", invokeDeleteSelected);
+    document.getElementById("btnRestore").addEventListener("click", invokeRestoreLast);
+    document.getElementById("btnFit").addEventListener("click", fitViewport);
+    document.getElementById("btnReset").addEventListener("click", () => initBoxes(count));
+
+    // Automated Benchmark & Proved Discrete Action E2E Check (`?autorun_bench=1`)
+    const params = new URLSearchParams(location.search);
+    if (params.get("autorun_bench") === "1") {
+      (async () => {
+        try {
+          const dev = flex.webgpu.device;
+          dev.pushErrorScope("validation");
+          const isSw = Boolean(flex.webgpu.isSoftwareAdapter);
+          if (isSw) {
+            offscreenBenchView = dev.createTexture({
+              size: [gpuCanvas.width, gpuCanvas.height, 1],
+              format: swapFormat,
+              usage: GPUTextureUsage.RENDER_ATTACHMENT,
+            }).createView();
+          }
+
+          // 1. Verify Bitwuzla-proved discrete GUI actions live against 16,384 VRAM cards
+          initBoxes(16384);
+          // Find one unpinned card `uId` and ensure we test select -> pin -> blocked delete -> unpin -> delete -> invariant clear -> restore
+          let uId = 1;
+          while (uId < 16384 && (wasmArena.columns.style_flags[uId] & 2) !== 0) uId++;
+
+          const selOk = flex.applyAction("select_box", { target: uId }, wasmArena.columns);
+          const afterSel = { ...flex.state };
+          const pinOnOk = flex.applyAction("toggle_pin", { target: uId }, wasmArena.columns);
+          const blockedDelWhenPinned = flex.applyAction("delete_box", { target: uId }, wasmArena.columns);
+          const pinOffOk = flex.applyAction("toggle_pin", { target: uId }, wasmArena.columns);
+          const delOk = flex.applyAction("delete_box", { target: uId }, wasmArena.columns);
+          const afterDel = { ...flex.state };
+          const blockedSelectDeleted = flex.applyAction("select_box", { target: uId }, wasmArena.columns);
+          const restoreOk = flex.applyAction("restore_box", { target: uId }, wasmArena.columns);
+          const reselectOk = flex.applyAction("select_box", { target: uId }, wasmArena.columns);
+          renderZeroReadbackFrame(0.016, false);
+          await dev.queue.onSubmittedWorkDone();
+
+          const actionCheck = {
+            exportedActions: ACTION_NAMES,
+            testedCardId: uId,
+            selOk,
+            selectedMatches: afterSel.has_selection === 1 && afterSel.selected_id === uId,
+            pinOnOk,
+            blockedDelWhenPinned: blockedDelWhenPinned === false,
+            pinOffOk,
+            delOk,
+            autoClearedSelectionOnDelete: afterDel.has_selection === 0,
+            blockedSelectDeleted: blockedSelectDeleted === false,
+            restoreOk,
+            reselectOk,
+            allPassed:
+              selOk &&
+              afterSel.has_selection === 1 &&
+              afterSel.selected_id === uId &&
+              pinOnOk &&
+              blockedDelWhenPinned === false &&
+              pinOffOk &&
+              delOk &&
+              afterDel.has_selection === 0 &&
+              blockedSelectDeleted === false &&
+              restoreOk &&
+              reselectOk,
+          };
+
+          // 2. Frame-time benchmark across sizes
+          const rows = [];
+          const benchSizes = isSw ? [1024, 4096] : [4096, 16384, 65536];
+          for (const n of benchSizes) {
+            initBoxes(n);
+            flex.applyAction("select_box", { target: Math.min(42, n - 1) }, wasmArena.columns);
+            mouseDown = true;
+
+            mode = "zero_readback";
+            applyModeVisibility();
+            const warmups = isSw ? 1 : 4;
+            for (let w = 0; w < warmups; w++) {
+              mouseScreenX = gpuCanvas.width * (0.3 + 0.1 * w);
+              mouseScreenY = gpuCanvas.height * 0.5;
+              renderZeroReadbackFrame(w * 0.016, true);
+            }
+            await dev.queue.onSubmittedWorkDone();
+
+            const zrCpuMs = [];
+            const tZrStart = performance.now();
+            const frames = isSw ? 3 : 20;
+            for (let f = 0; f < frames; f++) {
+              const ang = (f / frames) * Math.PI * 2.0;
+              mouseScreenX = gpuCanvas.width * (0.5 + 0.25 * Math.cos(ang));
+              mouseScreenY = gpuCanvas.height * (0.5 + 0.25 * Math.sin(ang));
+              zrCpuMs.push(renderZeroReadbackFrame(f * 0.016, f % 5 === 0));
+            }
+            await dev.queue.onSubmittedWorkDone();
+            const zrWallPerFrameMs = (performance.now() - tZrStart) / frames;
+            const zrEncodeMs = zrCpuMs.reduce((a, b) => a + b, 0) / zrCpuMs.length;
+            const gpuSnap = lastGpuTotalUs ? { ...lastGpuTotalUs } : null;
+
+            mode = "webgpu_readback";
+            applyModeVisibility();
+            const rbFrames = n >= 65536 ? 5 : 8;
+            const tRbStart = performance.now();
+            for (let f = 0; f < rbFrames; f++) {
+              mouseScreenX = cpuCanvas.width * (0.35 + 0.05 * f);
+              updateCpuSlackField(f * 0.016);
+              const res = await flex.webgpu.dispatch({ ...wasmArena.columns, numTiles: 1 });
+              drawCanvas2D(res.out[TILE_STEPS - 1]);
+            }
+            const rbPerFrameMs = (performance.now() - tRbStart) / rbFrames;
+
+            mode = "wasm_canvas2d";
+            applyModeVisibility();
+            const wmFrames = n >= 65536 ? 6 : 10;
+            const tWmStart = performance.now();
+            for (let f = 0; f < wmFrames; f++) {
+              mouseScreenX = cpuCanvas.width * (0.35 + 0.05 * f);
+              updateCpuSlackField(f * 0.016);
+              const out = wasmArena.run();
+              drawCanvas2D(out[TILE_STEPS - 1]);
+            }
+            const wasmCanvasPerFrameMs = (performance.now() - tWmStart) / wmFrames;
+
+            rows.push({
+              boxes: n,
+              zeroReadbackWallMs: zrWallPerFrameMs,
+              zeroReadbackCpuEncodeMs: zrEncodeMs,
+              zeroReadbackGpuComputeUs: gpuSnap ? gpuSnap.computeUs : null,
+              zeroReadbackGpuRenderUs: gpuSnap ? gpuSnap.renderUs : null,
+              zeroReadbackGpuTotalUs: gpuSnap ? gpuSnap.totalUs : null,
+              webgpuReadbackCanvas2dMs: rbPerFrameMs,
+              wasmCanvas2dMs: wasmCanvasPerFrameMs,
+              speedupVsReadback: rbPerFrameMs / zrWallPerFrameMs,
+              speedupVsWasmCanvas2d: wasmCanvasPerFrameMs / zrWallPerFrameMs,
+            });
+          }
+
+          const valErr = await dev.popErrorScope();
+          await fetch("/report", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              ok: valErr === null && actionCheck.allPassed,
+              validationError: valErr ? valErr.message : null,
+              adapter: flex.adapterLabel,
+              actionCheck,
+              rows,
+            }),
+          });
+        } catch (err) {
+          await fetch("/report", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ok: false, error: String(err && err.stack ? err.stack : err) }),
+          });
+        }
+      })();
+    } else {
+      let lastFrameTs = performance.now();
+      let smoothDtMs = 16.67;
+      let smoothCpuMs = 0.2;
+      let frameIdx = 0;
+      let busyAsyncFrame = false;
+
+      async function tick(now) {
+        const dt = Math.max(0.5, now - lastFrameTs);
+        lastFrameTs = now;
+        smoothDtMs = 0.88 * smoothDtMs + 0.12 * dt;
+        const timeSec = now * 0.001;
+
+        if (mode === "zero_readback" && flex.gpuReady) {
+          const cpuMs = renderZeroReadbackFrame(timeSec, frameIdx % 12 === 0);
+          smoothCpuMs = 0.85 * smoothCpuMs + 0.15 * cpuMs;
+          document.getElementById("stPipe").textContent = `Zero-Readback (${flex.adapterLabel})`;
+          document.getElementById("stBytes").textContent = "0 B / frame (VRAM Direct)";
+          if (lastGpuTotalUs) {
+            document.getElementById("stGpu").textContent =
+              `${lastGpuTotalUs.totalUs.toFixed(0)} us (${lastGpuTotalUs.computeUs.toFixed(0)}c + ${lastGpuTotalUs.renderUs.toFixed(0)}r)`;
+          } else {
+            document.getElementById("stGpu").textContent = "Active (VRAM)";
+          }
+        } else if (mode === "webgpu_readback" && flex.gpuReady) {
+          if (!busyAsyncFrame) {
+            busyAsyncFrame = true;
+            const t0 = performance.now();
+            updateCpuSlackField(timeSec);
+            flex.webgpu.dispatch({ ...wasmArena.columns, numTiles: 1 }).then((res) => {
+              drawCanvas2D(res.out[TILE_STEPS - 1]);
+              smoothCpuMs = 0.85 * smoothCpuMs + 0.15 * (performance.now() - t0);
+              const kb = (((count * 2 + TILE_STEPS) * 4) / 1024).toFixed(1);
+              document.getElementById("stPipe").textContent = "WebGPU + mapAsync -> Canvas2D";
+              document.getElementById("stBytes").textContent = `${kb} KB / frame (D2H)`;
+              document.getElementById("stGpu").textContent =
+                res.stats.gpuTimeUs !== null ? `${res.stats.gpuTimeUs.toFixed(0)} us (Compute)` : "--";
+              busyAsyncFrame = false;
+            }).catch(() => { busyAsyncFrame = false; });
+          }
+        } else {
+          const t0 = performance.now();
+          updateCpuSlackField(timeSec);
+          const out = wasmArena.run();
+          drawCanvas2D(out[TILE_STEPS - 1]);
+          smoothCpuMs = 0.85 * smoothCpuMs + 0.15 * (performance.now() - t0);
+          document.getElementById("stPipe").textContent = "Wasm SIMD128 -> Canvas2D";
+          document.getElementById("stBytes").textContent = "CPU Linear Memory";
+          document.getElementById("stGpu").textContent = "n/a (CPU)";
+        }
+
+        const fps = 1000.0 / smoothDtMs;
+        document.getElementById("stFps").textContent = `${fps.toFixed(1)} FPS (${smoothDtMs.toFixed(2)} ms)`;
+        document.getElementById("stCpu").textContent = `${smoothCpuMs.toFixed(2)} ms`;
+
+        frameIdx++;
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/erminea-spec",
+  "crates/erminea-ir",
+  "crates/erminea-judge",
+  "crates/erminea-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["kw4r3n"]
+description = "Zero-dependency formal specification compiler, Bitwuzla SMT equivalence judge, and C11/SIMD/GPU/Wasm/WebGPU code generator"
+readme = "README.md"
+repository = "https://github.com/kw4r3n/erminea"
+
+[workspace.dependencies]
+erminea-spec = { path = "crates/erminea-spec" }
+erminea-ir = { path = "crates/erminea-ir" }
+erminea-judge = { path = "crates/erminea-judge" }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
+[profile.release]
+opt-level = 3
+codegen-units = 24
+panic = "abort"
+debug = 0

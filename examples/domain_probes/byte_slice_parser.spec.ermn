@@ -1,0 +1,84 @@
+;; Axis 3A: Zero-Branch Proved Wire/TLV Byte-Slice Parser (`QF_ABV` verified)
+(host_spec byte_slice_parser
+  (table ParsedPacketStats (cap 64)
+    (field pkt_count  u32 (class hot))
+    (field last_seq   u32 (class hot))
+    (field attr_accum u32 (class cold)))
+
+  (context net_rx_softirq (forbid alloc lock syscall))
+
+  (single_owner
+    (target ParsedPacketStats)
+
+    ;; Cross-boundary pre-framed 24-byte telemetry record dissector:
+    ;; Given `requires { off <= pkt_len && pkt_len - off >= 24 && chan < 64 }`,
+    ;; Bitwuzla proves all 6 unaligned slice reads and 2 table writes safe at compile time,
+    ;; so generated C11 under `-DNDEBUG` contains ZERO runtime bounds branches!
+    (proc dissect_framed_record_zero_branch
+      (ctx net_rx_softirq)
+      (write pkt_count attr_accum)
+      (params (pkt (slice u8 pkt_len)) (pkt_len u32) (off u32) (chan u32) (prev_cnt u32))
+      (returns u32)
+      (requires { off <= pkt_len && pkt_len - off >= 24 && chan < 64 })
+      (let f0 u32 { read_u32_le(pkt, off) })
+      (let f1 u32 { read_u32_le(pkt, off + 4) })
+      (let f2 u32 { read_u32_le(pkt, off + 8) })
+      (let f3 u32 { read_u32_le(pkt, off + 12) })
+      (let f4 u16 { read_u16_le(pkt, off + 16) })
+      (let f5 u32 { read_u32_le(pkt, off + 20) })
+      (let digest u32 { ((f0 ^ f1) + (f2 ^ f3)) ^ (f5 + to_u32(f4)) })
+      (set_col pkt_count  chan { prev_cnt + 1 })
+      (set_col attr_accum chan digest)
+      (return digest))
+
+    ;; Fixed 12-byte wire header:
+    ;;   [0..2]  magic:    u16_le (0x4D52 = "RM")
+    ;;   [2]     opcode:   u8     (0..63, indexes ParsedPacketStats with 0 runtime bounds check)
+    ;;   [3]     flags:    u8
+    ;;   [4..8]  seq:      u32_le
+    ;;   [8..12] body_len: u32_le
+    (proc parse_fixed_header_zero_branch
+      (ctx net_rx_softirq)
+      (write pkt_count last_seq)
+      (params (pkt (slice u8 pkt_len)) (pkt_len u32) (prev_cnt u32))
+      (returns u32)
+      (ensures { result == 0 || (result >= 12 && result <= pkt_len) })
+      (when { pkt_len < 12 }
+        (return 0))
+      (let magic    u16 { read_u16_le(pkt, 0) })
+      (let opcode   u32 { to_u32(read_u8(pkt, 2)) })
+      (let seq      u32 { read_u32_le(pkt, 4) })
+      (let body_len u32 { read_u32_le(pkt, 8) })
+      (when { magic != 0x4D52 || opcode >= 64 }
+        (return 0))
+      (when { body_len > pkt_len - 12 }
+        (return 0))
+      (set_col pkt_count opcode { prev_cnt + 1 })
+      (set_col last_seq  opcode seq)
+      (return { 12 + body_len }))
+
+    ;; Variable-length TLV attribute stream `[tag:u8, flags:u8, pay_len:u16_le, payload...]`
+    ;; Proves non-underflow of `pkt_len - pos`, non-wraparound of `(pos + 4) + pay_len`,
+    ;; and unaligned 4-byte payload peek `read_u32_le(pkt, pos + 4)` when `pay_len >= 4`.
+    (proc parse_tlv_stream_proved
+      (ctx net_rx_softirq)
+      (params (pkt (slice u8 pkt_len)) (pkt_len u32) (start_off u32) (max_attrs u32))
+      (returns u32)
+      (requires { start_off <= pkt_len })
+      (var pos u32 start_off)
+      (var acc u32 0)
+      (for attr_idx 0 max_attrs
+        (invariant { pos <= pkt_len })
+        (when { pkt_len - pos < 4 }
+          (return acc))
+        (let tag        u8  { read_u8(pkt, pos) })
+        (let attr_flags u8  { read_u8(pkt, pos + 1) })
+        (let pay_len    u32 { to_u32(read_u16_le(pkt, pos + 2)) })
+        (let rem_after  u32 { (pkt_len - pos) - 4 })
+        (when { pay_len > rem_after }
+          (return acc))
+        (when { (attr_flags & 1) == 1 && pay_len >= 4 }
+          (let v32 u32 { read_u32_le(pkt, pos + 4) })
+          (set_var acc { (acc ^ v32) + to_u32(tag) }))
+        (set_var pos { (pos + 4) + pay_len }))
+      (return acc))))

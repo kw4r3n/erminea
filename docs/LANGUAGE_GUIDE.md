@@ -1,0 +1,224 @@
+# Erminea (`.ermn`) Language & CLI Reference
+
+**Erminea** (*Mustela erminea*) is a zero-dependency formal specification, physical layout compiler, and hardware autotuner targeting header-only C11 (`-std=c11 -Wall -Wextra -Werror`) and MLIR/Vulkan compute kernels.
+
+Every `.ermn` program cleanly separates **what the code computes and guarantees** (`*.spec.ermn`, proved exhaustively by Bitwuzla `QF_BV` / `QF_ABV` / `QF_ABVFP`) from **how data and loops map onto silicon** (`*.sched.ermn`, explored automatically by `erminea autotune-host`).
+
+## 1. Installation & Quickstart
+
+```bash
+# Build release compiler and symlink ~/.local/bin/erminea
+./install.sh
+
+# Scaffold a new Bitwuzla-proved C11 + .ermn project
+erminea init my_codec
+cd my_codec
+make prove      # Exhaustive Bitwuzla formal proof (cached in .erminea-cache/)
+make run        # Emit C11 header, compile with clang -Werror, run self-tests
+make autotune   # 2-stage physical layout + loop schedule autotuning
+```
+
+## 2. CLI Subcommands
+
+| Command | Purpose |
+| :--- | :--- |
+| `erminea init <dir> [--name <mod>] [--force] [--json]` | Scaffold a standalone `.ermn` + C11 project (`spec/`, `src/main.c`, `Makefile`) |
+| `erminea probe <spec.ermn\|spec.sexp> [--json]` | Auto-detect `host_spec` vs `spec` and probe for vacuous `requires`, under-constrained `ensures`, and determinism |
+| `erminea fmt [--check] [--stdout] [--json] <files...>` | Lossless comment-, blank-line-, and `{ ... }`-preserving formatter gated by canonical AST equivalence |
+| `erminea prove-host <spec.ermn> [sched.ermn] [--json]` | Prove all host table invariants, bounded loops, slice accesses, wire codecs, and `(out ...)` definite assignments via Bitwuzla |
+| `erminea emit-host-c <spec.ermn> [sched.ermn] <out.h> [--json]` | Prove and emit a zero-dependency, freestanding-compatible C11 single header (`sched.ermn` optional; canonical host target) |
+| `erminea emit-host-rust <spec.ermn> [sched.ermn] <out.rs> [--json]` | Prove and emit a zero-dependency Rust host module (maintenance compatibility target; prefer C11 ABI for new integrations) |
+| `erminea emit-host-wasm <spec.ermn> [sched.ermn] <out.wasm> [--json]` | Prove and compile a `single_owner` host spec to standalone Wasm SIMD128 plus `<out_stem>_wasm.mjs` ES Module loader |
+| `erminea autotune-host <spec.ermn> [options]` | Run 2-stage layout (`aos` / `soa` / `groups`) + loop (`proc_schedule`) empirical autotuning (multi-trial median + IQR) |
+| `erminea canon-sexp <file.ermn> [--json]` | Lower `{ ... }` safe infix blocks to canonical S-expressions (1:1 syntax check) |
+| `erminea prove-actions <spec.ermn> [--lock-assumed ... \| --forbid-assumed]` | Verify state-machine action transitions & invariants |
+| `erminea emit-bundle <spec.sexp>` / `autotune` | Compile and autotune data-parallel SIMD CPU / Vulkan SPIR-V / Wasm / WebGPU kernels (emits `.h`, `.py`, `.rs`, `.wasm`, `.wgsl`, `.mjs`) |
+| `erminea mcp` | Run zero-dependency JSON-RPC 2.0 MCP server on stdio (auto-detects `Content-Length:` and newline framing) |
+| `erminea doctor` | Probe local toolchain (`bitwuzla`, `z3`, `clang`, `mlir-opt`, Vulkan ICD) |
+
+Most spec-checking and codegen commands accept `--json` for structured machine-readable output.
+
+### MCP Server Tools (`erminea mcp`)
+
+`erminea mcp` implements `initialize`, `ping`, `tools/list`, `tools/call`, and ignores JSON-RPC notifications (requests without `id`). It exposes eight tools:
+
+- `erminea_doctor` (`{}`)
+- `erminea_prove_host` (`{ "spec_path": string, "sched_path"?: string }`)
+- `erminea_prove_actions` (`{ "spec_path": string, "forbid_assumed"?: boolean }`)
+- `erminea_probe` (`{ "spec_path": string }`)
+- `erminea_emit_host_c` (`{ "spec_path": string, "sched_path"?: string, "out_path": string }`)
+- `erminea_emit_host_rust` (`{ "spec_path": string, "sched_path"?: string, "out_path": string }`)
+- `erminea_autotune_host` (`{ "spec_path": string, "trials"?: integer, "out_path"?: string }`)
+- `erminea_canon_sexp` (`{ "path": string }`)
+
+## 3. Surface Syntax & `{ ... }` Safe Infix Blocks
+
+Erminea's canonical AST is S-expressions, augmented with deterministic `{ ... }` Pratt infix blocks inside expression positions (`requires`, `ensures`, `let`, `var`, `set_var`, `set_out`, `set_col`, `set_fk`, `when`, `if_stmt`, `return`, `set_slice`, `write_u*_le/be`, `copy_slice`, `fill_slice`, `call`).
+
+### Operator Precedence (Highest to Lowest)
+
+1. Atoms, literals (`42`, `0xFF`, `1.5`, `'A'`, `'\x1B'`, `"pattern"`), indexing `col[idx]` / `slice[idx]` / `ForeignTbl.field[idx]`, calls `fn(a, b, c)`, unary `-x`, `!x`, `~x`
+2. Multiplicative: `*`, `/`, `%` (left-associative)
+3. Additive: `+`, `-` (left-associative)
+4. Bitwise & Shifts: `<<`, `>>`, `&`, `^`, `|` (**non-chaining across distinct operators** — mixing `&` and `+` or `&` and `|` without parentheses is a compile error, eliminating C operator-precedence bugs)
+5. Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=` (non-chaining)
+6. Logical AND: `&&` (left-associative)
+7. Logical OR: `||` (left-associative)
+8. Logical Implication: `==>` (right-associative, lowers to `(implies a b)`)
+
+Inspect the exact canonical lowering at any time with:
+
+```bash
+erminea canon-sexp spec/my_module.spec.ermn
+```
+
+## 4. Host Tables, Foreign Keys, and Contexts
+
+```lisp
+(host_spec audio_router
+  ;; Read-only or co-indexed foreign tables
+  (foreign_table LfoBank
+    (cap 64)
+    (field lfo_val f32))
+
+  (foreign_table VoiceBank
+    (cap 128)
+    (field cutoff_mod f32))
+
+  ;; Primary table (`(cap <N>)` fixed or `(dynamic_cap)` heap-resizable)
+  (table ModRoutes
+    (cap 256)
+    (field active   u8)
+    (field src_lfo  u16 (fk LfoBank))
+    (field dst_v    u16 (fk VoiceBank))
+    (field depth    f32))
+
+  ;; Static capability contract enforced across passes and procedures
+  (context rt_audio
+    (forbid alloc lock syscall))
+
+  (single_owner
+    (target ModRoutes)
+    ...))
+```
+
+- **Modular includes `(include "path/to/file.ermn")`**: Supported across `spec`, `host_spec` (top level and inside `(single_owner ...)` / `(protocol ...)` blocks), `schedule`, and `host_schedule` files (resolved relative to the including file with cycle detection).
+- **Scalar types**: `u8`, `u16`, `i16`, `u32`, `u64`, `i32`, `f32` (now also supported directly as kernel columns in data-parallel `spec` tables, with `unpack_u8(word, lane)` and `pack_u8x4(r, g, b, a)` byte-lane intrinsics).
+- **Domain types `(enum ...)` and `(bitflags ...)`**: Declared once and usable on both `spec` columns and `host_spec` fields (`(field kind u8 (enum State))`, `(field flags u8 (bitflags Flags))`). `(enum Name V0 V1 ...)` assigns `0..N-1` constants `Name_V0`, ...; `(bitflags Name F0 F1 ...)` assigns power-of-two masks up to 64 flags.
+- **Named constants `(const <NAME> <scalar_ty> <val_expr>)`**: Declared at `host_spec` or `single_owner` scope (e.g., `(const ACT_SPLIT_RIGHT u8 2)`, `(const ASCII_ESC u8 '\x1B')`), resolved symbolically in Bitwuzla and exported as `#define <SPEC>_<NAME>` in C11.
+- **`(protocol ...)` + `(single_owner ...)` coexistence**: A single `host_spec` may declare both lock-free atomic `(protocol ...)` state machines and zero-atomic `(single_owner ...)` fast-path tables (including `(kernel_bridge ...)` bindings).
+- **Stateless pure-procedure `host_spec` modules**: Pure byte-slice / wire-codec libraries that do not own table columns may omit `(table ...)` and `(target ...)` (or write `(target none)`). Generated C11 `static inline` functions take no dummy table pointer (`#define <SPEC>_STATELESS 1`), and `sched.ermn` may either omit `(layout ...)` (keeping only `(proc_schedule ...)` loop directives) or be omitted entirely on `erminea emit-host-c <spec.ermn> <out.h>`.
+- **Disjoint `(read ...)` and `(write ...)` frames**: Listing a column in `(write col_a)` grants both read (`col_a[idx]`) and write (`(set_col col_a idx val)`) access under a single `* restrict` pointer. Listing the same column in both `(read ...)` and `(write ...)` is rejected (`RestrictAliasingViolation`).
+- **Foreign-key columns `(fk <ForeignTable>)`**: Reading `src_lfo[idx]` yields a value constrained to `< ForeignTable.cap`, enabling Bitwuzla to prove zero-branch indexing `LfoBank.lfo_val[lid]` and `(set_fk VoiceBank cutoff_mod vid val)`.
+
+## 5. Bounded Imperative Procedures `(proc ...)`
+
+Procedures inside `(single_owner ...)` compile to `static inline` C11 functions `<spec>_proc_<name>(...)` only after Bitwuzla proves every safety and postcondition obligation (`UNSAT`).
+
+### 5.1 Parameters, Return Types & Contracts
+
+- Value scalars: `(x u32)`, `(gain f32)`
+- Read-only borrowed slices: `(pkt (slice u8 pkt_len))` paired with `(pkt_len u32)` -> `const uint8_t *_s_pkt`
+- Mutable borrowed slices: `(out_buf (mut_slice u8 out_cap))` paired with `(out_cap u32)` -> `uint8_t * restrict _ms_out_buf`
+- Multi-output scalar pointers: `(next_pos (out u32))` -> `uint32_t * restrict _out_next_pos`
+- Return types: `(returns <scalar_ty>)` or `(returns void)`
+- Contracts: `(requires { ... })` and `(ensures { ... })` (in non-void procedures, `result` refers to the return value).
+
+### 5.2 Statements & Expressions
+
+- Bindings & mutation:
+  - `(let name <ty> <expr>)` — immutable scalar binding
+  - `(var name <ty> <expr>)` — mutable local register, updated via `(set_var name <expr>)`
+  - `(set_col <field> <idx_expr> <val_expr>)` — primary table column write (bounds & FK-range proved)
+  - `(set_fk <ForeignTable> <field> <idx_expr> <val_expr>)` — foreign table write (bounds-proved)
+  - `(set_out <out_param> <val_expr>)` — write to `(out <scalar_ty>)` parameter
+- Slice & wire operations (all byte/element offsets proved in `33-bit` arithmetic so `off + width <= len` cannot wrap in 32-bit C):
+  - `(set_slice <mut_slice> <idx_expr> <val_expr>)`
+  - `(write_u8 <ms> <off> <v>)`, `(write_u16_le|be ...)`, `(write_u32_le|be ...)`, `(write_u64_le|be ...)`
+  - `(copy_slice <dst_ms> <dst_off> <src_slice_or_ms> <src_off> <len>)` (`memcpy` with `len == 0` guard)
+  - `(fill_slice <dst_ms> <dst_off> <len> <val>)`
+- Pure expressions inside `{ ... }`:
+  - Indexing: `col[idx]`, `slice[idx]`, `ForeignTable.field[idx]`
+  - Wire readers: `read_u8(s, off)`, `read_u16_le(s, off)`, `read_u32_le(s, off)`, `read_u64_le(s, off)` (and `_be` big-endian variants; works on both `slice` and `mut_slice` for round-trip `ensures` specifications!)
+  - Byte-slice string predicates (bounds-proved & expanded byte-exact in Bitwuzla `QF_ABV`): `eq_bytes(s, off, len, "...")`, `eq_ascii_ci(s, off, len, "...")`, `starts_with(s, off, "...")`, `starts_with_ci(s, off, "...")`
+  - Casts & math intrinsics: `to_u8(x)`, `to_u16(x)`, `to_i16(x)`, `to_u32(x)`, `to_i32(x)`, `to_u64(x)`, `to_f32(x)`, `abs(x)`, `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`, `clamp_i32(x, lo, hi)`
+  - Expression-level local bindings: `{ let x = expr in body }` (lowers to `(let ((x expr)) body)`)
+- Control flow & modular calls:
+  - `(when { cond } <stmts...>)`
+  - `(if_stmt { cond } (then <stmts...>) (else <stmts...>))`
+  - `(cond ({ c1 } <stmts...>) ({ c2 } <stmts...>) [(else <stmts...>)])` (desugars to flat `if / else if / else` chains in C11)
+  - `(match <expr> (<pat> <stmts...>)+ [(else <stmts...>)])` (integer/enum dispatch with duplicate-pattern rejection and `line:col` diagnostics)
+  - `(for <iv> <start_expr> <end_expr> [(max_iters K)] [(invariant { ... })] <stmts...>)`
+  - `(return <expr>)` or `(return)` in `void` procedures
+  - Compositional DAG calls (callees verified once, instantiated via `requires`/`ensures` contracts at call sites):
+    - `(call <callee> arg1 arg2 ...)` (for `void` procedures)
+    - `(let res <ty> { <callee>(arg1, arg2, ...) })` / `(var res <ty> { <callee>(...) })`
+    - `(set_var res { <callee>(...) })` / `(set_out <out_param> { <callee>(...) })`
+
+### 5.3 Multi-Output `(out <scalar_ty>)` Definite Assignment & Aliasing Rules
+
+Erminea enforces C#-style definite assignment in Bitwuzla plus C11 `restrict` safety:
+
+1. **No uninitialized caller observation**: Every return path (including early error returns) must assign every `(out ...)` parameter via `(set_out ...)` or forwarding to a callee's `(out ...)` slot (`out_uninitialized_on_return:<name>`).
+2. **No read before write**: Reading `<out_param>` in an expression before initialization fails `out_read_uninitialized:<name>`. `(out ...)` parameters are forbidden inside `(requires ...)` and unrestricted inside `(ensures ...)`.
+3. **Disjoint `restrict` targets**: Passing two `(mut_slice ...)` or `(out ...)` arguments backed by the same variable to a call is rejected statically (`RestrictAliasingViolation`).
+
+## 6. Physical Schedules (`.sched.ermn`) & 2-Stage Autotuning
+
+A `.sched.ermn` file binds physical column layout and per-procedure loop directives without touching `.spec.ermn`:
+
+```lisp
+(host_schedule my_module_tuned
+  (layout MyModuleTable
+    (mode (groups
+      (g_hot  key_hash tag flags value hits)
+      (g_cold audit_seq audit_ts))))
+  (proc_schedule probe_4way     (unroll 4) (vectorize off))
+  (proc_schedule decay_all_hits (unroll 4) (vectorize force)))
+```
+
+- **Layout modes**: `aos` (row-major struct array), `soa` (one contiguous array per field), or `(groups (<group_name> <field>+) ...)` (hybrid hot/cold AoS-of-subsets + 1-field SoA columns).
+- **Loop directives**: `(proc_schedule <proc_name> (unroll 0|1|2|4|8|16) (vectorize auto|force|off))` emits `#pragma clang loop` unroll and vectorization hints on generated C11 loops.
+- **2-Stage `autotune-host`**:
+  - Runs multi-trial measurements (`--trials N`, clamped to `1..=31`, default `5`) and ranks candidates by **median** score with **interquartile range (IQR)** spread reporting to filter OS scheduling jitter.
+  - **Stage 1** benchmarks the synthesized physical memory layouts (`aos`, `soa`, `hot_cold_2way`, `hot_soa_cold_packed`, `pass_clusters`, `primary_read_fused`).
+  - **Stage 2** freezes the winning Stage-1 layout and benchmarks loop schedules (`u2_auto`, `u4_split_simd` disabling vectorization on early-return search loops while vectorizing bulk loops, and `u8_ilp`), asserting `erminea_bench_sink` / `checksum_u64` invariance across every candidate.
+
+## 7. Data-Parallel Kernel Extensions (`spec`)
+
+- **Narrow integer columns & byte packing**: `spec` tables accept `u8`, `u16`, `i16`, and `bool` columns alongside `f32`/`i32`/`u32`, plus `(unpack_u8 word lane)` (lane `0..=3`) and `(pack_u8x4 r g b a)` byte-packing primitives.
+- **Multi-output reductions**: A kernel may declare multiple `(reduce <op> <expr>)` clauses. Generated C11, Python, Rust, Wasm, and WebGPU bundles size `out_steps` by `tile_steps * num_reduces`.
+- **Reusable kernel templates**: `(kernel_template <tpl> (<p1> ...) <clauses...>)` and `(instantiate_kernel <kname> <tpl> (<a1> ...))` stamp out typed kernels with positional parameter substitution.
+- **Zero-copy multi-stage pipelines**: `(pipeline <name> (table <T>) (steps <k1> <k2> ...))` emits `erminea_<spec>_pipeline_<name>(...)` helpers in C11 `<spec>_bundle.h`, Python `<spec>_bundle.py`, Rust `<spec>_bundle.rs`, Wasm `_wasm.mjs`, and WebGPU `_webgpu.mjs` (recording all stages inside one `GPUCommandEncoder` with no intermediate CPU readback).
+- **Multi-workgroup WebGPU scan/compact**: For scan/compact kernels with `capacity > workgroupSize * 2` (`numWgs > 1`), `_webgpu.mjs` dispatches the 3-pass `scan_wg_local` -> `scan_wg_spine` -> `scan_wg_scatter` pipelines (falling back to single-workgroup `main` for smaller capacities).
+
+## 8. Host Boundary Design Patterns (Keeping `.ermn` Decidable & Zero-Alloc)
+
+Erminea intentionally excludes **heap-allocated strings/collections**, **general/mutual recursion**, and **function pointers/closures** so every obligation remains inside Bitwuzla's fast, quantifier-free `QF_BV` / `QF_ABV` / `QF_ABVFP` decision procedures with zero runtime allocation. When an application needs dynamic growth, callbacks, or tree traversal, structure the boundary using **Sans-I/O companion C11 headers wrapping `.ermn` kernels from the outside**:
+
+| Capability Needed | Why Excluded from Core `.ermn` | Idiomatic `.ermn` + C11 Host Pattern |
+| :--- | :--- | :--- |
+| Growable strings & dynamic containers | Heap separation logic & OOM paths break `QF_ABV` decidability and zero-alloc invariants | Write indexing, probing, and escaping over `(mut_slice u8 out_cap)` or `(cap dynamic)` tables; return `NEED_GROW` + `required_cap` via `(out u32)` and `realloc` in a thin C11 wrapper |
+| Callbacks, hooks & plugin dispatch | Unknown callee write frames & contracts break modular SMT proofs | Dispatch intra-module variants statically via `(enum ...)` + `(match ...)`; return action command tags + payload scalars via `(out ...)` for the C11 host loop to invoke external callbacks |
+| Recursive grammars & tree walks | Unbounded call stacks require quantifiers/ranking functions and risk stack overflow | Use bounded `for` loops with explicit cursor progression and fixed `MAX_DEPTH` counters/arrays, proving `O(1)` stack usage and fail-closed depth rejection simultaneously |
+| Raw buffer handoff or external C math | Arbitrary C side effects invalidate frame conditions | Use `(protocol ... (lease ... (c_abi "...")))` for pinned raw-pointer FFI slices; if pure external C helpers are ever bridged, isolate them behind explicit `requires`/`ensures` contracts with debug `assert` traps |
+
+### Example: Sans-I/O Growable Buffer Wrapper in C11
+
+Keep memory allocation in a 15-line C11 helper while proving all cursor arithmetic, escaping, and NUL-termination inside a stateless `.ermn` procedure:
+
+```c
+/* Companion C11 wrapper around a stateless `.ermn` serializer (`#define MY_CODEC_STATELESS 1`) */
+static bool my_codec_format_growable(const uint8_t *raw, uint32_t raw_len, char **buf, uint32_t *cap) {
+    uint32_t out_len = 0u, needed = 0u;
+    uint8_t status = my_codec_proc_encode_bounded(raw, raw_len, (uint8_t *)(*buf), *cap, &out_len, &needed);
+    if (status == MY_CODEC_STATUS_NEED_GROW) {
+        char * grown = (char *)realloc(*buf, (size_t)needed);
+        if (!grown) return false;
+        *buf = grown;
+        *cap = needed;
+        status = my_codec_proc_encode_bounded(raw, raw_len, (uint8_t *)(*buf), *cap, &out_len, &needed);
+    }
+    return status == MY_CODEC_STATUS_OK;
+}
+```

@@ -1,0 +1,2 @@
+(host_schedule byte_slice_parser_soa
+  (layout ParsedPacketStats (mode soa)))

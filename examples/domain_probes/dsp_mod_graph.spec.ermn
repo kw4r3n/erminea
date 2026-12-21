@@ -1,0 +1,91 @@
+;; Axis 3B: Multi-Table Relational Foreign-Key Integrity & Real-Time Audio/DSP Modulation Matrix
+(host_spec dsp_mod_graph
+  (foreign_table LfoBank (cap 64)
+    (field value     f32)
+    (field phase_inc f32))
+
+  (foreign_table VoiceParams (cap 128)
+    (field cutoff_mod f32)
+    (field pitch_mod  f32)
+    (field pan_mod    f32))
+
+  (table ModRoutes (cap 256)
+    ;; Hot audio-rate modulation routing columns
+    (field active         u8  (class hot))
+    (field dest_kind      u8  (class hot))
+    (field src_lfo        u32 (class hot) (fk LfoBank))
+    (field dst_voice      u32 (class hot) (fk VoiceParams))
+    (field amount         f32 (class hot))
+    ;; Cold control-rate smoothing & UI telemetry columns
+    (field smooth_val     f32 (class cold))
+    (field slew_coeff     f32 (class cold))
+    (field peak_meter     f32 (class cold))
+    (field ui_color_rgb   u32 (class cold))
+    (field route_group_id u16 (class cold))
+    (field bypass_mask    u16 (class cold))
+    (field clip_count     u32 (class cold)))
+
+  (context audio_rt (forbid alloc lock syscall))
+
+  (single_owner
+    (target ModRoutes)
+
+    ;; Proves at route-connection time that `lfo_id < 64` and `voice_id < 128`, establishing
+    ;; the inductive `(fk LfoBank)` and `(fk VoiceParams)` invariants for zero-check RT audio!
+    (proc connect_route_proved
+      (ctx audio_rt)
+      (write active dest_kind src_lfo dst_voice amount)
+      (params (route_id u32) (lfo_id u32) (voice_id u32) (kind u8) (amt f32))
+      (returns u32)
+      (requires { route_id < 256 && lfo_id < 64 && voice_id < 128 })
+      (ensures  { result == 1 })
+      (set_col src_lfo   route_id lfo_id)
+      (set_col dst_voice route_id voice_id)
+      (set_col dest_kind route_id kind)
+      (set_col amount    route_id amt)
+      (set_col active    route_id 1)
+      (return 1))
+
+    ;; Audio-rate inner loop: dereferences `LfoBank.value[src_lfo[r]]` and reads/accumulates
+    ;; modulation across all 256 routes with ZERO runtime bounds checks on `src_lfo` or `dst_voice`!
+    (proc eval_active_routes_rt
+      (ctx audio_rt)
+      (read active dest_kind src_lfo dst_voice amount)
+      (fk_read  (LfoBank value))
+      (fk_write (VoiceParams cutoff_mod pitch_mod pan_mod))
+      (params (block_gain f32))
+      (returns u32)
+      (var active_cnt u32 0)
+      (for r 0 256
+        (when { active[r] != 0 }
+          (let lfo_idx   u32 { src_lfo[r] })
+          (let voice_idx u32 { dst_voice[r] })
+          (let sig       f32 { (LfoBank.value[lfo_idx] * amount[r]) * block_gain })
+          (let k         u8  { dest_kind[r] })
+          (if_stmt { k == 0 }
+            (then (set_fk VoiceParams cutoff_mod voice_idx sig))
+            (else
+              (if_stmt { k == 1 }
+                (then (set_fk VoiceParams pitch_mod voice_idx sig))
+                (else (set_fk VoiceParams pan_mod voice_idx sig)))))
+          (set_var active_cnt { active_cnt + 1 })))
+      (return active_cnt))
+
+    ;; Control-rate cold telemetry & slew pass
+    (proc update_cold_telemetry
+      (ctx audio_rt)
+      (read amount slew_coeff bypass_mask)
+      (write smooth_val peak_meter clip_count)
+      (params (decay f32))
+      (returns u32)
+      (var clipped u32 0)
+      (for r 0 256
+        (when { (bypass_mask[r] & 1) == 0 }
+          (let s f32 { amount[r] * slew_coeff[r] })
+          (set_col smooth_val r s)
+          (let p f32 { if s < 0.0 { -s } else { s } })
+          (set_col peak_meter r { p * decay })
+          (when { p > 1.0 }
+            (set_var clipped { clipped + 1 })
+            (set_col clip_count r clipped))))
+      (return clipped))))

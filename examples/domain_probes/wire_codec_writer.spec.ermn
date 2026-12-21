@@ -1,0 +1,92 @@
+;; Domain 3C: Zero-Branch Proved Wire Frame & TLV Serializer (`mut_slice` + LE/BE + `copy_slice` + Modular Calls)
+(host_spec wire_codec_writer
+  (table TxChannelStats (cap 64)
+    (field pkts_sent  u32 (class hot))
+    (field bytes_sent u64 (class hot))
+    (field last_crc   u32 (class cold)))
+
+  (context net_tx_worker (forbid alloc lock syscall))
+
+  (single_owner
+    (target TxChannelStats)
+
+    ;; Writes the 12-byte wire frame header compatible with `byte_slice_parser`:
+    ;;   [0..2]  magic:    u16_le (0x4D52 = "RM")
+    ;;   [2]     opcode:   u8
+    ;;   [3]     flags:    u8
+    ;;   [4..8]  seq:      u32_le
+    ;;   [8..12] body_len: u32_le
+    ;; Bitwuzla proves bit-exact round-trip & zero field overlap for ALL 2^88 header combinations!
+    (proc write_frame_header_12b
+      (ctx net_tx_worker)
+      (params
+        (out (mut_slice u8 out_cap)) (out_cap u32)
+        (magic u16) (opcode u8) (flags u8) (seq u32) (body_len u32))
+      (returns u32)
+      (requires { out_cap >= 12 })
+      (ensures  { result == 12
+                  && read_u16_le(out, 0) == magic
+                  && read_u8(out, 2) == opcode
+                  && read_u8(out, 3) == flags
+                  && read_u32_le(out, 4) == seq
+                  && read_u32_le(out, 8) == body_len })
+      (write_u16_le out 0 magic)
+      (write_u8     out 2 opcode)
+      (write_u8     out 3 flags)
+      (write_u32_le out 4 seq)
+      (write_u32_le out 8 body_len)
+      (return 12))
+
+    ;; Modular TLV attribute writer: appends `[tag:u8, aflags:u8, pay_len:u16_le, payload...]` at `pos`
+    (proc append_tlv_bytes_proved
+      (ctx net_tx_worker)
+      (params
+        (out (mut_slice u8 out_cap)) (out_cap u32) (pos u32)
+        (tag u8) (aflags u8)
+        (pay (slice u8 pay_len)) (pay_len u32))
+      (returns u32)
+      (requires { pos <= out_cap && out_cap - pos >= 4 && pay_len <= (out_cap - pos) - 4 && pay_len <= 0xFFFF })
+      (ensures  { result == (pos + 4) + pay_len && result <= out_cap })
+      (write_u8     out pos tag)
+      (write_u8     out { pos + 1 } aflags)
+      (write_u16_le out { pos + 2 } { to_u16(pay_len) })
+      (copy_slice   out { pos + 4 } pay 0 pay_len)
+      (return { (pos + 4) + pay_len }))
+
+    ;; Composes `write_frame_header_12b` + 2 `u32` TLV records + 1 variable blob TLV via `append_tlv_bytes_proved`
+    ;; Total emitted frame = 12B hdr + 12B TLV0 + 8B TLV1 + (4B + blob_len) TLV2 = 36 + blob_len bytes!
+    (proc encode_wire_packet_zero_branch
+      (ctx net_tx_worker)
+      (write pkts_sent bytes_sent last_crc)
+      (params
+        (out (mut_slice u8 out_cap)) (out_cap u32)
+        (chan u32) (seq u32) (metric0 u32) (metric1 u32)
+        (blob (slice u8 blob_len)) (blob_len u32))
+      (returns u32)
+      (requires { chan < 64 && blob_len <= 1024 && out_cap >= 36 + blob_len })
+      (ensures  { result == 36 + blob_len && result <= out_cap })
+      (let body_len u32 { 24 + blob_len })
+      (var pos u32 { write_frame_header_12b(out, out_cap, 0x4D52, to_u8(chan), 1, seq, body_len) })
+
+      ;; TLV #0 (12B): tag=5, flags=1, pay_len=8 (metric0 + zeroed 4B pad)
+      (write_u8     out pos 5)
+      (write_u8     out { pos + 1 } 1)
+      (write_u16_le out { pos + 2 } 8)
+      (write_u32_le out { pos + 4 } metric0)
+      (fill_slice   out { pos + 8 } 4 0)
+      (set_var pos { pos + 12 })
+
+      ;; TLV #1 (8B): tag=9, flags=1, pay_len=4 (metric1)
+      (write_u8     out pos 9)
+      (write_u8     out { pos + 1 } 1)
+      (write_u16_le out { pos + 2 } 4)
+      (write_u32_le out { pos + 4 } metric1)
+      (set_var pos { pos + 8 })
+
+      ;; TLV #2 (4B + blob_len): tag=2, flags=0, variable blob copied zero-branch via modular call!
+      (set_var pos { append_tlv_bytes_proved(out, out_cap, pos, 2, 0, blob, blob_len) })
+
+      (set_col pkts_sent  chan { pkts_sent[chan] + 1 })
+      (set_col bytes_sent chan { bytes_sent[chan] + to_u64(pos) })
+      (set_col last_crc   chan { metric0 ^ metric1 ^ seq })
+      (return pos))))

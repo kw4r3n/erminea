@@ -1,0 +1,4 @@
+(host_schedule dsp_mod_graph_aos_u4_split_simd
+  (layout ModRoutes (mode aos))
+  (proc_schedule eval_active_routes_rt (unroll 4) (vectorize auto))
+  (proc_schedule update_cold_telemetry (unroll 4) (vectorize auto)))

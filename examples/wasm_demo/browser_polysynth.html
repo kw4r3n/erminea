@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Erminea WebGPU + Wasm SIMD128 Real-Time PolySynth</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; padding: 24px;
+      background: #0b0f18; color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .wrap { max-width: 1020px; margin: 0 auto; }
+    h1 { font-size: 1.25rem; margin: 0 0 6px; color: #38bdf8; }
+    .sub { color: #94a3b8; font-size: 0.86rem; margin-bottom: 18px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; align-items: center; }
+    button, select {
+      background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+      border-radius: 6px; padding: 8px 14px; font: inherit; cursor: pointer;
+    }
+    button.primary { background: #0284c7; border-color: #38bdf8; font-weight: 600; }
+    button:hover { filter: brightness(1.12); }
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 10px; margin-bottom: 16px;
+    }
+    .card {
+      background: #141b2a; border: 1px solid #1e293b; border-radius: 8px; padding: 12px;
+    }
+    .card .k { font-size: 0.74rem; color: #94a3b8; }
+    .card .v { font-size: 1.08rem; font-weight: 700; color: #34d399; margin-top: 4px; }
+    canvas {
+      width: 100%; height: 280px; background: #141b2a;
+      border: 1px solid #1e293b; border-radius: 8px; display: block;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Erminea Heterogeneous Browser PolySynth (WebGPU Compute + Wasm SIMD128)</h1>
+    <div class="sub">Bitwuzla QF_BVFP Proved Spec &rarr; 2-Stage WGSL Workgroup-SRAM Parallel Reduction &amp; Zero-Import Wasm SIMD128</div>
+    <div class="controls">
+      <button id="btnStart" class="primary">Start WebAudio (48 kHz)</button>
+      <button id="btnChord">Pluck Next Chord</button>
+      <label>Backend:
+        <select id="selBackend">
+          <option value="auto" selected>AUTO (Wasm SIMD128 &harr; WebGPU)</option>
+          <option value="webgpu">WebGPU Compute (WGSL)</option>
+          <option value="wasm_simd128">Wasm SIMD128 (CPU)</option>
+        </select>
+      </label>
+      <label>Voices:
+        <select id="selVoices">
+          <option value="64">64 voices</option>
+          <option value="256">256 voices</option>
+          <option value="1024">1,024 voices</option>
+          <option value="4096" selected>4,096 voices</option>
+          <option value="16384">16,384 voices</option>
+          <option value="65536">65,536 voices</option>
+        </select>
+      </label>
+    </div>
+    <div class="stats">
+      <div class="card"><div class="k">Active Chord / Voices</div><div class="v" id="stChord">Cmaj9 / 4,096</div></div>
+      <div class="card"><div class="k">Executed Engine / Adapter</div><div class="v" id="stEngine">Initializing...</div></div>
+      <div class="card"><div class="k">Block Latency (1,024 frames / 21.3 ms)</div><div class="v" id="stLat">-- ms</div></div>
+      <div class="card"><div class="k">48 kHz Audio Budget / Throughput</div><div class="v" id="stFlops">-- % / -- GF/s</div></div>
+    </div>
+    <canvas id="scope" width="960" height="280"></canvas>
+  </div>
+
+  <script type="module">
+    import {
+      PolySynthBrowserAuto,
+      TILE_STEPS,
+      BROWSER_WEBGPU_BREAK_EVEN_WORK,
+    } from "./poly_synth_webgpu.mjs";
+
+    const CHORDS = [
+      { name: "Cmaj9",    hz: [65.41, 130.81, 164.81, 196.00, 246.94, 293.66] },
+      { name: "Am11",     hz: [55.00, 110.00, 130.81, 164.81, 196.00, 293.66] },
+      { name: "Fmaj9#11", hz: [43.65,  87.31, 130.81, 164.81, 196.00, 246.94] },
+      { name: "G13sus4",  hz: [49.00,  98.00, 130.81, 174.61, 220.00, 329.63] },
+    ];
+
+    const BLOCK_FRAMES = 1024;
+    const TILES_PER_BLOCK = BLOCK_FRAMES / TILE_STEPS; // 8 tiles = 1,024 frames (21.33 ms @ 48 kHz)
+    const RING_CAP = 8192;
+    const RING_MASK = RING_CAP - 1;
+
+    const synth = await PolySynthBrowserAuto.create();
+    if (!synth.gpuReady) {
+      const gpuOpt = document.querySelector('#selBackend option[value="webgpu"]');
+      if (gpuOpt) {
+        gpuOpt.disabled = true;
+        gpuOpt.textContent = "WebGPU Unavailable (Fallback to Wasm)";
+      }
+    }
+
+    let voices = 4096;
+    let backendPolicy = "auto";
+    let chordIdx = 0;
+    let arena = synth.wasm.allocViews(voices, TILES_PER_BLOCK);
+    let gpuNeedsUpload = true;
+    let audioCtx = null;
+    let running = false;
+
+    const pcmRing = new Float32Array(RING_CAP);
+    let ringRead = 0;
+    let ringWrite = 0;
+    let ringCount = 0;
+    let pumpBusy = false;
+
+    const scopeRing = new Float32Array(1024);
+    let scopeWrite = 0;
+    let smoothWallUs = 0;
+    let lastGpuKernelUs = null;
+    let lastEngineText = synth.gpuReady ? `Ready (${synth.adapterLabel})` : "Wasm SIMD128 Only";
+    document.getElementById("stEngine").textContent = lastEngineText;
+
+    function triggerChord(resetPhase) {
+      arena = synth.wasm.allocViews(voices, TILES_PER_BLOCK);
+      const { phase, phase_inc, env, decay } = arena.columns;
+      const ch = CHORDS[chordIdx & 3];
+      const sr = audioCtx ? audioCtx.sampleRate : 48000;
+      for (let i = 0; i < voices; i++) {
+        const root = ch.hz[i % 6];
+        const harm = 1 + (Math.floor(i / 6) % 10);
+        const h = Math.imul(i, 2654435761) >>> 0;
+        const det = 1.0 + (((h & 1023) / 511.5) - 1.0) * 0.0035;
+        phase_inc[i] = Math.min(0.0395, Math.max(0.0005, (root * harm * det) / sr));
+        env[i] = 1.0 / (1.0 + 0.35 * (harm - 1));
+        decay[i] = 0.99988 - 0.00003 * (harm - 1);
+        if (resetPhase) phase[i] = ((h >>> 10) & 1023) / 1024.0;
+      }
+      gpuNeedsUpload = true;
+      document.getElementById("stChord").textContent = `${ch.name} / ${voices.toLocaleString()}`;
+    }
+
+    function shouldUseWebGpu() {
+      if (!synth.gpuReady) return false;
+      if (backendPolicy === "webgpu") return true;
+      if (backendPolicy === "wasm_simd128") return false;
+      return !synth.webgpu.isSoftwareAdapter && (voices * TILES_PER_BLOCK >= BROWSER_WEBGPU_BREAK_EVEN_WORK);
+    }
+
+    async function pumpBlocks() {
+      if (pumpBusy || !running) return;
+      pumpBusy = true;
+      try {
+        while (running && ringCount + BLOCK_FRAMES <= RING_CAP - BLOCK_FRAMES) {
+          const norm = 2.2 / Math.sqrt(voices);
+          const gain = 0.08;
+          let raw;
+          let wallUs;
+          if (shouldUseWebGpu()) {
+            const firstUpload = gpuNeedsUpload;
+            gpuNeedsUpload = false;
+            const res = await synth.webgpu.dispatch({
+              ...arena.columns,
+              capacity: voices,
+              numTiles: TILES_PER_BLOCK,
+              uploadColumns: firstUpload,
+              syncColumns: false,
+            });
+            raw = res.out;
+            wallUs = res.stats.wallTimeUs;
+            lastGpuKernelUs = res.stats.gpuTimeUs;
+            lastEngineText = `WebGPU (${res.stats.adapterLabel})`;
+          } else {
+            const t0 = performance.now();
+            raw = arena.run();
+            wallUs = (performance.now() - t0) * 1000.0;
+            lastGpuKernelUs = null;
+            lastEngineText = "Wasm SIMD128 (Zero-Copy)";
+          }
+          smoothWallUs = smoothWallUs === 0 ? wallUs : 0.82 * smoothWallUs + 0.18 * wallUs;
+
+          for (let s = 0; s < BLOCK_FRAMES; s++) {
+            const y = Math.tanh(raw[s] * norm);
+            scopeRing[scopeWrite] = y;
+            scopeWrite = (scopeWrite + 1) & 1023;
+            pcmRing[ringWrite] = y * gain;
+            ringWrite = (ringWrite + 1) & RING_MASK;
+          }
+          ringCount += BLOCK_FRAMES;
+        }
+      } finally {
+        pumpBusy = false;
+      }
+    }
+
+    triggerChord(true);
+
+    document.getElementById("selVoices").addEventListener("change", (e) => {
+      voices = Number(e.target.value);
+      triggerChord(true);
+      pumpBlocks();
+    });
+    document.getElementById("selBackend").addEventListener("change", (e) => {
+      backendPolicy = e.target.value;
+      gpuNeedsUpload = true;
+      pumpBlocks();
+    });
+    document.getElementById("btnChord").addEventListener("click", () => {
+      chordIdx = (chordIdx + 1) & 3;
+      triggerChord(!shouldUseWebGpu() ? false : true);
+      pumpBlocks();
+    });
+
+    document.getElementById("btnStart").addEventListener("click", async () => {
+      if (running) return;
+      audioCtx = new AudioContext({ sampleRate: 48000 });
+      await audioCtx.resume();
+      running = true;
+      triggerChord(true);
+      await pumpBlocks();
+
+      const proc = audioCtx.createScriptProcessor(BLOCK_FRAMES, 0, 2);
+      proc.onaudioprocess = (ev) => {
+        const outL = ev.outputBuffer.getChannelData(0);
+        const outR = ev.outputBuffer.getChannelData(1);
+        for (let i = 0; i < BLOCK_FRAMES; i++) {
+          let v = 0.0;
+          if (ringCount > 0) {
+            v = pcmRing[ringRead];
+            ringRead = (ringRead + 1) & RING_MASK;
+            ringCount--;
+          }
+          outL[i] = v;
+          outR[i] = v;
+        }
+        pumpBlocks();
+      };
+      proc.connect(audioCtx.destination);
+      document.getElementById("btnStart").textContent = "Playing (48 kHz Active)";
+      setInterval(() => {
+        chordIdx = (chordIdx + 1) & 3;
+        triggerChord(!shouldUseWebGpu() ? false : true);
+        pumpBlocks();
+      }, 2000);
+    });
+
+    const cvs = document.getElementById("scope");
+    const ctx = cvs.getContext("2d");
+    function draw() {
+      ctx.fillStyle = "#141b2a";
+      ctx.fillRect(0, 0, cvs.width, cvs.height);
+      ctx.strokeStyle = "#26344d";
+      ctx.beginPath();
+      ctx.moveTo(0, cvs.height / 2);
+      ctx.lineTo(cvs.width, cvs.height / 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = shouldUseWebGpu() ? "#38bdf8" : "#34d399";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let i = 0; i < 1024; i++) {
+        const v = scopeRing[(scopeWrite + i) & 1023];
+        const x = (i / 1023) * cvs.width;
+        const y = cvs.height * 0.5 - v * (cvs.height * 0.42);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      document.getElementById("stEngine").textContent = lastEngineText;
+      if (smoothWallUs > 0) {
+        const deadlineUs = (BLOCK_FRAMES / 48000) * 1e6; // 21,333.3 us
+        const wallMs = smoothWallUs / 1000.0;
+        const kernTxt = lastGpuKernelUs !== null ? ` (GPU ${lastGpuKernelUs.toFixed(1)} us)` : "";
+        document.getElementById("stLat").textContent = `${wallMs.toFixed(2)} ms${kernTxt}`;
+
+        const refUs = lastGpuKernelUs !== null && lastGpuKernelUs > 0 ? lastGpuKernelUs : smoothWallUs;
+        const gflops = (15.0 * voices * BLOCK_FRAMES) / (refUs * 1000.0);
+        const flopStr = gflops >= 1000.0 ? `${(gflops / 1000.0).toFixed(2)} TF/s` : `${gflops.toFixed(1)} GF/s`;
+        document.getElementById("stFlops").textContent = `${((smoothWallUs / deadlineUs) * 100).toFixed(1)} % / ${flopStr}`;
+      }
+      requestAnimationFrame(draw);
+    }
+    requestAnimationFrame(draw);
+  </script>
+</body>
+</html>

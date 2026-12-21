@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  BITWUZLA_VERSION: "0.8.2"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang ca-certificates curl tar unzip xz-utils
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Cache Bitwuzla binary
+        id: bitwuzla-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/bitwuzla
+          key: bitwuzla-linux-x86_64-${{ env.BITWUZLA_VERSION }}
+
+      - name: Download static Bitwuzla
+        if: steps.bitwuzla-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.local/bin /tmp/bw
+          curl -fsSL "https://github.com/bitwuzla/bitwuzla/releases/download/${BITWUZLA_VERSION}/bitwuzla-linux-x86_64-static.tar.xz" -o /tmp/bw/bw.tar.xz
+          tar -xf /tmp/bw/bw.tar.xz -C /tmp/bw
+          BW_BIN=$(find /tmp/bw -type f -name bitwuzla | head -n 1)
+          test -n "$BW_BIN"
+          install -m 0755 "$BW_BIN" ~/.local/bin/bitwuzla
+          rm -rf /tmp/bw
+
+      - name: Add Bitwuzla to PATH and verify toolchain
+        run: |
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          ~/.local/bin/bitwuzla --version
+          clang --version
+
+      - name: Run workspace test suite (including UBSan/TSan/rustc/wasm/mcp/probe/fmt)
+        run: cargo test --workspace
