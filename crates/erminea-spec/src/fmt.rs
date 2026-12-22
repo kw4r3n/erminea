@@ -1,6 +1,7 @@
 //! `fmt`: Lossless comment-, blank-line-, and `{ ... }`-preserving formatter for `.ermn`/`.sexp`
 //! files with a built-in canonical-AST equivalence safety gate.
 
+use crate::scalar_parse::scan_quoted_bytes as scan_quoted;
 use crate::sexp::{parse_sexp_many, Sexp};
 
 #[derive(Debug, Clone)]
@@ -25,22 +26,6 @@ enum RawItem {
     Infix(String),
     Comment(String),
     BlankLine,
-}
-
-fn scan_quoted(bytes: &[u8], i: &mut usize, quote: u8) -> Result<(), String> {
-    *i += 1;
-    while *i < bytes.len() {
-        let c = bytes[*i];
-        if c == b'\\' && *i + 1 < bytes.len() {
-            *i += 2;
-            continue;
-        }
-        *i += 1;
-        if c == quote {
-            return Ok(());
-        }
-    }
-    Err(format!("unterminated literal starting with `{}`", quote as char))
 }
 
 fn normalize_infix_block(raw: &str) -> String {
@@ -70,11 +55,59 @@ fn normalize_infix_block(raw: &str) -> String {
 
     if has_comment {
         let mut lines: Vec<String> = Vec::new();
-        for line in inner.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                lines.push(trimmed.to_string());
+        let mut in_quote: Option<char> = None;
+        let mut cur = String::new();
+        let mut chars = inner.char_indices().peekable();
+        let mut at_line_start = true;
+        while let Some((pos, ch)) = chars.next() {
+            if let Some(q) = in_quote {
+                cur.push(ch);
+                if ch == '\\' {
+                    if let Some((_, esc)) = chars.next() {
+                        cur.push(esc);
+                    }
+                    continue;
+                }
+                if ch == q {
+                    in_quote = None;
+                }
+                continue;
             }
+            if ch == ';' {
+                at_line_start = false;
+                let rest = &inner[pos..];
+                let end_rel = rest.find('\n').unwrap_or(rest.len());
+                cur.push_str(&rest[..end_rel]);
+                while let Some(&(next_pos, _)) = chars.peek() {
+                    if next_pos < pos + end_rel {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if ch == '\n' {
+                let end_trimmed = cur.trim_end().to_string();
+                if !end_trimmed.is_empty() {
+                    lines.push(end_trimmed);
+                }
+                cur.clear();
+                at_line_start = true;
+                continue;
+            }
+            if at_line_start && ch.is_ascii_whitespace() {
+                continue;
+            }
+            at_line_start = false;
+            if ch == '"' || ch == '\'' {
+                in_quote = Some(ch);
+            }
+            cur.push(ch);
+        }
+        let end_trimmed = cur.trim_end().to_string();
+        if !end_trimmed.is_empty() {
+            lines.push(end_trimmed);
         }
         if lines.is_empty() {
             return "{}".to_string();
@@ -354,16 +387,44 @@ fn render_infix(out: &mut String, s: &str, indent: usize) {
         out.push_str(s);
         return;
     }
-    let mut lines = s.lines();
-    if let Some(first) = lines.next() {
-        out.push_str(first);
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut line_starts = vec![0usize];
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = in_quote {
+            if c == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b';' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            in_quote = Some(c);
+        } else if c == b'\n' {
+            line_starts.push(i + 1);
+        }
+        i += 1;
     }
-    let rest: Vec<&str> = lines.collect();
-    for (idx, line) in rest.iter().enumerate() {
-        out.push('\n');
-        let line_indent = if idx + 1 == rest.len() { indent } else { indent + 2 };
-        push_indent(out, line_indent);
-        out.push_str(line);
+    for (idx, &start) in line_starts.iter().enumerate() {
+        let end = line_starts.get(idx + 1).map(|n| n - 1).unwrap_or(bytes.len());
+        if idx > 0 {
+            out.push('\n');
+            let line_indent = if idx + 1 == line_starts.len() { indent } else { indent + 2 };
+            push_indent(out, line_indent);
+        }
+        out.push_str(&s[start..end]);
     }
 }
 
@@ -546,5 +607,15 @@ mod tests {
         assert!(once.contains("; keep comment"));
         let twice = fmt_ermn_source(&once).expect("reformat multiline infix");
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn preserves_utf8_and_apostrophe_comments_inside_infix_block_idempotently() {
+        let src = "(expr { a\n  ; 日本語コメント\n  ; don't toggle quote\n  + b })\n";
+        let once = fmt_ermn_source(src).expect("format utf8/apostrophe infix");
+        assert!(once.contains("; 日本語コメント"), "UTF-8 comment mojibake: {once}");
+        assert!(once.contains("; don't toggle quote"), "apostrophe comment corrupted: {once}");
+        let twice = fmt_ermn_source(&once).expect("reformat utf8/apostrophe infix");
+        assert_eq!(once, twice, "UTF-8 infix formatting must be idempotent");
     }
 }

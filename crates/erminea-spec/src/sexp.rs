@@ -653,6 +653,19 @@ fn lex_infix(src: &str, base_sp: Span) -> Result<Vec<InfixTok>, String> {
                     col += 1;
                 }
             }
+            if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                let mut exp_i = i + 1;
+                if exp_i < bytes.len() && matches!(bytes[exp_i], b'+' | b'-') {
+                    exp_i += 1;
+                }
+                if exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
+                    while exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
+                        exp_i += 1;
+                    }
+                    col += exp_i - i;
+                    i = exp_i;
+                }
+            }
             let num_s = std::str::from_utf8(&bytes[start..i]).unwrap().to_string();
             out.push(InfixTok {
                 kind: InfixTokKind::Number(num_s),
@@ -904,7 +917,7 @@ fn parse_prefix_and_postfix(
                 let _ = op_fam;
                 return Ok((
                     Sexp::List(vec![Sexp::Atom("~".to_string(), sp), operand], sp),
-                    ExprFamily::Bitwise("~"),
+                    ExprFamily::AtomOrParen,
                 ));
             }
             let head = if u_op == "-" { "neg" } else { "not" };
@@ -1275,29 +1288,31 @@ pub(crate) fn scan_include_forms(src: &str) -> Result<Vec<(usize, usize, String,
             let mut buf = String::new();
             let mut closed = false;
             while i < bytes.len() {
-                let c = bytes[i];
-                if c == b'\\' && i + 1 < bytes.len() {
+                let ch = src[i..].chars().next().unwrap();
+                let ch_len = ch.len_utf8();
+                if ch == '\\' && i + 1 < bytes.len() {
                     i += 1;
                     col += 1;
-                    buf.push(bytes[i] as char);
-                    i += 1;
+                    let esc = src[i..].chars().next().unwrap();
+                    buf.push(esc);
+                    i += esc.len_utf8();
                     col += 1;
                     continue;
                 }
-                if c == b'"' {
+                if ch == '"' {
                     i += 1;
                     col += 1;
                     closed = true;
                     break;
                 }
-                if c == b'\n' {
+                if ch == '\n' {
                     line += 1;
                     col = 1;
                 } else {
                     col += 1;
                 }
-                buf.push(c as char);
-                i += 1;
+                buf.push(ch);
+                i += ch_len;
             }
             if !closed {
                 return Err(format!(
@@ -1347,9 +1362,21 @@ pub(crate) fn scan_include_forms(src: &str) -> Result<Vec<(usize, usize, String,
 /// and single-quoted ASCII character literals (`'A'`, `'\n'`, `'\x1b'`).
 pub fn parse_int_literal_i128(s: &str) -> Option<i128> {
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u128::from_str_radix(hex, 16).ok().map(|v| v as i128)
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let v = u128::from_str_radix(hex, 16).ok()?;
+        i128::try_from(v).ok()
     } else if let Some(hex) = s.strip_prefix("-0x").or_else(|| s.strip_prefix("-0X")) {
-        i128::from_str_radix(hex, 16).ok().map(|v| -v)
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let v = u128::from_str_radix(hex, 16).ok()?;
+        if v == (i128::MAX as u128) + 1 {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(v).ok()?.checked_neg()
+        }
     } else if s.len() >= 3 && s.starts_with('\'') && s.ends_with('\'') {
         let rest = &s.as_bytes()[1..];
         let mut i = 0usize;

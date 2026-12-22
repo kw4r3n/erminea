@@ -4,7 +4,11 @@
 
 use crate::ast::{BinIntOp, LogicOp, RelOp, ScalarType, SpecModule, TableSpec};
 use crate::interp::ColBuffer;
-use crate::sexp::{parse_int_literal_i128, Sexp};
+use crate::scalar_parse::{
+    is_reserved_spec_ident, parse_f32_finite_str, parse_i64_literal_str as parse_i64_str,
+    validate_f32_range, validate_int_range_bounds,
+};
+use crate::sexp::Sexp;
 use std::collections::{BTreeMap, HashMap};
 
 /// Runtime scalar value for discrete `state` registers and `action` parameters.
@@ -192,16 +196,6 @@ pub enum ActionExpr {
     ToU32(Box<ActionExpr>),
 }
 
-fn parse_i64_str(s: &str) -> Option<i64> {
-    parse_int_literal_i128(s).and_then(|v| {
-        if v >= i64::MIN as i128 && v <= u64::MAX as i128 {
-            Some(v as i64)
-        } else {
-            None
-        }
-    })
-}
-
 pub fn parse_action_expr(node: &Sexp) -> Result<ActionExpr, String> {
     parse_action_expr_with_consts(node, &[])
 }
@@ -210,18 +204,33 @@ pub fn parse_action_expr_with_consts(
     node: &Sexp,
     consts: &[(String, u64)],
 ) -> Result<ActionExpr, String> {
+    parse_action_expr_impl(node, consts, None, &[])
+}
+
+fn parse_action_expr_impl(
+    node: &Sexp,
+    consts: &[(String, u64)],
+    expected_table: Option<&str>,
+    bound: &[String],
+) -> Result<ActionExpr, String> {
     match node {
         Sexp::Atom(s, _) => {
             if s == "true" {
                 Ok(ActionExpr::LitBool(true))
             } else if s == "false" {
                 Ok(ActionExpr::LitBool(false))
-            } else if let Some((_, cv)) = consts.iter().find(|(n, _)| n == s) {
-                Ok(ActionExpr::LitInt(*cv as i64))
+            } else if !bound.iter().any(|b| b == s)
+                && consts.iter().any(|(n, _)| n == s)
+            {
+                let cv = consts.iter().find(|(n, _)| n == s).unwrap().1;
+                Ok(ActionExpr::LitInt(cv as i64))
             } else if let Some(iv) = parse_i64_str(s) {
                 Ok(ActionExpr::LitInt(iv))
-            } else if let Ok(fv) = s.parse::<f32>() {
-                Ok(ActionExpr::LitF32(fv))
+            } else if crate::ast::looks_like_numeric_float(s) {
+                match s.parse::<f32>() {
+                    Ok(fv) if fv.is_finite() => Ok(ActionExpr::LitF32(fv)),
+                    _ => Err(node.err(format!("non-finite float literal `{s}` in action expression"))),
+                }
             } else {
                 Ok(ActionExpr::Var(s.clone()))
             }
@@ -232,7 +241,7 @@ pub fn parse_action_expr_with_consts(
             };
             let op = head.as_atom()?;
             let args = &items[1..];
-            let parse = |n: &Sexp| parse_action_expr_with_consts(n, consts);
+            let parse = |n: &Sexp| parse_action_expr_impl(n, consts, expected_table, bound);
             let arity = |n: usize| -> Result<(), String> {
                 if args.len() != n {
                     Err(format!(
@@ -257,7 +266,14 @@ pub fn parse_action_expr_with_consts(
                 }
                 "col" => {
                     arity(3)?;
-                    let _tbl = args[0].as_atom()?;
+                    let tbl = args[0].as_atom()?;
+                    if let Some(exp_tbl) = expected_table {
+                        if tbl != exp_tbl {
+                            return Err(args[0].err(format!(
+                                "`(col {tbl} ...)` does not match bound table `{exp_tbl}`"
+                            )));
+                        }
+                    }
                     let idx = parse(&args[1])?;
                     let col = args[2].as_atom()?.to_string();
                     Ok(ActionExpr::At {
@@ -273,14 +289,23 @@ pub fn parse_action_expr_with_consts(
                     arity(2)?;
                     let bind_list = args[0].as_list()?;
                     let mut bindings = Vec::with_capacity(bind_list.len());
+                    let mut local_bound = bound.to_vec();
                     for b in bind_list {
                         let pair = b.as_list()?;
                         if pair.len() != 2 {
                             return Err(b.err("`(let ((var expr) ...) body)` binding expects 2 items"));
                         }
-                        bindings.push((pair[0].as_atom()?.to_string(), parse(&pair[1])?));
+                        let vname = pair[0].as_atom()?.to_string();
+                        let val_e =
+                            parse_action_expr_impl(&pair[1], consts, expected_table, &local_bound)?;
+                        if !local_bound.iter().any(|x| x == &vname) {
+                            local_bound.push(vname.clone());
+                        }
+                        bindings.push((vname, val_e));
                     }
-                    Ok(ActionExpr::Let(bindings, Box::new(parse(&args[1])?)))
+                    let body_e =
+                        parse_action_expr_impl(&args[1], consts, expected_table, &local_bound)?;
+                    Ok(ActionExpr::Let(bindings, Box::new(body_e)))
                 }
                 "+" => {
                     arity(2)?;
@@ -512,26 +537,21 @@ fn parse_range_pair(
     ctx: &str,
 ) -> Result<ParsedRanges, String> {
     if ty == ScalarType::F32 {
-        let lo = lo_node
-            .as_atom()?
-            .parse::<f32>()
-            .map_err(|e| format!("invalid f32 range lo in {ctx}: {e}"))?;
-        let hi = hi_node
-            .as_atom()?
-            .parse::<f32>()
-            .map_err(|e| format!("invalid f32 range hi in {ctx}: {e}"))?;
-        if lo > hi {
-            return Err(format!("range lo ({lo}) > hi ({hi}) in {ctx}"));
-        }
+        let lo = parse_f32_finite_str(lo_node.as_atom()?, &format!("{ctx} range lo"))?;
+        let hi = parse_f32_finite_str(hi_node.as_atom()?, &format!("{ctx} range hi"))?;
+        let (lo, hi) = validate_f32_range(lo, hi, ctx)?;
         Ok((Some((lo, hi)), None))
     } else if ty.is_integer() {
         let lo = parse_i64_str(lo_node.as_atom()?)
             .ok_or_else(|| format!("invalid int range lo in {ctx}"))?;
         let hi = parse_i64_str(hi_node.as_atom()?)
             .ok_or_else(|| format!("invalid int range hi in {ctx}"))?;
-        if lo > hi {
-            return Err(format!("range lo ({lo}) > hi ({hi}) in {ctx}"));
-        }
+        let (min_a, max_a, lbl) = match ty {
+            ScalarType::U32 => (0, u32::MAX as i64, "u32"),
+            ScalarType::I32 => (i32::MIN as i64, i32::MAX as i64, "i32"),
+            _ => (i64::MIN, i64::MAX, "int"),
+        };
+        let (lo, hi) = validate_int_range_bounds(lo, hi, min_a, max_a, lbl, ctx)?;
         Ok((None, Some((lo, hi))))
     } else {
         Err(format!("`(range ...)` unsupported for type `{ty:?}` in {ctx}"))
@@ -548,14 +568,20 @@ fn parse_typed_literal(ty: ScalarType, node: &Sexp, ctx: &str) -> Result<ActionV
         },
         ScalarType::U32 => {
             let iv = parse_i64_str(a).ok_or_else(|| format!("expected u32 literal in {ctx}, found `{a}`"))?;
+            if iv < 0 || iv > u32::MAX as i64 {
+                return Err(format!("u32 literal {iv} out of bounds in {ctx}"));
+            }
             Ok(ActionVal::U32(iv as u32))
         }
         ScalarType::I32 => {
             let iv = parse_i64_str(a).ok_or_else(|| format!("expected i32 literal in {ctx}, found `{a}`"))?;
+            if iv < i32::MIN as i64 || iv > i32::MAX as i64 {
+                return Err(format!("i32 literal {iv} out of bounds in {ctx}"));
+            }
             Ok(ActionVal::I32(iv as i32))
         }
         ScalarType::F32 => {
-            let fv = a.parse::<f32>().map_err(|e| format!("expected f32 literal in {ctx}: {e}"))?;
+            let fv = parse_f32_finite_str(a, ctx)?;
             Ok(ActionVal::F32(fv))
         }
         other => Err(format!(
@@ -612,6 +638,30 @@ pub fn parse_state_var(body: &[Sexp]) -> Result<StateVarSpec, String> {
         _ => ActionVal::U32(0),
     });
 
+    if let Some((lo, hi)) = range {
+        if let ActionVal::F32(fv) = init {
+            if !fv.is_finite() || fv < lo || fv > hi {
+                return Err(format!(
+                    "state `{name}` init value {fv} outside `(range {lo} {hi})`"
+                ));
+            }
+        }
+    }
+    if let Some((lo, hi)) = int_range {
+        let iv = match init {
+            ActionVal::U32(v) => Some(v as i64),
+            ActionVal::I32(v) => Some(v as i64),
+            _ => None,
+        };
+        if let Some(iv) = iv {
+            if iv < lo || iv > hi {
+                return Err(format!(
+                    "state `{name}` init value {iv} outside `(range {lo} {hi})`"
+                ));
+            }
+        }
+    }
+
     Ok(StateVarSpec {
         name,
         ty,
@@ -621,14 +671,11 @@ pub fn parse_state_var(body: &[Sexp]) -> Result<StateVarSpec, String> {
     })
 }
 
-pub fn parse_invariant(body: &[Sexp], default_table: Option<&str>) -> Result<InvariantSpec, String> {
-    parse_invariant_with_consts(body, default_table, &[])
-}
-
 pub(crate) fn parse_invariant_with_consts(
     body: &[Sexp],
     default_table: Option<&str>,
     consts: &[(String, u64)],
+    state_names: &[String],
 ) -> Result<InvariantSpec, String> {
     if body.len() < 2 {
         return Err("`(invariant <name> [(table <Tbl>)] <bool-expr>)` requires name and expression".to_string());
@@ -652,28 +699,47 @@ pub(crate) fn parse_invariant_with_consts(
 
     let table = table
         .ok_or_else(|| body[0].err(format!("invariant `{name}` must bind a `(table <Name>)`")))?;
-    let expr = parse_action_expr_with_consts(expr_node, consts)?;
+    let expr = parse_action_expr_impl(expr_node, consts, Some(&table), state_names)?;
     Ok(InvariantSpec { name, table, expr })
-}
-
-pub fn parse_discrete_action(
-    body: &[Sexp],
-    default_table: Option<&str>,
-) -> Result<ActionSpec, String> {
-    parse_discrete_action_with_consts(body, default_table, &[])
 }
 
 pub(crate) fn parse_discrete_action_with_consts(
     body: &[Sexp],
     default_table: Option<&str>,
     consts: &[(String, u64)],
+    state_names: &[String],
 ) -> Result<ActionSpec, String> {
     if body.is_empty() {
         return Err("`(action <name> ...)` requires a name".to_string());
     }
     let name = body[0].as_atom()?.to_string();
     let mut table = default_table.map(str::to_string);
-    let mut params = Vec::new();
+    let mut act_bound: Vec<String> = state_names.to_vec();
+    for clause in &body[1..] {
+        let items = clause.as_list()?;
+        match items.first().and_then(|x| x.as_atom().ok()) {
+            Some("table") => {
+                if items.len() != 2 {
+                    return Err(format!("`(table <Name>)` invalid in `(action {name})`"));
+                }
+                table = Some(items[1].as_atom()?.to_string());
+            }
+            Some("params") => {
+                for pnode in &items[1..] {
+                    if let Ok(plist) = pnode.as_list() {
+                        if let Some(Ok(pname)) = plist.first().map(|p| p.as_atom()) {
+                            if !act_bound.iter().any(|b| b == pname) {
+                                act_bound.push(pname.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let expected_tbl = table.as_deref();
+    let mut params: Vec<ActionParam> = Vec::new();
     let mut requires = Vec::new();
     let mut verify_tier = ActionVerifyTier::Proved;
     let mut modifies_cols = Vec::new();
@@ -688,12 +754,7 @@ pub(crate) fn parse_discrete_action_with_consts(
             continue;
         };
         match tag {
-            "table" => {
-                if items.len() != 2 {
-                    return Err(format!("`(table <Name>)` invalid in `(action {name})`"));
-                }
-                table = Some(items[1].as_atom()?.to_string());
-            }
+            "table" => {}
             "params" => {
                 for pnode in &items[1..] {
                     let plist = pnode.as_list()?;
@@ -703,6 +764,16 @@ pub(crate) fn parse_discrete_action_with_consts(
                         ));
                     }
                     let pname = plist[0].as_atom()?.to_string();
+                    if is_reserved_spec_ident(&pname) {
+                        return Err(plist[0].err(format!(
+                            "parameter name `{pname}` is reserved in `(action {name})`"
+                        )));
+                    }
+                    if params.iter().any(|p| p.name == pname) {
+                        return Err(plist[0].err(format!(
+                            "duplicate parameter `{pname}` in `(action {name})`"
+                        )));
+                    }
                     let pty = ScalarType::parse(plist[1].as_atom()?);
                     if !matches!(
                         pty,
@@ -740,7 +811,7 @@ pub(crate) fn parse_discrete_action_with_consts(
                 if items.len() != 2 {
                     return Err(clause.err(format!("`(requires <bool-expr>)` invalid in `(action {name})`")));
                 }
-                requires.push(parse_action_expr_with_consts(&items[1], consts)?);
+                requires.push(parse_action_expr_impl(&items[1], consts, expected_tbl, &act_bound)?);
             }
             "set_col" => {
                 if items.len() != 4 {
@@ -749,8 +820,8 @@ pub(crate) fn parse_discrete_action_with_consts(
                     )));
                 }
                 let col = items[1].as_atom()?.to_string();
-                let idx = parse_action_expr_with_consts(&items[2], consts)?;
-                let value = parse_action_expr_with_consts(&items[3], consts)?;
+                let idx = parse_action_expr_impl(&items[2], consts, expected_tbl, &act_bound)?;
+                let value = parse_action_expr_impl(&items[3], consts, expected_tbl, &act_bound)?;
                 col_mutations.push(ColMutation { col, idx, value });
             }
             "set_state" => {
@@ -760,7 +831,7 @@ pub(crate) fn parse_discrete_action_with_consts(
                     )));
                 }
                 let state_var = items[1].as_atom()?.to_string();
-                let value = parse_action_expr_with_consts(&items[2], consts)?;
+                let value = parse_action_expr_impl(&items[2], consts, expected_tbl, &act_bound)?;
                 state_mutations.push(StateMutation { state_var, value });
             }
             "verify" => {
@@ -803,7 +874,7 @@ pub(crate) fn parse_discrete_action_with_consts(
                 if items.len() != 2 {
                     return Err(clause.err(format!("`(ensures <bool-expr>)` invalid in `(action {name})`")));
                 }
-                ensures.push(parse_action_expr_with_consts(&items[1], consts)?);
+                ensures.push(parse_action_expr_impl(&items[1], consts, expected_tbl, &act_bound)?);
             }
             other => {
                 return Err(clause.err(format!("unknown clause `({other} ...)` in `(action {name})`")));
@@ -836,7 +907,7 @@ pub fn infer_action_expr_type(
     infer_action_expr_type_scoped(expr, table, states, params, &[])
 }
 
-fn infer_action_expr_type_scoped(
+pub fn infer_action_expr_type_scoped(
     expr: &ActionExpr,
     table: &TableSpec,
     states: &[StateVarSpec],
@@ -912,14 +983,19 @@ fn validate_expr_symbols_scoped(
     table: &TableSpec,
     states: &[StateVarSpec],
     params: &[ActionParam],
-    bound: &[String],
+    bound: &[(String, Option<ScalarType>)],
     allow_old: bool,
     allow_witness_k: bool,
     ctx: &str,
 ) -> Result<(), String> {
+    let typed_locals = |b: &[(String, Option<ScalarType>)]| -> Vec<(String, ScalarType)> {
+        b.iter()
+            .filter_map(|(n, t)| t.map(|ty| (n.clone(), ty)))
+            .collect()
+    };
     match expr {
         ActionExpr::Var(v) => {
-            if bound.iter().any(|b| b == v) || v == "capacity" {
+            if bound.iter().any(|(b, _)| b == v) || v == "capacity" {
                 Ok(())
             } else if v == "k" {
                 if allow_witness_k {
@@ -938,9 +1014,9 @@ fn validate_expr_symbols_scoped(
             let cs = table.find_column(col).ok_or_else(|| {
                 format!("unknown column `{col}` on table `{}` in {ctx}", table.name)
             })?;
-            if !cs.ty.is_hot_32bit() {
+            if !cs.ty.is_hot_32bit() && cs.ty != ScalarType::Bool {
                 return Err(format!(
-                    "column `{col}` of type `{:?}` is not a 32-bit hot column in {ctx}",
+                    "column `{col}` of type `{:?}` is not a 32-bit hot or bool column in {ctx}",
                     cs.ty
                 ));
             }
@@ -952,14 +1028,26 @@ fn validate_expr_symbols_scoped(
             }
             validate_expr_symbols_scoped(inner, table, states, params, bound, false, allow_witness_k, ctx)
         }
-        ActionExpr::Neg(a)
-        | ActionExpr::Abs(a)
-        | ActionExpr::BitNot(a)
-        | ActionExpr::Not(a)
-        | ActionExpr::ToF32(a)
+        ActionExpr::Not(a) => {
+            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
+            let lt = typed_locals(bound);
+            if infer_action_expr_type_scoped(a, table, states, params, &lt) != Some(ScalarType::Bool) {
+                return Err(format!("`not` operand must be `bool` in {ctx}"));
+            }
+            Ok(())
+        }
+        ActionExpr::ToF32(a)
         | ActionExpr::ToI32(a)
         | ActionExpr::ToU32(a) => {
             validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)
+        }
+        ActionExpr::Neg(a) | ActionExpr::Abs(a) | ActionExpr::BitNot(a) => {
+            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
+            let lt = typed_locals(bound);
+            if infer_action_expr_type_scoped(a, table, states, params, &lt) == Some(ScalarType::Bool) {
+                return Err(format!("numeric/bitwise unary operator cannot be applied to `bool` in {ctx}"));
+            }
+            Ok(())
         }
         ActionExpr::Add(a, b)
         | ActionExpr::Sub(a, b)
@@ -967,21 +1055,78 @@ fn validate_expr_symbols_scoped(
         | ActionExpr::Div(a, b)
         | ActionExpr::Min(a, b)
         | ActionExpr::Max(a, b)
-        | ActionExpr::BitOp(_, a, b)
-        | ActionExpr::Cmp(_, a, b)
-        | ActionExpr::Logic(_, a, b)
-        | ActionExpr::Implies(a, b) => {
-            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            validate_expr_symbols_scoped(b, table, states, params, bound, allow_old, allow_witness_k, ctx)
-        }
-        ActionExpr::Clamp(a, b, c) | ActionExpr::If(a, b, c) => {
+        | ActionExpr::BitOp(_, a, b) => {
             validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
             validate_expr_symbols_scoped(b, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            validate_expr_symbols_scoped(c, table, states, params, bound, allow_old, allow_witness_k, ctx)
+            let lt = typed_locals(bound);
+            if infer_action_expr_type_scoped(a, table, states, params, &lt) == Some(ScalarType::Bool)
+                || infer_action_expr_type_scoped(b, table, states, params, &lt) == Some(ScalarType::Bool)
+            {
+                return Err(format!("numeric/bitwise binary operator cannot be applied to `bool` in {ctx}"));
+            }
+            Ok(())
+        }
+        ActionExpr::Cmp(op, a, b) => {
+            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
+            validate_expr_symbols_scoped(b, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
+            let lt = typed_locals(bound);
+            let ta = infer_action_expr_type_scoped(a, table, states, params, &lt);
+            let tb = infer_action_expr_type_scoped(b, table, states, params, &lt);
+            if !matches!(op, RelOp::Eq | RelOp::Ne) {
+                if ta == Some(ScalarType::Bool) || tb == Some(ScalarType::Bool) {
+                    return Err(format!("ordering comparison `{op:?}` cannot be applied to `bool` in {ctx}"));
+                }
+            } else if (ta == Some(ScalarType::Bool)) != (tb == Some(ScalarType::Bool)) {
+                return Err(format!("equality comparison `{op:?}` cannot mix `bool` with non-`bool` in {ctx}"));
+            }
+            Ok(())
+        }
+        ActionExpr::Logic(_, a, b)
+        | ActionExpr::Implies(a, b) => {
+            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
+            validate_expr_symbols_scoped(b, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
+            let lt = typed_locals(bound);
+            if infer_action_expr_type_scoped(a, table, states, params, &lt) != Some(ScalarType::Bool)
+                || infer_action_expr_type_scoped(b, table, states, params, &lt) != Some(ScalarType::Bool)
+            {
+                return Err(format!("boolean logical operator requires `bool` operands in {ctx}"));
+            }
+            Ok(())
+        }
+        ActionExpr::Clamp(a, b, c) => {
+            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
+            validate_expr_symbols_scoped(b, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
+            validate_expr_symbols_scoped(c, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
+            let lt = typed_locals(bound);
+            if infer_action_expr_type_scoped(a, table, states, params, &lt) == Some(ScalarType::Bool)
+                || infer_action_expr_type_scoped(b, table, states, params, &lt) == Some(ScalarType::Bool)
+                || infer_action_expr_type_scoped(c, table, states, params, &lt) == Some(ScalarType::Bool)
+            {
+                return Err(format!("`clamp` cannot be applied to `bool` in {ctx}"));
+            }
+            Ok(())
+        }
+        ActionExpr::If(a, b, c) => {
+            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
+            validate_expr_symbols_scoped(b, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
+            validate_expr_symbols_scoped(c, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
+            let lt = typed_locals(bound);
+            if infer_action_expr_type_scoped(a, table, states, params, &lt) != Some(ScalarType::Bool) {
+                return Err(format!("`if` condition must be `bool` in {ctx}"));
+            }
+            let tb = infer_action_expr_type_scoped(b, table, states, params, &lt);
+            let tc = infer_action_expr_type_scoped(c, table, states, params, &lt);
+            if (tb == Some(ScalarType::Bool)) != (tc == Some(ScalarType::Bool)) {
+                return Err(format!("`if` branches cannot mix `bool` and non-`bool` in {ctx}"));
+            }
+            Ok(())
         }
         ActionExpr::Let(bindings, body) => {
             let mut local_bound = bound.to_vec();
             for (var, ve) in bindings {
+                if is_reserved_spec_ident(var) {
+                    return Err(format!("`let {var}` uses reserved identifier `{var}` in {ctx}"));
+                }
                 validate_expr_symbols_scoped(
                     ve,
                     table,
@@ -992,7 +1137,10 @@ fn validate_expr_symbols_scoped(
                     allow_witness_k,
                     ctx,
                 )?;
-                local_bound.push(var.clone());
+                let lt = typed_locals(&local_bound);
+                let inferred = infer_action_expr_type_scoped(ve, table, states, params, &lt)
+                    .or(Some(ScalarType::U32));
+                local_bound.push((var.clone(), inferred));
             }
             validate_expr_symbols_scoped(
                 body,
@@ -1022,6 +1170,9 @@ pub fn validate_spec_actions(spec: &SpecModule) -> Result<(), String> {
             true,
             &format!("invariant `{}`", inv.name),
         )?;
+        if infer_action_expr_type(&inv.expr, tbl, &spec.states, &[]) != Some(ScalarType::Bool) {
+            return Err(format!("invariant `{}` expression must be `bool`", inv.name));
+        }
     }
 
     for act in &spec.discrete_actions {
@@ -1031,25 +1182,45 @@ pub fn validate_spec_actions(spec: &SpecModule) -> Result<(), String> {
         let ctx = format!("action `{}`", act.name);
         for req in &act.requires {
             validate_expr_symbols(req, tbl, &spec.states, &act.params, false, false, &ctx)?;
+            if infer_action_expr_type(req, tbl, &spec.states, &act.params) != Some(ScalarType::Bool) {
+                return Err(format!("`(requires ...)` must be `bool` in {ctx}"));
+            }
         }
         for cm in &act.col_mutations {
             let cs = tbl.find_column(&cm.col).ok_or_else(|| {
                 format!("`(set_col {} ...)` references unknown column in {ctx}", cm.col)
             })?;
-            if !cs.ty.is_hot_32bit() {
-                return Err(format!("column `{}` is not a 32-bit column in {ctx}", cm.col));
+            if !cs.ty.is_hot_32bit() && cs.ty != ScalarType::Bool {
+                return Err(format!(
+                    "column `{}` of type `{:?}` is not a 32-bit hot or bool column in {ctx}",
+                    cm.col, cs.ty
+                ));
             }
             validate_expr_symbols(&cm.idx, tbl, &spec.states, &act.params, false, false, &ctx)?;
             validate_expr_symbols(&cm.value, tbl, &spec.states, &act.params, false, false, &ctx)?;
+            let vty = infer_action_expr_type(&cm.value, tbl, &spec.states, &act.params);
+            if cs.ty == ScalarType::Bool && vty != Some(ScalarType::Bool) {
+                return Err(format!("`(set_col {} ...)` requires a `bool` value in {ctx}", cm.col));
+            }
+            if cs.ty != ScalarType::Bool && vty == Some(ScalarType::Bool) {
+                return Err(format!("`(set_col {} ...)` cannot assign `bool` to `{:?}` column in {ctx}", cm.col, cs.ty));
+            }
         }
         for sm in &act.state_mutations {
-            if !spec.states.iter().any(|s| s.name == sm.state_var) {
-                return Err(format!(
+            let st_def = spec.states.iter().find(|s| s.name == sm.state_var).ok_or_else(|| {
+                format!(
                     "`(set_state {} ...)` references undeclared state variable in {ctx}",
                     sm.state_var
-                ));
-            }
+                )
+            })?;
             validate_expr_symbols(&sm.value, tbl, &spec.states, &act.params, false, false, &ctx)?;
+            let vty = infer_action_expr_type(&sm.value, tbl, &spec.states, &act.params);
+            if st_def.ty == ScalarType::Bool && vty != Some(ScalarType::Bool) {
+                return Err(format!("`(set_state {} ...)` requires a `bool` value in {ctx}", sm.state_var));
+            }
+            if st_def.ty != ScalarType::Bool && vty == Some(ScalarType::Bool) {
+                return Err(format!("`(set_state {} ...)` cannot assign `bool` to `{:?}` state in {ctx}", sm.state_var, st_def.ty));
+            }
         }
         for mc in &act.modifies_cols {
             if tbl.find_column(mc).is_none() {
@@ -1063,6 +1234,9 @@ pub fn validate_spec_actions(spec: &SpecModule) -> Result<(), String> {
         }
         for ens in &act.ensures {
             validate_expr_symbols(ens, tbl, &spec.states, &act.params, true, true, &ctx)?;
+            if infer_action_expr_type(ens, tbl, &spec.states, &act.params) != Some(ScalarType::Bool) {
+                return Err(format!("`(ensures ...)` must be `bool` in {ctx}"));
+            }
         }
     }
     Ok(())
@@ -1092,7 +1266,12 @@ struct EvalCtx<'a> {
     use_old: bool,
 }
 
-fn read_col_val(cols: &HashMap<String, ColBuffer>, col: &str, idx: u32) -> Result<ActionVal, String> {
+fn read_col_val(
+    cols: &HashMap<String, ColBuffer>,
+    col: &str,
+    idx: u32,
+    col_ty: ScalarType,
+) -> Result<ActionVal, String> {
     let buf = cols
         .get(col)
         .ok_or_else(|| format!("missing column buffer `{col}`"))?;
@@ -1103,10 +1282,11 @@ fn read_col_val(cols: &HashMap<String, ColBuffer>, col: &str, idx: u32) -> Resul
             buf.len()
         ));
     }
-    match buf {
-        ColBuffer::F32(v) => Ok(ActionVal::F32(v[i])),
-        ColBuffer::I32(v) => Ok(ActionVal::I32(v[i])),
-        ColBuffer::U32(v) => Ok(ActionVal::U32(v[i])),
+    match (buf, col_ty) {
+        (ColBuffer::F32(v), _) => Ok(ActionVal::F32(v[i])),
+        (ColBuffer::I32(v), _) => Ok(ActionVal::I32(v[i])),
+        (ColBuffer::U32(v), ScalarType::Bool) => Ok(ActionVal::Bool(v[i] != 0)),
+        (ColBuffer::U32(v), _) => Ok(ActionVal::U32(v[i])),
     }
 }
 
@@ -1214,14 +1394,18 @@ fn eval_action_expr(
         ActionExpr::At { col, idx } => {
             let iv = eval_action_expr(idx, ctx, Some(ScalarType::U32))?.as_u32();
             let cols = if ctx.use_old { ctx.old_cols } else { ctx.new_cols };
-            read_col_val(cols, col, iv)
+            let col_ty = ctx
+                .table
+                .find_column(col)
+                .map(|c| c.ty)
+                .unwrap_or(ScalarType::U32);
+            read_col_val(cols, col, iv, col_ty)
         }
         ActionExpr::Old(inner) => {
-            let mut old_ctx = EvalCtx {
+            let old_ctx = EvalCtx {
                 use_old: true,
                 ..*ctx
             };
-            let _ = &mut old_ctx;
             eval_action_expr(inner, &old_ctx, hint)
         }
         ActionExpr::Not(a) => Ok(ActionVal::Bool(!eval_action_expr(a, ctx, Some(ScalarType::Bool))?.as_bool()?)),
@@ -1257,7 +1441,14 @@ fn eval_action_expr(
                 eval_action_expr(f, ctx, ty)
             }
         }
-        ActionExpr::ToF32(a) => Ok(ActionVal::F32(eval_action_expr(a, ctx, None)?.as_f32())),
+        ActionExpr::ToF32(a) => {
+            let hint_a = if matches!(a.as_ref(), ActionExpr::LitInt(v) if *v < 0) {
+                Some(ScalarType::I32)
+            } else {
+                None
+            };
+            Ok(ActionVal::F32(eval_action_expr(a, ctx, hint_a)?.as_f32()))
+        }
         ActionExpr::ToI32(a) => Ok(ActionVal::I32(eval_action_expr(a, ctx, None)?.as_i32())),
         ActionExpr::ToU32(a) => Ok(ActionVal::U32(eval_action_expr(a, ctx, None)?.as_u32())),
         ActionExpr::BitNot(a) => {
@@ -1360,6 +1551,7 @@ fn eval_action_expr(
             let va = eval_action_expr(a, ctx, Some(ty))?;
             match ty {
                 ScalarType::I32 => Ok(ActionVal::I32(va.as_i32().wrapping_neg())),
+                ScalarType::U32 => Ok(ActionVal::U32(0u32.wrapping_sub(va.as_u32()))),
                 _ => Ok(ActionVal::F32(-va.as_f32())),
             }
         }
@@ -1368,6 +1560,7 @@ fn eval_action_expr(
             let va = eval_action_expr(a, ctx, Some(ty))?;
             match ty {
                 ScalarType::I32 => Ok(ActionVal::I32(va.as_i32().wrapping_abs())),
+                ScalarType::U32 => Ok(ActionVal::U32(va.as_u32())),
                 _ => Ok(ActionVal::F32(va.as_f32().abs())),
             }
         }
@@ -1665,5 +1858,33 @@ mod tests {
         assert!(run_spec_action_typed(&spec, "flip", &mut st, &mut cols, &params, true).unwrap());
         assert_eq!(cols["m"], ColBuffer::U32(vec![1, 1, 0, 1]));
         assert_eq!(st["cur"], ActionVal::U32(1));
+    }
+
+    #[test]
+    fn action_reads_and_writes_bool_column() {
+        let src = r#"
+        (spec act_bool_col
+          (table T (key id u32) (capacity 4)
+            (col flag bool))
+          (state seen_true bool (init false))
+          (action toggle (table T)
+            (params (idx u32))
+            (requires (< idx capacity))
+            (set_col flag idx (not (at flag idx)))
+            (set_state seen_true (at flag idx))
+            (ensures (= (at flag idx) (not (old (at flag idx)))))))
+        "#;
+        let spec = parse_spec_sexp(src).expect("parse act_bool_col");
+        let mut st = init_spec_state(&spec);
+        let mut cols = HashMap::new();
+        cols.insert("flag".to_string(), ColBuffer::U32(vec![0, 1, 0, 0]));
+        let mut params = BTreeMap::new();
+        params.insert("idx".to_string(), ActionVal::U32(0));
+        assert!(run_spec_action_typed(&spec, "toggle", &mut st, &mut cols, &params, true).unwrap());
+        assert_eq!(cols["flag"], ColBuffer::U32(vec![1, 1, 0, 0]));
+        assert_eq!(st["seen_true"], ActionVal::Bool(false));
+        assert!(run_spec_action_typed(&spec, "toggle", &mut st, &mut cols, &params, true).unwrap());
+        assert_eq!(cols["flag"], ColBuffer::U32(vec![0, 1, 0, 0]));
+        assert_eq!(st["seen_true"], ActionVal::Bool(true));
     }
 }

@@ -7,7 +7,7 @@ use crate::{
     doctor_report_json, host_proof_report_to_json, load_and_prove_host_for_emit, probe_spec_path,
     write_lockfile,
 };
-use erminea_ir::{host_proto_c, host_rust};
+use erminea_ir::host_proto_c;
 use erminea_judge::host_autotune::benchmark_candidates_synthetic;
 use erminea_judge::{prove_host_protocol_smt, prove_spec_actions_smt_with_lock};
 use erminea_spec::host_proto::{
@@ -27,6 +27,20 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 enum Framing {
     Newline,
     ContentLength,
+}
+
+pub fn run_mcp_cmd(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!("Usage: erminea mcp");
+        eprintln!("Runs the JSON-RPC 2.0 MCP server over stdin/stdout.");
+        return 0;
+    }
+    if let Some(bad) = args.first() {
+        eprintln!("unknown `mcp` argument `{bad}`");
+        eprintln!("Usage: erminea mcp");
+        return 1;
+    }
+    run_mcp_stdio()
 }
 
 pub fn run_mcp_stdio() -> i32 {
@@ -78,11 +92,12 @@ fn read_next_message<R: BufRead>(reader: &mut R) -> Result<Option<(Framing, Stri
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('{') {
+        let first_header = parse_framed_header(trimmed)?;
+        if !first_header.is_header {
             return Ok(Some((Framing::Newline, trimmed.to_string())));
         }
 
-        let mut content_len: Option<usize> = parse_content_length_header(trimmed)?;
+        let mut content_len: Option<usize> = first_header.content_length;
         loop {
             line.clear();
             let hn = reader
@@ -95,7 +110,8 @@ fn read_next_message<R: BufRead>(reader: &mut R) -> Result<Option<(Framing, Stri
             if htrim.is_empty() {
                 break;
             }
-            if let Some(len) = parse_content_length_header(htrim)? {
+            let next_header = parse_framed_header(htrim)?;
+            if let Some(len) = next_header.content_length {
                 content_len = Some(len);
             }
         }
@@ -117,18 +133,39 @@ fn read_next_message<R: BufRead>(reader: &mut R) -> Result<Option<(Framing, Stri
     }
 }
 
-fn parse_content_length_header(header_line: &str) -> Result<Option<usize>, String> {
+struct ParsedHeader {
+    is_header: bool,
+    content_length: Option<usize>,
+}
+
+fn parse_framed_header(header_line: &str) -> Result<ParsedHeader, String> {
     let Some((name, val)) = header_line.split_once(':') else {
-        return Ok(None);
+        return Ok(ParsedHeader {
+            is_header: false,
+            content_length: None,
+        });
     };
-    if !name.trim().eq_ignore_ascii_case("content-length") {
-        return Ok(None);
+    let hname = name.trim();
+    if hname.eq_ignore_ascii_case("content-type") {
+        return Ok(ParsedHeader {
+            is_header: true,
+            content_length: None,
+        });
+    }
+    if !hname.eq_ignore_ascii_case("content-length") {
+        return Ok(ParsedHeader {
+            is_header: false,
+            content_length: None,
+        });
     }
     let len = val
         .trim()
         .parse::<usize>()
         .map_err(|e| format!("invalid Content-Length value `{}`: {e}", val.trim()))?;
-    Ok(Some(len))
+    Ok(ParsedHeader {
+        is_header: true,
+        content_length: Some(len),
+    })
 }
 
 fn write_message<W: Write>(writer: &mut W, framing: Framing, payload: &str) -> Result<(), String> {
@@ -181,9 +218,20 @@ fn mcp_tool_result(payload: &JsonValue, is_error: bool) -> JsonValue {
 }
 
 fn dispatch_jsonrpc(req: &JsonValue) -> Option<JsonValue> {
+    if req.as_object().is_none() {
+        return Some(jsonrpc_error(
+            JsonValue::Null,
+            -32600,
+            "Invalid Request: expected JSON object",
+        ));
+    }
     let id = req.get("id").cloned();
     let Some(method) = req.get("method").and_then(JsonValue::as_str) else {
-        return id.map(|req_id| jsonrpc_error(req_id, -32600, "Invalid Request: missing method"));
+        return Some(jsonrpc_error(
+            id.unwrap_or(JsonValue::Null),
+            -32600,
+            "Invalid Request: missing method",
+        ));
     };
 
     // JSON-RPC 2.0 notifications omit `id` and never expect a reply.
@@ -229,9 +277,17 @@ fn dispatch_jsonrpc(req: &JsonValue) -> Option<JsonValue> {
                 ));
             };
             let empty = JsonValue::Object(Vec::new());
-            let args = params
-                .and_then(|p| p.get("arguments"))
-                .unwrap_or(&empty);
+            let args = match params.and_then(|p| p.get("arguments")) {
+                None | Some(JsonValue::Null) => &empty,
+                Some(v) if v.as_object().is_some() => v,
+                Some(_) => {
+                    return Some(jsonrpc_error(
+                        req_id,
+                        -32602,
+                        "Invalid params: `arguments` must be a JSON object",
+                    ));
+                }
+            };
             let (payload, is_error) = call_tool(tool_name, args);
             Some(jsonrpc_ok(req_id, mcp_tool_result(&payload, is_error)))
         }
@@ -273,6 +329,10 @@ fn tool_definitions() -> Vec<JsonValue> {
                 "properties": {
                     "spec_path": { "type": "string" },
                     "forbid_assumed": { "type": "boolean" },
+                    "lock_assumed": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                    },
                 },
                 "required": ["spec_path"],
             },
@@ -291,19 +351,6 @@ fn tool_definitions() -> Vec<JsonValue> {
         json_val!({
             "name": "erminea_emit_host_c",
             "description": "Prove a host_spec (+ optional host_schedule) via Bitwuzla and emit a single-header C11 file.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "spec_path": { "type": "string" },
-                    "sched_path": { "type": "string" },
-                    "out_path": { "type": "string" },
-                },
-                "required": ["spec_path", "out_path"],
-            },
-        }),
-        json_val!({
-            "name": "erminea_emit_host_rust",
-            "description": "Prove a host_spec (+ optional host_schedule) via Bitwuzla and emit a zero-dependency Rust module.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -347,6 +394,37 @@ fn require_str<'a>(args: &'a JsonValue, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing required string argument `{key}`"))
 }
 
+fn optional_str<'a>(args: &'a JsonValue, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be a string")),
+    }
+}
+
+fn optional_usize_range(
+    args: &JsonValue,
+    key: &str,
+    min: i64,
+    max: i64,
+    default: usize,
+) -> Result<usize, String> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(v) => {
+            let Some(n) = v.as_i64() else {
+                return Err(format!("`{key}` must be an integer in [{min}, {max}]"));
+            };
+            if n < min || n > max {
+                return Err(format!("`{key}` ({n}) must be in [{min}, {max}]"));
+            }
+            Ok(n as usize)
+        }
+    }
+}
+
 fn err_payload(msg: String) -> (JsonValue, bool) {
     (json_val!({ "ok": false, "error": msg }), true)
 }
@@ -354,14 +432,13 @@ fn err_payload(msg: String) -> (JsonValue, bool) {
 fn call_tool(name: &str, args: &JsonValue) -> (JsonValue, bool) {
     match name {
         "erminea_doctor" => {
-            let (_ready, report) = doctor_report_json();
-            (report, false)
+            let (ready, report) = doctor_report_json();
+            (report, !ready)
         }
         "erminea_prove_host" => tool_prove_host(args),
         "erminea_prove_actions" => tool_prove_actions(args),
         "erminea_probe" => tool_probe(args),
         "erminea_emit_host_c" => tool_emit_host_c(args),
-        "erminea_emit_host_rust" => tool_emit_host_rust(args),
         "erminea_autotune_host" => tool_autotune_host(args),
         "erminea_canon_sexp" => tool_canon_sexp(args),
         other => err_payload(format!("unknown tool `{other}`")),
@@ -373,11 +450,15 @@ fn tool_prove_host(args: &JsonValue) -> (JsonValue, bool) {
         Ok(s) => s,
         Err(e) => return err_payload(e),
     };
+    let sched_opt = match optional_str(args, "sched_path") {
+        Ok(v) => v,
+        Err(e) => return err_payload(e),
+    };
     let spec = match load_host_spec_from_path(Path::new(spec_path)) {
         Ok(s) => s,
         Err(e) => return err_payload(format!("in `{spec_path}`: {e}")),
     };
-    let sched = match args.get("sched_path").and_then(JsonValue::as_str) {
+    let sched = match sched_opt {
         Some(sp) => match load_host_schedule_from_path(Path::new(sp)) {
             Ok(sc) => Some(sc),
             Err(e) => return err_payload(format!("in `{sp}`: {e}")),
@@ -401,10 +482,28 @@ fn tool_prove_actions(args: &JsonValue) -> (JsonValue, bool) {
         Ok(s) => s,
         Err(e) => return err_payload(e),
     };
-    let forbid_assumed = args
-        .get("forbid_assumed")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
+    let forbid_assumed = match args.get("forbid_assumed") {
+        None | Some(JsonValue::Null) => false,
+        Some(JsonValue::Bool(b)) => *b,
+        Some(_) => return err_payload("`forbid_assumed` must be a boolean".to_string()),
+    };
+    let lock_assumed: Option<Vec<String>> = match args.get("lock_assumed") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return err_payload("`lock_assumed` entries must be strings".to_string());
+                };
+                out.push(s.to_string());
+            }
+            Some(out)
+        }
+        Some(_) => return err_payload("`lock_assumed` must be an array of strings".to_string()),
+    };
+    if forbid_assumed && lock_assumed.is_some() {
+        return err_payload("cannot combine `forbid_assumed` and `lock_assumed`".to_string());
+    }
     let spec = match parse_spec_sexp_from_path(Path::new(spec_path)) {
         Ok(s) => s,
         Err(e) => return err_payload(format!("in `{spec_path}`: {e}")),
@@ -414,7 +513,7 @@ fn tool_prove_actions(args: &JsonValue) -> (JsonValue, bool) {
     let lock = if forbid_assumed {
         Some(&empty_lock[..])
     } else {
-        None
+        lock_assumed.as_deref()
     };
     let action_report = prove_spec_actions_smt_with_lock(&spec, lock);
     let ok = proto_ok && action_report.all_proved;
@@ -447,7 +546,13 @@ fn tool_emit_host_c(args: &JsonValue) -> (JsonValue, bool) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return err_payload(e),
     };
-    let sched_path = args.get("sched_path").and_then(JsonValue::as_str);
+    let sched_path = match optional_str(args, "sched_path") {
+        Ok(v) => v,
+        Err(e) => return err_payload(e),
+    };
+    if let Err(e) = crate::reject_source_output_path(out_path) {
+        return err_payload(e);
+    }
     let (spec, sched, rep) = match load_and_prove_host_for_emit(spec_path, sched_path) {
         Ok(t) => t,
         Err((_, Some(j))) => return (j, true),
@@ -457,16 +562,7 @@ fn tool_emit_host_c(args: &JsonValue) -> (JsonValue, bool) {
     if let Err(e) = write_lockfile(out_path, &hdr) {
         return err_payload(e);
     }
-    let layout_lbl = if spec
-        .single_owner
-        .as_ref()
-        .is_some_and(|so| !so.has_target_table())
-        && spec.protocol.is_none()
-    {
-        "stateless"
-    } else {
-        sched.mode.label()
-    };
+    let layout_lbl = crate::host_layout_label(&spec, &sched);
     (
         json_val!({
             "ok": true,
@@ -479,58 +575,19 @@ fn tool_emit_host_c(args: &JsonValue) -> (JsonValue, bool) {
     )
 }
 
-fn tool_emit_host_rust(args: &JsonValue) -> (JsonValue, bool) {
-    let (spec_path, out_path) = match (require_str(args, "spec_path"), require_str(args, "out_path"))
-    {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(e), _) | (_, Err(e)) => return err_payload(e),
-    };
-    let sched_path = args.get("sched_path").and_then(JsonValue::as_str);
-    let (spec, sched, rep) = match load_and_prove_host_for_emit(spec_path, sched_path) {
-        Ok(t) => t,
-        Err((_, Some(j))) => return (j, true),
-        Err((msg, None)) => return err_payload(msg),
-    };
-    let rs_src = match host_rust::emit_host_rust_module(&spec, &sched) {
-        Ok(s) => s,
-        Err(e) => return err_payload(format!("Rust codegen failed: {e}")),
-    };
-    if let Err(e) = write_lockfile(out_path, &rs_src) {
-        return err_payload(e);
-    }
-    let layout_lbl = if spec
-        .single_owner
-        .as_ref()
-        .is_some_and(|so| !so.has_target_table())
-        && spec.protocol.is_none()
-    {
-        "stateless"
-    } else {
-        sched.mode.label()
-    };
-    (
-        json_val!({
-            "ok": true,
-            "out_path": out_path,
-            "bytes": rs_src.len(),
-            "layout": layout_lbl,
-            "total_solver_ms": rep.total_solver_ms,
-        }),
-        false,
-    )
-}
-
 fn tool_autotune_host(args: &JsonValue) -> (JsonValue, bool) {
     let spec_path = match require_str(args, "spec_path") {
         Ok(s) => s,
         Err(e) => return err_payload(e),
     };
-    let trials = args
-        .get("trials")
-        .and_then(JsonValue::as_i64)
-        .map(|n| n.clamp(1, 31) as usize)
-        .unwrap_or(5);
-    let out_path = args.get("out_path").and_then(JsonValue::as_str);
+    let trials = match optional_usize_range(args, "trials", 1, 31, 5) {
+        Ok(n) => n,
+        Err(e) => return err_payload(e),
+    };
+    let out_path = match optional_str(args, "out_path") {
+        Ok(v) => v,
+        Err(e) => return err_payload(e),
+    };
 
     let spec = match load_host_spec_from_path(Path::new(spec_path)) {
         Ok(s) => s,
@@ -552,6 +609,19 @@ fn tool_autotune_host(args: &JsonValue) -> (JsonValue, bool) {
         Ok(r) => r,
         Err(e) => return err_payload(format!("autotune failed: {e}")),
     };
+    let ref_chk = results.first().and_then(|r| r.checksum);
+    if let Some(expected_chk) = ref_chk {
+        for r in &results {
+            if let Some(c) = r.checksum {
+                if c != expected_chk {
+                    return err_payload(format!(
+                        "checksum mismatch between `{}` (0x{:x}) and `{}` (0x{:x})",
+                        results[0].schedule.name, expected_chk, r.schedule.name, c
+                    ));
+                }
+            }
+        }
+    }
     results.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
     let Some(mut winner) = results.first().cloned() else {
         return err_payload("autotune synthesized no candidate schedules".to_string());
@@ -559,14 +629,30 @@ fn tool_autotune_host(args: &JsonValue) -> (JsonValue, bool) {
 
     let stage2_variants = synthesize_proc_loop_schedule_variants(&spec, &winner.schedule);
     if !stage2_variants.is_empty() {
-        if let Ok(mut s2) = benchmark_candidates_synthetic(&spec, &stage2_variants, trials) {
-            s2.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
-            if let Some(best_s2) = s2.first() {
-                if best_s2.median_score < winner.median_score {
-                    winner = best_s2.clone();
+        let mut s2 = match benchmark_candidates_synthetic(&spec, &stage2_variants, trials) {
+            Ok(r) => r,
+            Err(e) => return err_payload(format!("autotune stage-2 failed: {e}")),
+        };
+        if let Some(expected_chk) = ref_chk {
+            for r in &s2 {
+                if let Some(c) = r.checksum {
+                    if c != expected_chk {
+                        return err_payload(format!(
+                            "stage-2 checksum mismatch between `{}` (0x{:x}) and `{}` (0x{:x})",
+                            winner.schedule.name, expected_chk, r.schedule.name, c
+                        ));
+                    }
                 }
             }
         }
+        s2.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
+        if let Some(best_s2) = s2.first() {
+            if best_s2.median_score < winner.median_score {
+                winner = best_s2.clone();
+            }
+        }
+        results.extend(s2);
+        results.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
     }
 
     if let Some(p) = out_path {
@@ -580,7 +666,7 @@ fn tool_autotune_host(args: &JsonValue) -> (JsonValue, bool) {
         .map(|r| {
             json_val!({
                 "schedule": r.schedule.name,
-                "layout": r.schedule.mode.label(),
+                "layout": crate::host_layout_label(&spec, &r.schedule),
                 "median_score": r.median_score,
                 "unit": r.unit,
                 "checksum": r.checksum,
@@ -594,7 +680,7 @@ fn tool_autotune_host(args: &JsonValue) -> (JsonValue, bool) {
             "spec": spec.name,
             "trials": trials,
             "winner": winner.schedule.name,
-            "winner_layout": winner.schedule.mode.label(),
+            "winner_layout": crate::host_layout_label(&spec, &winner.schedule),
             "winner_median_score": winner.median_score,
             "winner_unit": winner.unit,
             "out_path": out_path,

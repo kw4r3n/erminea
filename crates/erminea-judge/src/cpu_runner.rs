@@ -64,220 +64,57 @@ erminea_spec::impl_struct_to_json!(CpuPerfMetrics {
     note,
 });
 
+macro_rules! dispatch_ciface_arities {
+    ($raw_fn:expr, $args:expr; $( $n:expr => ( $( $idx:tt : $pt:ident ),+ ) ),+ $(,)?) => {
+        match $args.len() {
+            $(
+                $n => {
+                    let f: unsafe extern "C" fn( $( $pt<T> ),+ ) = transmute($raw_fn);
+                    f( $( &mut $args[$idx] ),+ );
+                }
+            )+
+            other => {
+                return Err(format!(
+                    "unsupported _mlir_ciface_ memref parameter count {other} (supported: 2..=26)"
+                ))
+            }
+        }
+    };
+}
+
 #[inline]
 unsafe fn invoke_resolved_ciface<T>(
     raw_fn: *mut c_void,
     args: &mut [StridedMemRef1D<T>],
 ) -> Result<(), String> {
     type P<T> = *mut StridedMemRef1D<T>;
-    match args.len() {
-        2 => {
-            let f: unsafe extern "C" fn(P<T>, P<T>) = transmute(raw_fn);
-            f(&mut args[0], &mut args[1]);
-        }
-        3 => {
-            let f: unsafe extern "C" fn(P<T>, P<T>, P<T>) = transmute(raw_fn);
-            f(&mut args[0], &mut args[1], &mut args[2]);
-        }
-        4 => {
-            let f: unsafe extern "C" fn(P<T>, P<T>, P<T>, P<T>) = transmute(raw_fn);
-            f(&mut args[0], &mut args[1], &mut args[2], &mut args[3]);
-        }
-        5 => {
-            let f: unsafe extern "C" fn(P<T>, P<T>, P<T>, P<T>, P<T>) = transmute(raw_fn);
-            f(
-                &mut args[0],
-                &mut args[1],
-                &mut args[2],
-                &mut args[3],
-                &mut args[4],
-            );
-        }
-        6 => {
-            let f: unsafe extern "C" fn(P<T>, P<T>, P<T>, P<T>, P<T>, P<T>) = transmute(raw_fn);
-            f(
-                &mut args[0],
-                &mut args[1],
-                &mut args[2],
-                &mut args[3],
-                &mut args[4],
-                &mut args[5],
-            );
-        }
-        7 => {
-            let f: unsafe extern "C" fn(P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>) =
-                transmute(raw_fn);
-            f(
-                &mut args[0],
-                &mut args[1],
-                &mut args[2],
-                &mut args[3],
-                &mut args[4],
-                &mut args[5],
-                &mut args[6],
-            );
-        }
-        8 => {
-            let f: unsafe extern "C" fn(P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>) =
-                transmute(raw_fn);
-            f(
-                &mut args[0],
-                &mut args[1],
-                &mut args[2],
-                &mut args[3],
-                &mut args[4],
-                &mut args[5],
-                &mut args[6],
-                &mut args[7],
-            );
-        }
-        9 => {
-            let f: unsafe extern "C" fn(P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>) =
-                transmute(raw_fn);
-            f(
-                &mut args[0],
-                &mut args[1],
-                &mut args[2],
-                &mut args[3],
-                &mut args[4],
-                &mut args[5],
-                &mut args[6],
-                &mut args[7],
-                &mut args[8],
-            );
-        }
-        10 => {
-            let f: unsafe extern "C" fn(
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-            ) = transmute(raw_fn);
-            f(
-                &mut args[0],
-                &mut args[1],
-                &mut args[2],
-                &mut args[3],
-                &mut args[4],
-                &mut args[5],
-                &mut args[6],
-                &mut args[7],
-                &mut args[8],
-                &mut args[9],
-            );
-        }
-        11 => {
-            let f: unsafe extern "C" fn(
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-            ) = transmute(raw_fn);
-            f(
-                &mut args[0],
-                &mut args[1],
-                &mut args[2],
-                &mut args[3],
-                &mut args[4],
-                &mut args[5],
-                &mut args[6],
-                &mut args[7],
-                &mut args[8],
-                &mut args[9],
-                &mut args[10],
-            );
-        }
-        12 => {
-            let f: unsafe extern "C" fn(
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-                P<T>,
-            ) = transmute(raw_fn);
-            f(
-                &mut args[0],
-                &mut args[1],
-                &mut args[2],
-                &mut args[3],
-                &mut args[4],
-                &mut args[5],
-                &mut args[6],
-                &mut args[7],
-                &mut args[8],
-                &mut args[9],
-                &mut args[10],
-                &mut args[11],
-            );
-        }
-        13 => {
-            let f: unsafe extern "C" fn(
-                P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>,
-            ) = transmute(raw_fn);
-            f(
-                &mut args[0], &mut args[1], &mut args[2], &mut args[3], &mut args[4], &mut args[5],
-                &mut args[6], &mut args[7], &mut args[8], &mut args[9], &mut args[10],
-                &mut args[11], &mut args[12],
-            );
-        }
-        14 => {
-            let f: unsafe extern "C" fn(
-                P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>,
-            ) = transmute(raw_fn);
-            f(
-                &mut args[0], &mut args[1], &mut args[2], &mut args[3], &mut args[4], &mut args[5],
-                &mut args[6], &mut args[7], &mut args[8], &mut args[9], &mut args[10],
-                &mut args[11], &mut args[12], &mut args[13],
-            );
-        }
-        15 => {
-            let f: unsafe extern "C" fn(
-                P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>,
-                P<T>,
-            ) = transmute(raw_fn);
-            f(
-                &mut args[0], &mut args[1], &mut args[2], &mut args[3], &mut args[4], &mut args[5],
-                &mut args[6], &mut args[7], &mut args[8], &mut args[9], &mut args[10],
-                &mut args[11], &mut args[12], &mut args[13], &mut args[14],
-            );
-        }
-        16 => {
-            let f: unsafe extern "C" fn(
-                P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>, P<T>,
-                P<T>, P<T>,
-            ) = transmute(raw_fn);
-            f(
-                &mut args[0], &mut args[1], &mut args[2], &mut args[3], &mut args[4], &mut args[5],
-                &mut args[6], &mut args[7], &mut args[8], &mut args[9], &mut args[10],
-                &mut args[11], &mut args[12], &mut args[13], &mut args[14], &mut args[15],
-            );
-        }
-        other => {
-            return Err(format!(
-                "unsupported _mlir_ciface_ memref parameter count {other} (supported: 2..=16)"
-            ))
-        }
-    }
+    dispatch_ciface_arities!(raw_fn, args;
+        2  => (0:P, 1:P),
+        3  => (0:P, 1:P, 2:P),
+        4  => (0:P, 1:P, 2:P, 3:P),
+        5  => (0:P, 1:P, 2:P, 3:P, 4:P),
+        6  => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P),
+        7  => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P),
+        8  => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P),
+        9  => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P),
+        10 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P),
+        11 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P),
+        12 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P),
+        13 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P),
+        14 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P),
+        15 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P, 14:P),
+        16 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P, 14:P, 15:P),
+        17 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P, 14:P, 15:P, 16:P),
+        18 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P, 14:P, 15:P, 16:P, 17:P),
+        19 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P, 14:P, 15:P, 16:P, 17:P, 18:P),
+        20 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P, 14:P, 15:P, 16:P, 17:P, 18:P, 19:P),
+        21 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P, 14:P, 15:P, 16:P, 17:P, 18:P, 19:P, 20:P),
+        22 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P, 14:P, 15:P, 16:P, 17:P, 18:P, 19:P, 20:P, 21:P),
+        23 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P, 14:P, 15:P, 16:P, 17:P, 18:P, 19:P, 20:P, 21:P, 22:P),
+        24 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P, 14:P, 15:P, 16:P, 17:P, 18:P, 19:P, 20:P, 21:P, 22:P, 23:P),
+        25 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P, 14:P, 15:P, 16:P, 17:P, 18:P, 19:P, 20:P, 21:P, 22:P, 23:P, 24:P),
+        26 => (0:P, 1:P, 2:P, 3:P, 4:P, 5:P, 6:P, 7:P, 8:P, 9:P, 10:P, 11:P, 12:P, 13:P, 14:P, 15:P, 16:P, 17:P, 18:P, 19:P, 20:P, 21:P, 22:P, 23:P, 24:P, 25:P),
+    );
     Ok(())
 }
 
@@ -491,15 +328,21 @@ fn run_dynamic_cpu_typed_so<T: Copy + Default>(
         .map_err(|e| format!("dlsym({ciface_name}) failed: {e}"))?;
 
     let mut bench_cols: Vec<Vec<T>> = col_buffers.iter().map(|s| s.to_vec()).collect();
-    let mut bench_out: Vec<T> = vec![T::default(); out_buffer.len().max(1)];
+    let min_out_len = out_buffer.len().max(2048);
+    let mut bench_out: Vec<T> = vec![T::default(); min_out_len];
 
     // 1) Single exact verification call on caller's slices.
     {
+        let mut fallback_out = vec![T::default(); 2048];
         let mut mrs: Vec<StridedMemRef1D<T>> = Vec::with_capacity(col_buffers.len() + 1);
         for slice in col_buffers.iter_mut() {
             mrs.push(StridedMemRef1D::from_mut_slice(slice));
         }
-        mrs.push(StridedMemRef1D::from_mut_slice(out_buffer));
+        if out_buffer.is_empty() {
+            mrs.push(StridedMemRef1D::from_mut_slice(&mut fallback_out));
+        } else {
+            mrs.push(StridedMemRef1D::from_mut_slice(out_buffer));
+        }
         unsafe {
             invoke_resolved_ciface(raw_fn, &mut mrs)?;
         }
@@ -654,41 +497,6 @@ pub fn run_dynamic_cpu_words_kernel_so(
         *dst = f32::from_bits(w);
     }
     Ok(metrics)
-}
-
-/// Generic `f32`-only multi-buffer CPU `.so` executor.
-pub fn run_dynamic_cpu_kernel_so(
-    so_path: &Path,
-    entry_symbol: &str,
-    col_buffers: &mut [&mut [f32]],
-    out_buffer: &mut [f32],
-    iterations: u32,
-) -> Result<CpuPerfMetrics, String> {
-    run_dynamic_cpu_typed_so(so_path, entry_symbol, col_buffers, out_buffer, iterations)
-}
-
-/// Convenience wrapper for the 4-column Phase 1 step benchmark.
-#[allow(clippy::too_many_arguments)]
-pub fn run_cpu_step_so(
-    so_path: &Path,
-    kernel_name: &str,
-    phase: &mut [f32],
-    inc: &[f32],
-    env_buf: &mut [f32],
-    decay: &[f32],
-    iterations: u32,
-) -> Result<(f32, CpuPerfMetrics), String> {
-    let mut inc_buf = inc.to_vec();
-    let mut dec_buf = decay.to_vec();
-    let mut out = [0.0f32; 1];
-    let mut cols: [&mut [f32]; 4] = [
-        phase,
-        inc_buf.as_mut_slice(),
-        env_buf,
-        dec_buf.as_mut_slice(),
-    ];
-    let metrics = run_dynamic_cpu_kernel_so(so_path, kernel_name, &mut cols, &mut out, iterations)?;
-    Ok((out[0], metrics))
 }
 
 #[cfg(test)]

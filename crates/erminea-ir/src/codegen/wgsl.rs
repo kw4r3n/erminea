@@ -9,6 +9,39 @@ pub(crate) fn wgsl_scalar_ty(ty: IrType) -> &'static str {
     }
 }
 
+pub(crate) fn wgsl_storage_ty(ty: IrType) -> &'static str {
+    match ty {
+        IrType::F32 => "f32",
+        IrType::I32 => "i32",
+        IrType::U32 | IrType::Bool => "u32",
+    }
+}
+
+pub(crate) fn wgsl_from_storage(expr: &str, ty: IrType) -> String {
+    if ty == IrType::Bool {
+        format!("({expr} != 0u)")
+    } else {
+        expr.to_string()
+    }
+}
+
+pub(crate) fn wgsl_to_storage(expr: &str, ty: IrType) -> String {
+    if ty == IrType::Bool {
+        format!("select(0u, 1u, {expr})")
+    } else {
+        expr.to_string()
+    }
+}
+
+fn wgsl_narrow_wrap(expr: &str, decl_ty: ScalarType) -> String {
+    match decl_ty {
+        ScalarType::U8 => format!("(({expr}) & 0xffu)"),
+        ScalarType::U16 => format!("(({expr}) & 0xffffu)"),
+        ScalarType::I16 => format!("((({expr}) << 16u) >> 16u)"),
+        _ => expr.to_string(),
+    }
+}
+
 pub(crate) fn fmt_wgsl_f32(v: f32) -> String {
     if !v.is_finite() || v.abs() > 1.0e30 {
         format!("bitcast<f32>(0x{:08x}u)", v.to_bits())
@@ -27,11 +60,14 @@ pub(crate) fn emit_wgsl_params_struct(
     let _ = writeln!(w, "  capacity: u32,");
     let _ = writeln!(w, "  num_wgs: u32,");
     let _ = writeln!(w, "  out_word_offset: u32,");
-    let _ = writeln!(w, "  _pad: u32,");
+    let _ = writeln!(w, "  final_out_offset: u32,");
     for p in params {
         let ir_ty = IrType::from_scalar(p.ty).unwrap_or(IrType::I32);
-        let _ = writeln!(w, "  p_{}: {},", p.name, wgsl_scalar_ty(ir_ty));
-        env.insert(p.name.clone(), format!("params.p_{}", p.name));
+        let _ = writeln!(w, "  p_{}: {},", p.name, wgsl_storage_ty(ir_ty));
+        env.insert(
+            p.name.clone(),
+            wgsl_from_storage(&format!("params.p_{}", p.name), ir_ty),
+        );
     }
     let rem = params.len() % 4;
     if rem != 0 {
@@ -50,8 +86,12 @@ pub(crate) fn coerce_wgsl_val(expr_str: &str, from_ty: IrType, to_ty: IrType) ->
         (IrType::I32, IrType::U32) => format!("bitcast<u32>({expr_str})"),
         (IrType::U32, IrType::I32) => format!("bitcast<i32>({expr_str})"),
         (IrType::I32 | IrType::U32, IrType::F32) => format!("f32({expr_str})"),
-        (IrType::F32, IrType::I32) => format!("i32({expr_str})"),
-        (IrType::F32, IrType::U32) => format!("u32({expr_str})"),
+        (IrType::F32, IrType::I32) => format!(
+            "select(select(select(i32(clamp(select(0.0f, {expr_str}, ({expr_str}) == ({expr_str})), -2147483648.0f, 2147483520.0f)), 2147483647i, ({expr_str}) >= 2147483648.0f), bitcast<i32>(0x80000000u), ({expr_str}) <= -2147483648.0f), 0i, ({expr_str}) != ({expr_str}))"
+        ),
+        (IrType::F32, IrType::U32) => format!(
+            "select(select(u32(clamp(select(0.0f, {expr_str}, (({expr_str}) == ({expr_str})) && (({expr_str}) > 0.0f)), 0.0f, 4294967040.0f)), 0xffffffffu, ({expr_str}) >= 4294967296.0f), 0u, (({expr_str}) != ({expr_str})) || (({expr_str}) <= 0.0f))"
+        ),
         (IrType::Bool, IrType::F32) => format!("select(0.0f, 1.0f, {expr_str})"),
         (IrType::Bool, IrType::I32) => format!("select(0i, 1i, {expr_str})"),
         (IrType::Bool, IrType::U32) => format!("select(0u, 1u, {expr_str})"),
@@ -149,10 +189,32 @@ impl WgslEmitter {
             }
             LoweredExpr::LitU32(v) => Ok((format!("{v}u"), IrType::U32)),
             LoweredExpr::LitBool(b) => Ok((if *b { "true" } else { "false" }.to_string(), IrType::Bool)),
+            LoweredExpr::Div(ty, a, b) => {
+                let (ra, ta) = self.emit_expr(a, env)?;
+                let (rb, tb) = self.emit_expr(b, env)?;
+                let ca = coerce_wgsl_val(&ra, ta, *ty);
+                let cb = coerce_wgsl_val(&rb, tb, *ty);
+                let rhs = match ty {
+                    IrType::F32 => format!("{ca} / {cb}"),
+                    IrType::U32 => {
+                        let z = self.fresh("divz_", IrType::Bool, &format!("{cb} == 0u"));
+                        let sb = self.fresh("divs_", IrType::U32, &format!("select({cb}, 1u, {z})"));
+                        format!("select({ca} / {sb}, 0u, {z})")
+                    }
+                    IrType::I32 => {
+                        let z = self.fresh("divz_", IrType::Bool, &format!("{cb} == 0i"));
+                        let ov = self.fresh("divov_", IrType::Bool, &format!("({ca} == bitcast<i32>(0x80000000u)) && ({cb} == -1i)"));
+                        let sb = self.fresh("divs_", IrType::I32, &format!("select({cb}, 1i, {z} || {ov})"));
+                        let q = self.fresh("divq_", IrType::I32, &format!("{ca} / {sb}"));
+                        format!("select(select({q}, bitcast<i32>(0x80000000u), {ov}), 0i, {z})")
+                    }
+                    IrType::Bool => format!("{ca} / {cb}"),
+                };
+                Ok((self.fresh("alu_", *ty, &rhs), *ty))
+            }
             LoweredExpr::Add(ty, a, b)
             | LoweredExpr::Sub(ty, a, b)
-            | LoweredExpr::Mul(ty, a, b)
-            | LoweredExpr::Div(ty, a, b) => {
+            | LoweredExpr::Mul(ty, a, b) => {
                 let (ra, ta) = self.emit_expr(a, env)?;
                 let (rb, tb) = self.emit_expr(b, env)?;
                 let ca = coerce_wgsl_val(&ra, ta, *ty);
@@ -160,8 +222,7 @@ impl WgslEmitter {
                 let op = match expr {
                     LoweredExpr::Add(..) => "+",
                     LoweredExpr::Sub(..) => "-",
-                    LoweredExpr::Mul(..) => "*",
-                    _ => "/",
+                    _ => "*",
                 };
                 Ok((self.fresh("alu_", *ty, &format!("{ca} {op} {cb}")), *ty))
             }
@@ -182,8 +243,7 @@ impl WgslEmitter {
                 let ca = coerce_wgsl_val(&ra, ta, IrType::F32);
                 let cb = coerce_wgsl_val(&rb, tb, IrType::F32);
                 let cc = coerce_wgsl_val(&rc, tc, IrType::F32);
-                let prod = self.fresh("fmul_", IrType::F32, &format!("{ca} * {cb}"));
-                Ok((self.fresh("fadd_", IrType::F32, &format!("{prod} + {cc}")), IrType::F32))
+                Ok((self.fresh("fma_", IrType::F32, &format!("fma({ca}, {cb}, {cc})")), IrType::F32))
             }
             LoweredExpr::BitOp(ty, op, a, b) => {
                 let (ra, ta) = self.emit_expr(a, env)?;
@@ -205,7 +265,7 @@ impl WgslEmitter {
                 let cb = coerce_wgsl_val(&rb, tb, IrType::F32);
                 let op = match pred {
                     FloatCmpPred::Oeq => "==",
-                    FloatCmpPred::One => "!=",
+                    FloatCmpPred::Une => "!=",
                     FloatCmpPred::Olt => "<",
                     FloatCmpPred::Ole => "<=",
                     FloatCmpPred::Ogt => ">",
@@ -257,6 +317,7 @@ impl WgslEmitter {
                 cond,
                 then_e,
                 else_e,
+                ..
             } => {
                 let (rc, _) = self.emit_expr(cond, env)?;
                 let (rt, tt) = self.emit_expr(then_e, env)?;
@@ -324,6 +385,18 @@ impl WgslEmitter {
                 let cf = coerce_wgsl_val(&ra, ta, IrType::F32);
                 Ok((self.fresh("sqrt_", IrType::F32, &format!("sqrt({cf})")), IrType::F32))
             }
+            LoweredExpr::AbsF32(a) => {
+                let (ra, ta) = self.emit_expr(a, env)?;
+                let cf = coerce_wgsl_val(&ra, ta, IrType::F32);
+                Ok((
+                    self.fresh(
+                        "absf_",
+                        IrType::F32,
+                        &format!("bitcast<f32>(bitcast<u32>({cf}) & 0x7fffffffu)"),
+                    ),
+                    IrType::F32,
+                ))
+            }
             LoweredExpr::BitcastF32FromI32(a) => {
                 let (ra, ta) = self.emit_expr(a, env)?;
                 let ci = coerce_wgsl_val(&ra, ta, IrType::I32);
@@ -344,7 +417,11 @@ impl WgslEmitter {
                 let ci = coerce_wgsl_val(&ri, ti, IrType::I32);
                 let safe_i = self.emit_wgsl_bounded_coord(&ci, "i32(params.capacity)", *mode);
                 Ok((
-                    self.fresh("lkp_", *elem_ty, &format!("col_{col}[u32({safe_i})]")),
+                    self.fresh(
+                        "lkp_",
+                        *elem_ty,
+                        &wgsl_from_storage(&format!("col_{col}[u32({safe_i})]"), *elem_ty),
+                    ),
                     *elem_ty,
                 ))
             }
@@ -369,7 +446,11 @@ impl WgslEmitter {
                 let flat = self.fresh("l2f_", IrType::I32, &format!("{sy} * {w_safe} + {sx}"));
                 let safe_flat = self.emit_wgsl_bounded_coord(&flat, "i32(params.capacity)", LookupMode::Clamp);
                 Ok((
-                    self.fresh("lkp2_", *elem_ty, &format!("col_{col}[u32({safe_flat})]")),
+                    self.fresh(
+                        "lkp2_",
+                        *elem_ty,
+                        &wgsl_from_storage(&format!("col_{col}[u32({safe_flat})]"), *elem_ty),
+                    ),
                     *elem_ty,
                 ))
             }
@@ -428,6 +509,18 @@ pub fn compile_webgpu_wgsl_kernel(
         .find_layout(&tbl.name)
         .ok_or_else(|| format!("missing `(layout {})` in `{}`", tbl.name, sched.name))?;
 
+    if k_sched.tile_steps == 0 || k_sched.tile_steps > 65_536 {
+        return Err(format!(
+            "`tile_steps` ({}) in schedule `{}` must be in 1..=65536",
+            k_sched.tile_steps, sched.name
+        ));
+    }
+    if layout.hot_columns.is_empty() {
+        return Err(format!(
+            "WebGPU layout for table `{}` in schedule `{}` must declare at least one hot column",
+            tbl.name, sched.name
+        ));
+    }
     let mut hot_cols: Vec<HotColPlan> = Vec::with_capacity(layout.hot_columns.len());
     for c in &layout.hot_columns {
         let cs = tbl
@@ -439,6 +532,14 @@ pub fn compile_webgpu_wgsl_kernel(
             ir_ty: IrType::from_scalar(cs.ty)?,
             mutated: k_spec.is_column_mutated(c),
         });
+    }
+    for req_col in k_spec.referenced_table_columns(tbl) {
+        if !hot_cols.iter().any(|hc| hc.name == req_col) {
+            return Err(format!(
+                "WebGPU kernel `{}` references column `{req_col}` which is not listed in `(hot ... (cols ...))` of `{}`",
+                k_spec.name, sched.name
+            ));
+        }
     }
 
     let all_reds = k_spec.all_reduces();
@@ -494,6 +595,7 @@ pub fn compile_webgpu_wgsl_kernel(
             op: sc.op,
             dst_col: sc.dst_col.clone(),
             dst_ty,
+            decl_ty: cs.ty,
             expr: low,
         });
     }
@@ -524,6 +626,12 @@ pub fn compile_webgpu_wgsl_kernel(
     let tile_steps = k_sched.tile_steps.max(1);
 
     if let Some(st_spec) = k_spec.stencils.first() {
+        if tile_steps > 1 {
+            return Err(format!(
+                "GPU/WebGPU `stencil_2d` kernel `{}` requires `tile_steps == 1` (got {tile_steps})",
+                k_spec.name
+            ));
+        }
         let st_low = lower_stencil2d_for_mlir(tbl, st_spec, k_sched.contract_fma, k_sched.sin_approx)?;
         return emit_webgpu_wgsl_stencil2d_kernel(
             spec,
@@ -589,7 +697,7 @@ pub fn compile_webgpu_wgsl_kernel(
             w,
             "@group(0) @binding({idx}) var<storage, {access}> col_{}: array<{}>;",
             col.name,
-            wgsl_scalar_ty(col.ir_ty)
+            wgsl_storage_ty(col.ir_ty)
         );
     }
     let out_binding = hot_cols.len();
@@ -657,7 +765,12 @@ pub fn compile_webgpu_wgsl_kernel(
     }
     let _ = writeln!(w, "  if (in_bounds) {{");
     for col in hot_cols.iter().filter(|c| ref_cols.contains(&c.name)) {
-        let _ = writeln!(w, "    r_{0} = col_{0}[gid];", col.name);
+        let _ = writeln!(
+            w,
+            "    r_{} = {};",
+            col.name,
+            wgsl_from_storage(&format!("col_{}[gid]", col.name), col.ir_ty)
+        );
     }
     let _ = writeln!(w, "  }}\n");
 
@@ -708,8 +821,16 @@ pub fn compile_webgpu_wgsl_kernel(
             );
         }
     }
-    for (u_col, uv) in &next_vals {
-        let _ = writeln!(w, "      r_{u_col} = {uv};");
+    for (ui, (u_col, uv)) in next_vals.iter().enumerate() {
+        let u_ty = hot_cols
+            .iter()
+            .find(|c| &c.name == u_col)
+            .map(|c| c.ir_ty)
+            .unwrap_or(IrType::F32);
+        let _ = writeln!(w, "      let _ermn_nxt_{ui}: {} = {uv};", wgsl_scalar_ty(u_ty));
+    }
+    for (ui, (u_col, _)) in next_vals.iter().enumerate() {
+        let _ = writeln!(w, "      r_{u_col} = _ermn_nxt_{ui};");
     }
     let _ = writeln!(w, "    }}\n");
 
@@ -777,12 +898,36 @@ pub fn compile_webgpu_wgsl_kernel(
     if hot_cols.iter().any(|c| c.mutated) {
         let _ = writeln!(w, "  if (in_bounds) {{");
         for col in hot_cols.iter().filter(|c| c.mutated) {
-            let _ = writeln!(w, "    col_{0}[gid] = r_{0};", col.name);
+            let _ = writeln!(
+                w,
+                "    col_{}[gid] = {};",
+                col.name,
+                wgsl_to_storage(&format!("r_{}", col.name), col.ir_ty)
+            );
         }
         let _ = writeln!(w, "  }}");
     }
     let _ = writeln!(w, "}}");
 
+    emit_wgsl_reduce_finalize(&mut w, &lowered_reduces);
+    Ok(w)
+}
+
+fn emit_wgsl_reduce_finalize(w: &mut String, lowered_reduces: &[(ReduceOp, LoweredExpr)]) {
+    let k_red = lowered_reduces.len();
+    if k_red == 0 {
+        return;
+    }
+    let _ = writeln!(w, "\nvar<workgroup> finalize_sram: array<f32, 64>;\n");
+    let _ = writeln!(w, "@compute @workgroup_size(64, 1, 1)");
+    let _ = writeln!(w, "fn reduce_finalize(");
+    let _ = writeln!(w, "  @builtin(local_invocation_id) lid: vec3<u32>,");
+    let _ = writeln!(w, "  @builtin(workgroup_id) wid: vec3<u32>,");
+    let _ = writeln!(w, ") {{");
+    let _ = writeln!(w, "  let tx: u32 = lid.x;");
+    let _ = writeln!(w, "  let slot_idx: u32 = wid.x;");
+    let _ = writeln!(w, "  let nw: u32 = params.num_wgs;");
+    let _ = writeln!(w, "  let base: u32 = params.out_word_offset + slot_idx * nw;");
     if k_red == 1 {
         let (red_op, _) = lowered_reduces[0];
         let pair_comb = match red_op {
@@ -790,16 +935,6 @@ pub fn compile_webgpu_wgsl_kernel(
             ReduceOp::Min => "min(lhs, rhs)",
             ReduceOp::Max => "max(lhs, rhs)",
         };
-        let _ = writeln!(w, "\nvar<workgroup> finalize_sram: array<f32, 64>;\n");
-        let _ = writeln!(w, "@compute @workgroup_size(64, 1, 1)");
-        let _ = writeln!(w, "fn reduce_finalize(");
-        let _ = writeln!(w, "  @builtin(local_invocation_id) lid: vec3<u32>,");
-        let _ = writeln!(w, "  @builtin(workgroup_id) wid: vec3<u32>,");
-        let _ = writeln!(w, ") {{");
-        let _ = writeln!(w, "  let tx: u32 = lid.x;");
-        let _ = writeln!(w, "  let step_idx: u32 = wid.x;");
-        let _ = writeln!(w, "  let nw: u32 = params.num_wgs;");
-        let _ = writeln!(w, "  let base: u32 = step_idx * nw;");
         let _ = writeln!(w, "  var acc: f32 = REDUCE_IDENT;");
         let _ = writeln!(w, "  for (var w: u32 = tx; w < nw; w = w + 64u) {{");
         let _ = writeln!(w, "    let lhs: f32 = acc;");
@@ -816,22 +951,8 @@ pub fn compile_webgpu_wgsl_kernel(
         let _ = writeln!(w, "    }}");
         let _ = writeln!(w, "    workgroupBarrier();");
         let _ = writeln!(w, "  }}");
-        let _ = writeln!(w, "  if (tx == 0u) {{");
-        let _ = writeln!(w, "    final_out_buf[step_idx] = finalize_sram[0u];");
-        let _ = writeln!(w, "  }}");
-        let _ = writeln!(w, "}}");
-    } else if k_red > 1 {
-        let _ = writeln!(w, "\nvar<workgroup> finalize_sram: array<f32, 64>;\n");
-        let _ = writeln!(w, "@compute @workgroup_size(64, 1, 1)");
-        let _ = writeln!(w, "fn reduce_finalize(");
-        let _ = writeln!(w, "  @builtin(local_invocation_id) lid: vec3<u32>,");
-        let _ = writeln!(w, "  @builtin(workgroup_id) wid: vec3<u32>,");
-        let _ = writeln!(w, ") {{");
-        let _ = writeln!(w, "  let tx: u32 = lid.x;");
-        let _ = writeln!(w, "  let slot_idx: u32 = wid.x;");
+    } else {
         let _ = writeln!(w, "  let rk: u32 = slot_idx % NUM_REDUCES;");
-        let _ = writeln!(w, "  let nw: u32 = params.num_wgs;");
-        let _ = writeln!(w, "  let base: u32 = slot_idx * nw;");
         let _ = writeln!(w, "  var acc: f32 = erminea_multi_red_ident(rk);");
         let _ = writeln!(w, "  for (var w: u32 = tx; w < nw; w = w + 64u) {{");
         let _ = writeln!(w, "    acc = erminea_multi_red_combine(rk, acc, out_buf[base + w]);");
@@ -847,26 +968,53 @@ pub fn compile_webgpu_wgsl_kernel(
         let _ = writeln!(w, "    }}");
         let _ = writeln!(w, "    workgroupBarrier();");
         let _ = writeln!(w, "  }}");
-        let _ = writeln!(w, "  if (tx == 0u) {{");
-        let _ = writeln!(w, "    final_out_buf[slot_idx] = finalize_sram[0u];");
-        let _ = writeln!(w, "  }}");
-        let _ = writeln!(w, "}}");
     }
-    Ok(w)
+    let _ = writeln!(w, "  if (tx == 0u) {{");
+    let _ = writeln!(w, "    final_out_buf[params.final_out_offset + slot_idx] = finalize_sram[0u];");
+    let _ = writeln!(w, "  }}");
+    let _ = writeln!(w, "}}");
 }
 
-pub(crate) fn wgsl_monoid_ident(op: ReduceOp, ir_ty: IrType) -> String {
+fn emit_wgsl_hillis_steele_inclusive(
+    w: &mut String,
+    indent: &str,
+    wg_arr: &str,
+    op: ReduceOp,
+    wg_size: usize,
+    wg_stride: usize,
+) -> usize {
+    let mut src_off = 0usize;
+    let mut st = 1usize;
+    while st < wg_size {
+        let dst_off = if src_off == 0 { wg_stride } else { 0 };
+        let comb = wgsl_monoid_combine(
+            op,
+            &format!("{wg_arr}[{src_off}u + tx - {st}u]"),
+            &format!("{wg_arr}[{src_off}u + tx]"),
+        );
+        let _ = writeln!(
+            w,
+            "{indent}if (tx >= {st}u) {{ {wg_arr}[{dst_off}u + tx] = {comb}; }} else {{ {wg_arr}[{dst_off}u + tx] = {wg_arr}[{src_off}u + tx]; }}"
+        );
+        let _ = writeln!(w, "{indent}workgroupBarrier();");
+        src_off = dst_off;
+        st <<= 1;
+    }
+    src_off
+}
+
+pub(crate) fn wgsl_monoid_ident_for(op: ReduceOp, ir_ty: IrType, decl_ty: ScalarType) -> String {
     match ir_ty {
         IrType::F32 => fmt_wgsl_f32(op.identity_f32()),
         IrType::I32 => {
-            let v = op.identity_i32();
+            let v = op.identity_i32_for(decl_ty);
             if v == i32::MIN {
                 "bitcast<i32>(0x80000000u)".to_string()
             } else {
                 format!("{v}i")
             }
         }
-        IrType::U32 => format!("{}u", op.identity_u32()),
+        IrType::U32 => format!("{}u", op.identity_u32_for(decl_ty)),
         IrType::Bool => "false".to_string(),
     }
 }
@@ -957,7 +1105,7 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
             w,
             "@group(0) @binding({idx}) var<storage, {access}> col_{}: array<{}>;",
             col.name,
-            wgsl_scalar_ty(col.ir_ty)
+            wgsl_storage_ty(col.ir_ty)
         );
     }
     let out_binding = hot_cols.len();
@@ -1035,7 +1183,7 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
             w,
             "    var scarry_{si}: {} = {};",
             wgsl_scalar_ty(sc.dst_ty),
-            wgsl_monoid_ident(sc.op, sc.dst_ty)
+            wgsl_monoid_ident_for(sc.op, sc.dst_ty, sc.decl_ty)
         );
     }
     for ci in 0..lowered_compacts.len() {
@@ -1050,9 +1198,16 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
     let _ = writeln!(w, "      let in_bounds: bool = idx < params.capacity;");
 
     let mut env: HashMap<String, String> = param_env.clone();
+    let rhs_read_cols = collect_kernel_rhs_read_cols(
+        lowered_reduces,
+        lowered_updates,
+        lowered_scans,
+        lowered_compacts,
+    );
     for col in hot_cols.iter().filter(|c| ref_cols.contains(&c.name)) {
         if lowered_compacts.iter().any(|c| c.dst_col == col.name)
             && !lowered_updates.iter().any(|(u, _)| u == &col.name)
+            && !rhs_read_cols.contains(&col.name)
         {
             continue;
         }
@@ -1070,8 +1225,9 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
         );
         let _ = writeln!(
             w,
-            "      if (in_bounds) {{ r_{0} = col_{0}[idx]; }}",
-            col.name
+            "      if (in_bounds) {{ r_{} = {}; }}",
+            col.name,
+            wgsl_from_storage(&format!("col_{}[idx]", col.name), col.ir_ty)
         );
         env.insert(col.name.clone(), format!("r_{}", col.name));
     }
@@ -1094,37 +1250,40 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
         next_vals.push((u_col.clone(), coerce_wgsl_val(&uv, uty, target_ty)));
     }
     w.push_str(&emitter_a.buf);
-
-    for (u_col, uv) in &next_vals {
-        let _ = writeln!(w, "      r_{u_col} = {uv};");
-        let _ = writeln!(w, "      if (in_bounds) {{ col_{u_col}[idx] = r_{u_col}; }}");
+    for (rk, sv) in sample_vars.iter().enumerate() {
+        let _ = writeln!(w, "      let _ermn_red_{rk}: f32 = {sv};");
+    }
+    for (ui, (u_col, uv)) in next_vals.iter().enumerate() {
+        let u_ty = hot_cols
+            .iter()
+            .find(|c| &c.name == u_col)
+            .map(|c| c.ir_ty)
+            .unwrap_or(IrType::F32);
+        let _ = writeln!(w, "      let _ermn_nxt_{ui}: {} = {uv};", wgsl_scalar_ty(u_ty));
+    }
+    for (ui, (u_col, _)) in next_vals.iter().enumerate() {
+        let u_ty = hot_cols
+            .iter()
+            .find(|c| &c.name == u_col)
+            .map(|c| c.ir_ty)
+            .unwrap_or(IrType::F32);
+        let _ = writeln!(w, "      r_{u_col} = _ermn_nxt_{ui};");
+        let _ = writeln!(
+            w,
+            "      if (in_bounds) {{ col_{u_col}[idx] = {}; }}",
+            wgsl_to_storage(&format!("r_{u_col}"), u_ty)
+        );
     }
 
     if k_red == 1 {
         let (red_op, _) = &lowered_reduces[0];
         let _ = writeln!(
             w,
-            "      wg_f32[tx] = select(REDUCE_IDENT, {}, in_bounds);",
-            sample_vars[0]
+            "      wg_f32[tx] = select(REDUCE_IDENT, _ermn_red_0, in_bounds);"
         );
         let _ = writeln!(w, "      workgroupBarrier();");
-        let mut src_off = 0usize;
-        let mut st = 1usize;
-        while st < wg_size {
-            let dst_off = if src_off == 0 { wg_stride } else { 0 };
-            let comb = wgsl_monoid_combine(
-                *red_op,
-                &format!("wg_f32[{src_off}u + tx - {st}u]"),
-                &format!("wg_f32[{src_off}u + tx]"),
-            );
-            let _ = writeln!(
-                w,
-                "      if (tx >= {st}u) {{ wg_f32[{dst_off}u + tx] = {comb}; }} else {{ wg_f32[{dst_off}u + tx] = wg_f32[{src_off}u + tx]; }}"
-            );
-            let _ = writeln!(w, "      workgroupBarrier();");
-            src_off = dst_off;
-            st <<= 1;
-        }
+        let src_off =
+            emit_wgsl_hillis_steele_inclusive(&mut w, "      ", "wg_f32", *red_op, wg_size, wg_stride);
         let tile_last = src_off + wg_size - 1;
         let next_c = wgsl_monoid_combine(*red_op, "red_carry", &format!("wg_f32[{tile_last}u]"));
         let _ = writeln!(w, "      red_carry = {next_c};");
@@ -1133,27 +1292,17 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
         for (rk, (red_op, _)) in lowered_reduces.iter().enumerate() {
             let _ = writeln!(
                 w,
-                "      wg_f32[tx] = select(REDUCE_IDENT_{rk}, {}, in_bounds);",
-                sample_vars[rk]
+                "      wg_f32[tx] = select(REDUCE_IDENT_{rk}, _ermn_red_{rk}, in_bounds);"
             );
             let _ = writeln!(w, "      workgroupBarrier();");
-            let mut src_off = 0usize;
-            let mut st = 1usize;
-            while st < wg_size {
-                let dst_off = if src_off == 0 { wg_stride } else { 0 };
-                let comb = wgsl_monoid_combine(
-                    *red_op,
-                    &format!("wg_f32[{src_off}u + tx - {st}u]"),
-                    &format!("wg_f32[{src_off}u + tx]"),
-                );
-                let _ = writeln!(
-                    w,
-                    "      if (tx >= {st}u) {{ wg_f32[{dst_off}u + tx] = {comb}; }} else {{ wg_f32[{dst_off}u + tx] = wg_f32[{src_off}u + tx]; }}"
-                );
-                let _ = writeln!(w, "      workgroupBarrier();");
-                src_off = dst_off;
-                st <<= 1;
-            }
+            let src_off = emit_wgsl_hillis_steele_inclusive(
+                &mut w,
+                "      ",
+                "wg_f32",
+                *red_op,
+                wg_size,
+                wg_stride,
+            );
             let tile_last = src_off + wg_size - 1;
             let next_c = wgsl_monoid_combine(
                 *red_op,
@@ -1186,30 +1335,15 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
             IrType::I32 => "wg_i32",
             _ => "wg_u32",
         };
-        let ident_s = wgsl_monoid_ident(sc.op, sc.dst_ty);
+        let ident_s = wgsl_monoid_ident_for(sc.op, sc.dst_ty, sc.decl_ty);
         let _ = writeln!(
             w,
             "      {wg_arr}[tx] = select({ident_s}, {}, in_bounds);",
             scan_vars[si]
         );
         let _ = writeln!(w, "      workgroupBarrier();");
-        let mut src_off = 0usize;
-        let mut st = 1usize;
-        while st < wg_size {
-            let dst_off = if src_off == 0 { wg_stride } else { 0 };
-            let comb = wgsl_monoid_combine(
-                sc.op,
-                &format!("{wg_arr}[{src_off}u + tx - {st}u]"),
-                &format!("{wg_arr}[{src_off}u + tx]"),
-            );
-            let _ = writeln!(
-                w,
-                "      if (tx >= {st}u) {{ {wg_arr}[{dst_off}u + tx] = {comb}; }} else {{ {wg_arr}[{dst_off}u + tx] = {wg_arr}[{src_off}u + tx]; }}"
-            );
-            let _ = writeln!(w, "      workgroupBarrier();");
-            src_off = dst_off;
-            st <<= 1;
-        }
+        let src_off =
+            emit_wgsl_hillis_steele_inclusive(&mut w, "      ", wg_arr, sc.op, wg_size, wg_stride);
         let loc_expr = match sc.mode {
             ScanMode::Inclusive => format!("{wg_arr}[{src_off}u + tx]"),
             ScanMode::Exclusive => {
@@ -1226,9 +1360,10 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
             }
         };
         let gout = wgsl_monoid_combine(sc.op, &format!("scarry_{si}"), &loc_expr);
+        let gout_w = wgsl_narrow_wrap(&gout, sc.decl_ty);
         let _ = writeln!(
             w,
-            "      if (in_bounds) {{ col_{}[idx] = {gout}; }}",
+            "      if (in_bounds) {{ col_{}[idx] = {gout_w}; }}",
             sc.dst_col
         );
         let tile_last = src_off + wg_size - 1;
@@ -1254,18 +1389,7 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
         );
         let _ = writeln!(w, "      wg_u32[tx] = select(0u, 1u, cact_{ci});");
         let _ = writeln!(w, "      workgroupBarrier();");
-        let mut src_off = 0usize;
-        let mut st = 1usize;
-        while st < wg_size {
-            let dst_off = if src_off == 0 { wg_stride } else { 0 };
-            let _ = writeln!(
-                w,
-                "      if (tx >= {st}u) {{ wg_u32[{dst_off}u + tx] = wg_u32[{src_off}u + tx - {st}u] + wg_u32[{src_off}u + tx]; }} else {{ wg_u32[{dst_off}u + tx] = wg_u32[{src_off}u + tx]; }}"
-            );
-            let _ = writeln!(w, "      workgroupBarrier();");
-            src_off = dst_off;
-            st <<= 1;
-        }
+        let src_off = emit_wgsl_hillis_steele_inclusive(&mut w, "      ", "wg_u32", ReduceOp::Add, wg_size, wg_stride);
         let _ = writeln!(w, "      var coff_{ci}: u32 = 0u;");
         let _ = writeln!(
             w,
@@ -1343,6 +1467,7 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
     for col in hot_cols.iter().filter(|c| ref_cols.contains(&c.name)) {
         if lowered_compacts.iter().any(|c| c.dst_col == col.name)
             && !lowered_updates.iter().any(|(u, _)| u == &col.name)
+            && !rhs_read_cols.contains(&col.name)
         {
             continue;
         }
@@ -1360,13 +1485,19 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
         );
         let _ = writeln!(
             w,
-            "  if (in_bounds) {{ r_{0} = col_{0}[idx]; }}",
-            col.name
+            "  if (in_bounds) {{ r_{} = {}; }}",
+            col.name,
+            wgsl_from_storage(&format!("col_{}[idx]", col.name), col.ir_ty)
         );
         mw_env.insert(col.name.clone(), format!("r_{}", col.name));
     }
     let mut mw_em_a = WgslEmitter::new("  ");
     mw_em_a.set_row_idx("idx");
+    let mut mw_red_vars = Vec::with_capacity(k_red);
+    for (_, red_expr) in lowered_reduces {
+        let (rv, rty) = mw_em_a.emit_expr(red_expr, &mw_env)?;
+        mw_red_vars.push(coerce_wgsl_val(&rv, rty, IrType::F32));
+    }
     let mut mw_next_vals: Vec<(String, String)> = Vec::with_capacity(lowered_updates.len());
     for (u_col, u_expr) in lowered_updates {
         let target_ty = hot_cols
@@ -1378,9 +1509,29 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
         mw_next_vals.push((u_col.clone(), coerce_wgsl_val(&uv, uty, target_ty)));
     }
     w.push_str(&mw_em_a.buf);
-    for (u_col, uv) in &mw_next_vals {
-        let _ = writeln!(w, "  r_{u_col} = {uv};");
-        let _ = writeln!(w, "  if (in_bounds) {{ col_{u_col}[idx] = r_{u_col}; }}");
+    for (rk, rv) in mw_red_vars.iter().enumerate() {
+        let _ = writeln!(w, "  let _ermn_mwred_{rk}: f32 = {rv};");
+    }
+    for (ui, (u_col, uv)) in mw_next_vals.iter().enumerate() {
+        let u_ty = hot_cols
+            .iter()
+            .find(|c| &c.name == u_col)
+            .map(|c| c.ir_ty)
+            .unwrap_or(IrType::F32);
+        let _ = writeln!(w, "  let _ermn_mwnxt_{ui}: {} = {uv};", wgsl_scalar_ty(u_ty));
+    }
+    for (ui, (u_col, _)) in mw_next_vals.iter().enumerate() {
+        let u_ty = hot_cols
+            .iter()
+            .find(|c| &c.name == u_col)
+            .map(|c| c.ir_ty)
+            .unwrap_or(IrType::F32);
+        let _ = writeln!(w, "  r_{u_col} = _ermn_mwnxt_{ui};");
+        let _ = writeln!(
+            w,
+            "  if (in_bounds) {{ col_{u_col}[idx] = {}; }}",
+            wgsl_to_storage(&format!("r_{u_col}"), u_ty)
+        );
     }
     let mut mw_em_b = WgslEmitter::new("  ");
     mw_em_b.set_row_idx("idx");
@@ -1396,36 +1547,58 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
         mw_comp_vars.push(pv);
     }
     w.push_str(&mw_em_b.buf);
+    if k_red == 1 {
+        let (red_op, _) = lowered_reduces[0];
+        let _ = writeln!(
+            w,
+            "  wg_f32[tx] = select(REDUCE_IDENT, _ermn_mwred_0, in_bounds);"
+        );
+        let _ = writeln!(w, "  workgroupBarrier();");
+        let _ = writeln!(w, "  if (tx == 0u) {{");
+        let _ = writeln!(w, "    var mracc: f32 = REDUCE_IDENT;");
+        let _ = writeln!(w, "    for (var mk: u32 = 0u; mk < WG_SIZE; mk = mk + 1u) {{");
+        let comb = wgsl_monoid_combine(red_op, "mracc", "wg_f32[mk]");
+        let _ = writeln!(w, "      mracc = {comb};");
+        let _ = writeln!(w, "    }}");
+        let _ = writeln!(w, "    out_buf[params.out_word_offset + bx] = mracc;");
+        let _ = writeln!(w, "  }}");
+        let _ = writeln!(w, "  workgroupBarrier();");
+    } else if k_red > 1 {
+        for (rk, (red_op, _)) in lowered_reduces.iter().enumerate() {
+            let _ = writeln!(
+                w,
+                "  wg_f32[tx] = select(REDUCE_IDENT_{rk}, _ermn_mwred_{rk}, in_bounds);"
+            );
+            let _ = writeln!(w, "  workgroupBarrier();");
+            let _ = writeln!(w, "  if (tx == 0u) {{");
+            let _ = writeln!(w, "    var mracc_{rk}: f32 = REDUCE_IDENT_{rk};");
+            let _ = writeln!(w, "    for (var mk: u32 = 0u; mk < WG_SIZE; mk = mk + 1u) {{");
+            let comb = wgsl_monoid_combine(*red_op, &format!("mracc_{rk}"), "wg_f32[mk]");
+            let _ = writeln!(w, "      mracc_{rk} = {comb};");
+            let _ = writeln!(w, "    }}");
+            let _ = writeln!(
+                w,
+                "    out_buf[params.out_word_offset + {rk}u * params.num_wgs + bx] = mracc_{rk};"
+            );
+            let _ = writeln!(w, "  }}");
+            let _ = writeln!(w, "  workgroupBarrier();");
+        }
+    }
     for (si, sc) in lowered_scans.iter().enumerate() {
         let wg_arr = match sc.dst_ty {
             IrType::F32 => "wg_f32",
             IrType::I32 => "wg_i32",
             _ => "wg_u32",
         };
-        let ident_s = wgsl_monoid_ident(sc.op, sc.dst_ty);
+        let ident_s = wgsl_monoid_ident_for(sc.op, sc.dst_ty, sc.decl_ty);
         let _ = writeln!(
             w,
             "  {wg_arr}[tx] = select({ident_s}, {}, in_bounds);",
             mw_scan_vars[si]
         );
         let _ = writeln!(w, "  workgroupBarrier();");
-        let mut src_off = 0usize;
-        let mut st = 1usize;
-        while st < wg_size {
-            let dst_off = if src_off == 0 { wg_stride } else { 0 };
-            let comb = wgsl_monoid_combine(
-                sc.op,
-                &format!("{wg_arr}[{src_off}u + tx - {st}u]"),
-                &format!("{wg_arr}[{src_off}u + tx]"),
-            );
-            let _ = writeln!(
-                w,
-                "  if (tx >= {st}u) {{ {wg_arr}[{dst_off}u + tx] = {comb}; }} else {{ {wg_arr}[{dst_off}u + tx] = {wg_arr}[{src_off}u + tx]; }}"
-            );
-            let _ = writeln!(w, "  workgroupBarrier();");
-            src_off = dst_off;
-            st <<= 1;
-        }
+        let src_off =
+            emit_wgsl_hillis_steele_inclusive(&mut w, "  ", wg_arr, sc.op, wg_size, wg_stride);
         match sc.mode {
             ScanMode::Inclusive => {
                 let _ = writeln!(
@@ -1469,18 +1642,7 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
         );
         let _ = writeln!(w, "  wg_u32[tx] = select(0u, 1u, mcact_{ci});");
         let _ = writeln!(w, "  workgroupBarrier();");
-        let mut src_off = 0usize;
-        let mut st = 1usize;
-        while st < wg_size {
-            let dst_off = if src_off == 0 { wg_stride } else { 0 };
-            let _ = writeln!(
-                w,
-                "  if (tx >= {st}u) {{ wg_u32[{dst_off}u + tx] = wg_u32[{src_off}u + tx - {st}u] + wg_u32[{src_off}u + tx]; }} else {{ wg_u32[{dst_off}u + tx] = wg_u32[{src_off}u + tx]; }}"
-            );
-            let _ = writeln!(w, "  workgroupBarrier();");
-            src_off = dst_off;
-            st <<= 1;
-        }
+        let src_off = emit_wgsl_hillis_steele_inclusive(&mut w, "  ", "wg_u32", ReduceOp::Add, wg_size, wg_stride);
         let tile_last = src_off + wg_size - 1;
         let _ = writeln!(
             w,
@@ -1507,7 +1669,7 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
             _ => "wg_u32",
         };
         let scalar_ty = wgsl_scalar_ty(sc.dst_ty);
-        let ident_s = wgsl_monoid_ident(sc.op, sc.dst_ty);
+        let ident_s = wgsl_monoid_ident_for(sc.op, sc.dst_ty, sc.decl_ty);
         let _ = writeln!(w, "  let sp_base_{si}: u32 = {si}u * nw_stride;");
         let _ = writeln!(w, "  var sp_carry_{si}: {scalar_ty} = {ident_s};");
         let _ = writeln!(
@@ -1520,23 +1682,8 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
         let _ = writeln!(w, "    if (gi < nw) {{ sv_{si} = {loaded}; }}");
         let _ = writeln!(w, "    {wg_arr}[tx] = sv_{si};");
         let _ = writeln!(w, "    workgroupBarrier();");
-        let mut src_off = 0usize;
-        let mut st = 1usize;
-        while st < wg_size {
-            let dst_off = if src_off == 0 { wg_stride } else { 0 };
-            let comb = wgsl_monoid_combine(
-                sc.op,
-                &format!("{wg_arr}[{src_off}u + tx - {st}u]"),
-                &format!("{wg_arr}[{src_off}u + tx]"),
-            );
-            let _ = writeln!(
-                w,
-                "    if (tx >= {st}u) {{ {wg_arr}[{dst_off}u + tx] = {comb}; }} else {{ {wg_arr}[{dst_off}u + tx] = {wg_arr}[{src_off}u + tx]; }}"
-            );
-            let _ = writeln!(w, "    workgroupBarrier();");
-            src_off = dst_off;
-            st <<= 1;
-        }
+        let src_off =
+            emit_wgsl_hillis_steele_inclusive(&mut w, "    ", wg_arr, sc.op, wg_size, wg_stride);
         let _ = writeln!(w, "    var sexcl_{si}: {scalar_ty} = {ident_s};");
         let _ = writeln!(
             w,
@@ -1579,18 +1726,7 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
         );
         let _ = writeln!(w, "    wg_u32[tx] = cv_{ci};");
         let _ = writeln!(w, "    workgroupBarrier();");
-        let mut src_off = 0usize;
-        let mut st = 1usize;
-        while st < wg_size {
-            let dst_off = if src_off == 0 { wg_stride } else { 0 };
-            let _ = writeln!(
-                w,
-                "    if (tx >= {st}u) {{ wg_u32[{dst_off}u + tx] = wg_u32[{src_off}u + tx - {st}u] + wg_u32[{src_off}u + tx]; }} else {{ wg_u32[{dst_off}u + tx] = wg_u32[{src_off}u + tx]; }}"
-            );
-            let _ = writeln!(w, "    workgroupBarrier();");
-            src_off = dst_off;
-            st <<= 1;
-        }
+        let src_off = emit_wgsl_hillis_steele_inclusive(&mut w, "    ", "wg_u32", ReduceOp::Add, wg_size, wg_stride);
         let _ = writeln!(w, "    var cexcl_{ci}: u32 = 0u;");
         let _ = writeln!(
             w,
@@ -1623,29 +1759,13 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
     let _ = writeln!(w, "  let in_bounds: bool = idx < params.capacity;");
     let _ = writeln!(w, "  let nw: u32 = params.num_wgs;");
     let _ = writeln!(w, "  let nw_stride: u32 = nw + 1u;");
-    for (si, sc) in lowered_scans.iter().enumerate() {
-        let off_val = wgsl_spine_load(&format!("{si}u * nw_stride + bx"), sc.dst_ty);
-        let comb = wgsl_monoid_combine(
-            sc.op,
-            &format!("sc_off_{si}"),
-            &format!("col_{}[idx]", sc.dst_col),
-        );
-        let _ = writeln!(
-            w,
-            "  let sc_off_{si}: {} = {off_val};",
-            wgsl_scalar_ty(sc.dst_ty)
-        );
-        let _ = writeln!(
-            w,
-            "  if (in_bounds) {{ col_{}[idx] = {comb}; }}",
-            sc.dst_col
-        );
-    }
     if !lowered_compacts.is_empty() {
         let mut sc_env: HashMap<String, String> = param_env;
         for col in hot_cols.iter().filter(|c| ref_cols.contains(&c.name)) {
             if lowered_compacts.iter().any(|c| c.dst_col == col.name)
+                && !rhs_read_cols.contains(&col.name)
                 && !lowered_updates.iter().any(|(u, _)| u == &col.name)
+                && !lowered_scans.iter().any(|s| s.dst_col == col.name)
             {
                 continue;
             }
@@ -1663,8 +1783,9 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
             );
             let _ = writeln!(
                 w,
-                "  if (in_bounds) {{ r_{0} = col_{0}[idx]; }}",
-                col.name
+                "  if (in_bounds) {{ r_{} = {}; }}",
+                col.name,
+                wgsl_from_storage(&format!("col_{}[idx]", col.name), col.ir_ty)
             );
             sc_env.insert(col.name.clone(), format!("r_{}", col.name));
         }
@@ -1691,18 +1812,7 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
             );
             let _ = writeln!(w, "  wg_u32[tx] = select(0u, 1u, scact_{ci});");
             let _ = writeln!(w, "  workgroupBarrier();");
-            let mut src_off = 0usize;
-            let mut st = 1usize;
-            while st < wg_size {
-                let dst_off = if src_off == 0 { wg_stride } else { 0 };
-                let _ = writeln!(
-                    w,
-                    "  if (tx >= {st}u) {{ wg_u32[{dst_off}u + tx] = wg_u32[{src_off}u + tx - {st}u] + wg_u32[{src_off}u + tx]; }} else {{ wg_u32[{dst_off}u + tx] = wg_u32[{src_off}u + tx]; }}"
-                );
-                let _ = writeln!(w, "  workgroupBarrier();");
-                src_off = dst_off;
-                st <<= 1;
-            }
+            let src_off = emit_wgsl_hillis_steele_inclusive(&mut w, "  ", "wg_u32", ReduceOp::Add, wg_size, wg_stride);
             let _ = writeln!(w, "  var scoff_{ci}: u32 = 0u;");
             let _ = writeln!(
                 w,
@@ -1739,89 +1849,28 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
             let _ = writeln!(w, "  workgroupBarrier();");
         }
     }
+    for (si, sc) in lowered_scans.iter().enumerate() {
+        let off_val = wgsl_spine_load(&format!("{si}u * nw_stride + bx"), sc.dst_ty);
+        let comb = wgsl_monoid_combine(
+            sc.op,
+            &format!("sc_off_{si}"),
+            &format!("col_{}[idx]", sc.dst_col),
+        );
+        let comb_w = wgsl_narrow_wrap(&comb, sc.decl_ty);
+        let _ = writeln!(
+            w,
+            "  let sc_off_{si}: {} = {off_val};",
+            wgsl_scalar_ty(sc.dst_ty)
+        );
+        let _ = writeln!(
+            w,
+            "  if (in_bounds) {{ col_{}[idx] = {comb_w}; }}",
+            sc.dst_col
+        );
+    }
     let _ = writeln!(w, "}}");
 
-    if k_red == 1 {
-        let (red_op, _) = lowered_reduces[0];
-        let pair_comb = match red_op {
-            ReduceOp::Add | ReduceOp::Count => "lhs + rhs",
-            ReduceOp::Min => "min(lhs, rhs)",
-            ReduceOp::Max => "max(lhs, rhs)",
-        };
-        let _ = writeln!(w, "
-var<workgroup> finalize_sram: array<f32, 64>;
-");
-        let _ = writeln!(w, "@compute @workgroup_size(64, 1, 1)");
-        let _ = writeln!(
-            w,
-            "fn reduce_finalize(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{"
-        );
-        let _ = writeln!(w, "  let tx: u32 = lid.x;");
-        let _ = writeln!(w, "  let step_idx: u32 = wid.x;");
-        let _ = writeln!(w, "  let nw: u32 = params.num_wgs;");
-        let _ = writeln!(w, "  let base: u32 = step_idx * nw;");
-        let _ = writeln!(w, "  var acc: f32 = REDUCE_IDENT;");
-        let _ = writeln!(w, "  for (var w: u32 = tx; w < nw; w = w + 64u) {{");
-        let _ = writeln!(w, "    let lhs: f32 = acc;");
-        let _ = writeln!(w, "    let rhs: f32 = out_buf[base + w];");
-        let _ = writeln!(w, "    acc = {pair_comb};");
-        let _ = writeln!(w, "  }}");
-        let _ = writeln!(w, "  finalize_sram[tx] = acc;");
-        let _ = writeln!(w, "  workgroupBarrier();");
-        let _ = writeln!(
-            w,
-            "  for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {{"
-        );
-        let _ = writeln!(w, "    if (tx < stride) {{");
-        let _ = writeln!(w, "      let lhs: f32 = finalize_sram[tx];");
-        let _ = writeln!(w, "      let rhs: f32 = finalize_sram[tx + stride];");
-        let _ = writeln!(w, "      finalize_sram[tx] = {pair_comb};");
-        let _ = writeln!(w, "    }}");
-        let _ = writeln!(w, "    workgroupBarrier();");
-        let _ = writeln!(w, "  }}");
-        let _ = writeln!(
-            w,
-            "  if (tx == 0u) {{ final_out_buf[step_idx] = finalize_sram[0u]; }}"
-        );
-        let _ = writeln!(w, "}}");
-    } else if k_red > 1 {
-        let _ = writeln!(w, "
-var<workgroup> finalize_sram: array<f32, 64>;
-");
-        let _ = writeln!(w, "@compute @workgroup_size(64, 1, 1)");
-        let _ = writeln!(
-            w,
-            "fn reduce_finalize(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{"
-        );
-        let _ = writeln!(w, "  let tx: u32 = lid.x;");
-        let _ = writeln!(w, "  let slot_idx: u32 = wid.x;");
-        let _ = writeln!(w, "  let rk: u32 = slot_idx % NUM_REDUCES;");
-        let _ = writeln!(w, "  let nw: u32 = params.num_wgs;");
-        let _ = writeln!(w, "  let base: u32 = slot_idx * nw;");
-        let _ = writeln!(w, "  var acc: f32 = erminea_multi_red_ident(rk);");
-        let _ = writeln!(w, "  for (var w: u32 = tx; w < nw; w = w + 64u) {{");
-        let _ = writeln!(w, "    acc = erminea_multi_red_combine(rk, acc, out_buf[base + w]);");
-        let _ = writeln!(w, "  }}");
-        let _ = writeln!(w, "  finalize_sram[tx] = acc;");
-        let _ = writeln!(w, "  workgroupBarrier();");
-        let _ = writeln!(
-            w,
-            "  for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {{"
-        );
-        let _ = writeln!(w, "    if (tx < stride) {{");
-        let _ = writeln!(
-            w,
-            "      finalize_sram[tx] = erminea_multi_red_combine(rk, finalize_sram[tx], finalize_sram[tx + stride]);"
-        );
-        let _ = writeln!(w, "    }}");
-        let _ = writeln!(w, "    workgroupBarrier();");
-        let _ = writeln!(w, "  }}");
-        let _ = writeln!(
-            w,
-            "  if (tx == 0u) {{ final_out_buf[slot_idx] = finalize_sram[0u]; }}"
-        );
-        let _ = writeln!(w, "}}");
-    }
+    emit_wgsl_reduce_finalize(&mut w, lowered_reduces);
     Ok(w)
 }
 
@@ -2041,6 +2090,7 @@ mod tests {
                     &def_p,
                     1,
                     8,
+                    &[1, 1],
                     &tmp_wasm,
                 )
                 .unwrap();
@@ -2141,6 +2191,7 @@ mod tests {
                     &def_p,
                     1,
                     8,
+                    &[1],
                     &tmp_wasm,
                 )
                 .unwrap();
@@ -2150,5 +2201,190 @@ mod tests {
                 let _ = std::fs::remove_file(p);
             }
         }
+    }
+
+    #[test]
+    fn wgsl_snapshots_swap_updates_and_pre_update_reduce() {
+        let spec_src = r#"
+        (spec wgsl_snap
+          (table T (key id u32) (capacity 64)
+            (col a f32 (range -10.0 10.0))
+            (col b f32 (range -10.0 10.0)))
+          (kernel k_swap (table T)
+            (equivalence (max_abs_err 0.001))
+            (reduce add a)
+            (update a b)
+            (update b a)))
+        "#;
+        let gpu_s = r#"
+        (schedule g (binds_spec wgsl_snap)
+          (layout T
+            (hot (gpu_tiled (workgroup 64) (tile_items 64)) (cols a b)))
+          (kernel_schedule k_swap
+            (target gpu "spirv1.6-vulkan1.3")
+            (tile_steps 1)
+            (stage_workgroup_shared true)
+            (device_local_vram true)))
+        "#;
+        let spec = parse_spec_sexp(spec_src).expect("parse wgsl_snap");
+        let gs = parse_schedule_sexp(gpu_s).expect("parse wgsl_snap sched");
+        let wgsl = compile_webgpu_wgsl_kernel(&spec, &gs, Some("k_swap")).expect("compile wgsl");
+        let sram_pos = wgsl
+            .find("wg_sram[sub_s * WG_STRIDE + tx] = select(REDUCE_IDENT, r_a, in_bounds);")
+            .expect("expected pre-update reduce write to wg_sram");
+        let nxt0_pos = wgsl
+            .find("let _ermn_nxt_0: f32 = r_b;")
+            .expect("expected swap snapshot _ermn_nxt_0");
+        let nxt1_pos = wgsl
+            .find("let _ermn_nxt_1: f32 = r_a;")
+            .expect("expected swap snapshot _ermn_nxt_1");
+        let assign_pos = wgsl
+            .find("r_a = _ermn_nxt_0;")
+            .expect("expected delayed assignment r_a = _ermn_nxt_0");
+        assert!(sram_pos < assign_pos && nxt0_pos < assign_pos && nxt1_pos < assign_pos);
+
+        let scan_spec_src = r#"
+        (spec wgsl_scan_snap
+          (table T (key id u32) (capacity 64)
+            (col x f32 (range -10.0 10.0))
+            (col p f32))
+          (kernel k_scan (table T)
+            (equivalence (max_abs_err 0.001))
+            (reduce add x)
+            (scan exclusive add p x)
+            (update x (+ x 1.0))))
+        "#;
+        let scan_gpu_s = r#"
+        (schedule g (binds_spec wgsl_scan_snap)
+          (layout T
+            (hot (gpu_tiled (workgroup 64) (tile_items 64)) (cols x p)))
+          (kernel_schedule k_scan
+            (target gpu "spirv1.6-vulkan1.3")
+            (tile_steps 1)
+            (stage_workgroup_shared true)
+            (device_local_vram true)))
+        "#;
+        let sspec = parse_spec_sexp(scan_spec_src).expect("parse wgsl_scan_snap");
+        let sgs = parse_schedule_sexp(scan_gpu_s).expect("parse wgsl_scan_snap sched");
+        let swgsl =
+            compile_webgpu_wgsl_kernel(&sspec, &sgs, Some("k_scan")).expect("compile scan wgsl");
+        assert!(
+            swgsl.contains("_ermn_red_0") && swgsl.contains("_ermn_mwred_0"),
+            "expected pre-update reduce snapshots _ermn_red_0 and _ermn_mwred_0 in scan WGSL:\n{swgsl}"
+        );
+        assert!(
+            swgsl.contains("_ermn_nxt_") && swgsl.contains("_ermn_mwnxt_"),
+            "expected update snapshots _ermn_nxt_ and _ermn_mwnxt_ in scan WGSL:\n{swgsl}"
+        );
+    }
+
+    #[test]
+    fn round3_nested_where_under_min_and_lookup_free_col_and_py_f32_unsafe_hooks() {
+        let src = r#"
+        (spec nested_where_min
+          (table T (key id u32) (capacity 16)
+            (col x f32 (range -10.0 10.0))
+            (col lut f32 (range 0.0 1.0))
+            (col idx u32 (range 0 15))
+            (col out f32 (range -10.0 10.0)))
+          (kernel k_nw (table T)
+            (equivalence (max_abs_err 0.001))
+            (reduce min (+ (where (> x 0.0) x) (lookup lut idx clamp)))
+            (update out (select_ge x 0.0 x 0.0))))
+        "#;
+        let sched_src = r#"
+        (schedule nested_where_min_cpu (binds_spec nested_where_min)
+          (layout T (hot (aosoa (lanes 8) (align 64)) (cols x lut idx out)))
+          (kernel_schedule k_nw (target cpu "+avx2,+fma") (tile_steps 1) (contract_fma false)))
+        "#;
+        let spec = parse_spec_sexp(src).expect("parse nested_where_min");
+        let sched = parse_schedule_sexp(sched_src).expect("parse nested_where_min sched");
+        let plan = compile_kernel_plan(&spec, &sched, Some("k_nw")).expect("compile k_nw");
+        assert!(
+            plan.hot_columns.iter().any(|c| c.name == "lut"),
+            "lookup table column `lut` must be collected as hot free column"
+        );
+        // Verify `filter_identity` is set ONLY on top-level `(where ...)` under `ReduceOp::Min`,
+        // not on a nested `(where ...)` inside arithmetic, and `!=` lowers to `FloatCmpPred::Une`.
+        let mut wc = crate::codegen::SmtWitnessCollector::default();
+        let top_where_src = r#"
+        (spec top_w
+          (table T (key id u32) (capacity 4) (col x f32 (range -10.0 10.0)))
+          (kernel k (table T) (reduce min (where (> x 0.0) x))))
+        "#;
+        let top_w_spec = parse_spec_sexp(top_where_src).expect("parse top_w");
+        let top_w_expr = &top_w_spec.kernels[0].reduce.as_ref().unwrap().1;
+        let top_low = crate::codegen::lower_typed_expr_with_witnesses_for_smt(
+            &top_w_spec.tables[0],
+            top_w_expr,
+            IrType::F32,
+            false,
+            ReduceOp::Min.identity_f32(),
+            Some(ReduceOp::Min),
+            &HashMap::new(),
+            false,
+            &mut wc,
+        )
+        .expect("lower top where");
+        assert!(matches!(
+            top_low,
+            crate::codegen::LoweredExpr::Select {
+                filter_identity: true,
+                ..
+            }
+        ));
+
+        let nested_where_src = r#"
+        (spec nested_w
+          (table T (key id u32) (capacity 4) (col x f32 (range -10.0 10.0)))
+          (kernel k (table T) (reduce min (+ (where (> x 0.0) x) 1.0))))
+        "#;
+        let nested_spec = parse_spec_sexp(nested_where_src).expect("parse nested_w");
+        let nested_expr = &nested_spec.kernels[0].reduce.as_ref().unwrap().1;
+        let nested_low = crate::codegen::lower_typed_expr_with_witnesses_for_smt(
+            &nested_spec.tables[0],
+            nested_expr,
+            IrType::F32,
+            false,
+            ReduceOp::Min.identity_f32(),
+            Some(ReduceOp::Min),
+            &HashMap::new(),
+            false,
+            &mut wc,
+        )
+        .expect("lower nested where");
+        assert!(matches!(
+            nested_low,
+            crate::codegen::LoweredExpr::Add(_, ref a, _)
+                if matches!(a.as_ref(), crate::codegen::LoweredExpr::Select { filter_identity: false, .. })
+        ));
+
+        let ne_src = r#"
+        (spec ne_cmp
+          (table T (key id u32) (capacity 4) (col x f32 (range -10.0 10.0)) (col out u32))
+          (kernel k (table T) (compact out (!= x 0.0))))
+        "#;
+        let ne_spec = parse_spec_sexp(ne_src).expect("parse ne_cmp");
+        let ne_expr = &ne_spec.kernels[0].compacts[0].pred;
+        let ne_low = crate::codegen::lower_typed_expr_with_witnesses_for_smt(
+            &ne_spec.tables[0],
+            ne_expr,
+            IrType::Bool,
+            false,
+            0.0,
+            None,
+            &HashMap::new(),
+            false,
+            &mut wc,
+        )
+        .expect("lower ne_cmp");
+        assert!(matches!(
+            ne_low,
+            crate::codegen::LoweredExpr::CmpFloat(crate::codegen::FloatCmpPred::Une, _, _)
+        ));
+
+        let py_src = crate::action_codegen::emit_python_state_and_actions(&spec, &spec.tables[0]);
+        assert!(py_src.contains("def _f32("), "python action codegen missing _f32 helper");
+        assert!(py_src.contains("unsafe_hooks"), "python action codegen missing unsafe_hooks");
     }
 }

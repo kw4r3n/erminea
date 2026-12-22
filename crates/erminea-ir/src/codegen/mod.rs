@@ -46,6 +46,13 @@ impl IrType {
         }
     }
 
+    pub fn mlir_storage_scalar(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::I32 | Self::U32 | Self::Bool => "i32",
+        }
+    }
+
     pub fn mlir_vec(self, lanes: usize) -> String {
         format!("vector<{lanes}x{}>", self.mlir_scalar())
     }
@@ -54,7 +61,7 @@ impl IrType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatCmpPred {
     Oeq,
-    One,
+    Une,
     Olt,
     Ole,
     Ogt,
@@ -65,7 +72,7 @@ impl FloatCmpPred {
     pub fn from_rel(r: RelOp) -> Self {
         match r {
             RelOp::Eq => Self::Oeq,
-            RelOp::Ne => Self::One,
+            RelOp::Ne => Self::Une,
             RelOp::Lt => Self::Olt,
             RelOp::Le => Self::Ole,
             RelOp::Gt => Self::Ogt,
@@ -76,7 +83,7 @@ impl FloatCmpPred {
     pub fn mlir_str(self) -> &'static str {
         match self {
             Self::Oeq => "oeq",
-            Self::One => "one",
+            Self::Une => "une",
             Self::Olt => "olt",
             Self::Ole => "ole",
             Self::Ogt => "ogt",
@@ -156,8 +163,10 @@ pub enum LoweredExpr {
         cond: Box<LoweredExpr>,
         then_e: Box<LoweredExpr>,
         else_e: Box<LoweredExpr>,
+        filter_identity: bool,
     },
     Sqrt(Box<LoweredExpr>),
+    AbsF32(Box<LoweredExpr>),
     ToF32(Box<LoweredExpr>),
     ToI32(Box<LoweredExpr>),
     ToU32(Box<LoweredExpr>),
@@ -248,6 +257,7 @@ impl LoweredExpr {
             Self::LitF32(_)
             | Self::Fma(_, _, _)
             | Self::Sqrt(_)
+            | Self::AbsF32(_)
             | Self::ToF32(_)
             | Self::BitcastF32FromI32(_)
             | Self::SinWitness { .. }
@@ -293,6 +303,7 @@ impl LoweredExpr {
             Self::UnpackU8(a, _) => 2 + a.flop_count(),
             Self::PackU8x4(ls) => 10 + ls.iter().map(|l| l.flop_count()).sum::<u64>(),
             Self::Sqrt(a)
+            | Self::AbsF32(a)
             | Self::Neg(_, a)
             | Self::Not(a)
             | Self::ToF32(a)
@@ -339,6 +350,7 @@ pub fn lower_quadrant_fold(arg: LoweredExpr) -> LoweredExpr {
             Box::new(one.clone()),
         )),
         else_e: Box::new(arg),
+        filter_identity: false,
     };
     let u = LoweredExpr::Mul(IrType::F32, Box::new(two), Box::new(x1));
     let c2 = LoweredExpr::CmpFloat(
@@ -355,6 +367,7 @@ pub fn lower_quadrant_fold(arg: LoweredExpr) -> LoweredExpr {
             Box::new(u.clone()),
         )),
         else_e: Box::new(u.clone()),
+        filter_identity: false,
     };
     let c3 = LoweredExpr::CmpFloat(FloatCmpPred::Ogt, Box::new(u.clone()), Box::new(half));
     LoweredExpr::Select {
@@ -362,6 +375,7 @@ pub fn lower_quadrant_fold(arg: LoweredExpr) -> LoweredExpr {
         cond: Box::new(c3),
         then_e: Box::new(LoweredExpr::Sub(IrType::F32, Box::new(one), Box::new(u))),
         else_e: Box::new(inner),
+        filter_identity: false,
     }
 }
 
@@ -453,6 +467,7 @@ pub(super) fn expand_log2_poly(arg: LoweredExpr, contract_fma: bool) -> LoweredE
         cond: Box::new(over_cond.clone()),
         then_e: Box::new(LoweredExpr::LitI32(1)),
         else_e: Box::new(LoweredExpr::LitI32(0)),
+        filter_identity: false,
     };
     let raw_exp_u32 = LoweredExpr::BitOp(
         IrType::U32,
@@ -474,6 +489,7 @@ pub(super) fn expand_log2_poly(arg: LoweredExpr, contract_fma: bool) -> LoweredE
         cond: Box::new(over_cond),
         then_e: Box::new(LoweredExpr::LitU32(0x3f00_0000)),
         else_e: Box::new(LoweredExpr::LitU32(0x3f80_0000)),
+        filter_identity: false,
     };
     let m_bits_i32 = LoweredExpr::ToI32(Box::new(LoweredExpr::BitOp(
         IrType::U32,
@@ -522,6 +538,7 @@ pub(super) fn expand_exp2_poly(arg: LoweredExpr, contract_fma: bool) -> LoweredE
         cond: Box::new(gt_u),
         then_e: Box::new(LoweredExpr::LitI32(1)),
         else_e: Box::new(LoweredExpr::LitI32(0)),
+        filter_identity: false,
     };
     let k = LoweredExpr::Sub(IrType::I32, Box::new(ti), Box::new(adj));
     let f = LoweredExpr::Sub(
@@ -556,6 +573,14 @@ pub(super) fn expand_exp2_poly(arg: LoweredExpr, contract_fma: bool) -> LoweredE
     LoweredExpr::Mul(IrType::F32, Box::new(p), Box::new(scale))
 }
 
+fn join_ir_types(a: Option<IrType>, b: Option<IrType>) -> Option<IrType> {
+    match (a, b) {
+        (Some(IrType::F32), _) | (_, Some(IrType::F32)) => Some(IrType::F32),
+        (Some(ta), _) => Some(ta),
+        (None, tb) => tb,
+    }
+}
+
 pub(super) fn infer_expr_ir_type_ext(
     expr: &Expr,
     table: &TableSpec,
@@ -584,7 +609,7 @@ pub(super) fn infer_expr_ir_type_ext(
         Expr::Let(bs, body) => {
             let mut sub = locals.clone();
             for (v, ve) in bs {
-                let ty = infer_expr_ir_type_ext(ve, table, &sub).unwrap_or(IrType::F32);
+                let ty = infer_expr_ir_type_ext(ve, table, &sub).unwrap_or(IrType::I32);
                 sub.insert(v.clone(), ty);
             }
             infer_expr_ir_type_ext(body, table, &sub)
@@ -597,8 +622,8 @@ pub(super) fn infer_expr_ir_type_ext(
         | Expr::Exp2(_)
         | Expr::FractUnit(_)
         | Expr::Fma(_, _, _)
-        | Expr::ToF32(_)
-        | Expr::Where(_, _) => Some(IrType::F32),
+        | Expr::ToF32(_) => Some(IrType::F32),
+        Expr::Where(_, v) => infer_expr_ir_type_ext(v, table, locals).or(Some(IrType::F32)),
         Expr::ToI32(_) => Some(IrType::I32),
         Expr::ToU32(_) | Expr::UnpackU8(_, _) | Expr::PackU8x4(_) => Some(IrType::U32),
         Expr::LitBool(_) | Expr::Cmp(_, _, _) | Expr::Logic(_, _, _) | Expr::Not(_) => {
@@ -611,14 +636,23 @@ pub(super) fn infer_expr_ir_type_ext(
         | Expr::Mul(a, b)
         | Expr::Div(a, b)
         | Expr::Min(a, b)
-        | Expr::Max(a, b)
-        | Expr::BitOp(_, a, b) => infer_expr_ir_type_ext(a, table, locals)
+        | Expr::Max(a, b) => join_ir_types(
+            infer_expr_ir_type_ext(a, table, locals),
+            infer_expr_ir_type_ext(b, table, locals),
+        ),
+        Expr::BitOp(_, a, b) => infer_expr_ir_type_ext(a, table, locals)
             .or_else(|| infer_expr_ir_type_ext(b, table, locals)),
-        Expr::Clamp(a, b, c) => infer_expr_ir_type_ext(a, table, locals)
-            .or_else(|| infer_expr_ir_type_ext(b, table, locals))
-            .or_else(|| infer_expr_ir_type_ext(c, table, locals)),
-        Expr::If(_, t, f) | Expr::SelectGe(_, _, t, f) => infer_expr_ir_type_ext(t, table, locals)
-            .or_else(|| infer_expr_ir_type_ext(f, table, locals)),
+        Expr::Clamp(a, b, c) => join_ir_types(
+            join_ir_types(
+                infer_expr_ir_type_ext(a, table, locals),
+                infer_expr_ir_type_ext(b, table, locals),
+            ),
+            infer_expr_ir_type_ext(c, table, locals),
+        ),
+        Expr::If(_, t, f) | Expr::SelectGe(_, _, t, f) => join_ir_types(
+            infer_expr_ir_type_ext(t, table, locals),
+            infer_expr_ir_type_ext(f, table, locals),
+        ),
     }
 }
 
@@ -674,7 +708,10 @@ pub(crate) fn coerce_to_type(e: LoweredExpr, target: IrType) -> LoweredExpr {
             cond: Box::new(e),
             then_e: Box::new(LoweredExpr::LitF32(1.0)),
             else_e: Box::new(LoweredExpr::LitF32(0.0)),
+            filter_identity: false,
         },
+        (IrType::Bool, IrType::I32) => LoweredExpr::ToI32(Box::new(e)),
+        (IrType::Bool, IrType::U32) => LoweredExpr::ToU32(Box::new(e)),
         (IrType::F32, IrType::I32) => LoweredExpr::ToI32(Box::new(e)),
         (IrType::F32, IrType::U32) => LoweredExpr::ToU32(Box::new(e)),
         _ => e,
@@ -684,7 +721,7 @@ pub(crate) fn coerce_to_type(e: LoweredExpr, target: IrType) -> LoweredExpr {
 pub(super) fn make_cmp(op: RelOp, lhs: LoweredExpr, rhs: LoweredExpr) -> LoweredExpr {
     let common_ty = match (lhs.ty(), rhs.ty()) {
         (IrType::F32, _) | (_, IrType::F32) => IrType::F32,
-        (IrType::U32, _) | (_, IrType::U32) => IrType::U32,
+        (IrType::U32, _) => IrType::U32,
         _ => IrType::I32,
     };
     let l = coerce_to_type(lhs, common_ty);
@@ -708,6 +745,7 @@ pub(super) fn make_min_or_max(is_max: bool, lhs: LoweredExpr, rhs: LoweredExpr) 
         cond: Box::new(cmp),
         then_e: Box::new(lhs),
         else_e: Box::new(rhs),
+        filter_identity: false,
     }
 }
 
@@ -721,6 +759,7 @@ pub(super) struct LowerCtx<'a> {
     active_lets: Vec<(String, IrType, LoweredExpr)>,
     allow_nb: bool,
     smt_mode: Option<&'a mut SmtWitnessCollector>,
+    expr_depth: usize,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -742,12 +781,20 @@ impl<'a> LowerCtx<'a> {
                 }
                 used.extend(sub);
             }
-            LoweredExpr::Lookup1d { idx, .. } => Self::collect_free_cols(idx, used),
-            LoweredExpr::Lookup2d { x, y, .. } => {
+            LoweredExpr::Lookup1d { col, idx, .. } => {
+                used.insert(col.clone());
+                Self::collect_free_cols(idx, used);
+            }
+            LoweredExpr::Lookup2d { col, x, y, .. } => {
+                used.insert(col.clone());
                 Self::collect_free_cols(x, used);
                 Self::collect_free_cols(y, used);
             }
+            LoweredExpr::LookupWitness { col, .. } => {
+                used.insert(col.clone());
+            }
             LoweredExpr::Sqrt(a)
+            | LoweredExpr::AbsF32(a)
             | LoweredExpr::Neg(_, a)
             | LoweredExpr::Not(a)
             | LoweredExpr::ToF32(a)
@@ -792,14 +839,17 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(super) fn wrap_active_lets(&self, e: LoweredExpr) -> LoweredExpr {
-        if self.active_lets.is_empty() {
+    pub(super) fn wrap_active_lets_slice(
+        active_lets: &[(String, IrType, LoweredExpr)],
+        e: LoweredExpr,
+    ) -> LoweredExpr {
+        if active_lets.is_empty() {
             return e;
         }
         let mut needed = std::collections::HashSet::new();
         Self::collect_free_cols(&e, &mut needed);
         let mut kept = Vec::new();
-        for (v, ty, ve) in self.active_lets.iter().rev() {
+        for (v, ty, ve) in active_lets.iter().rev() {
             if needed.remove(v) {
                 Self::collect_free_cols(ve, &mut needed);
                 kept.push((v.clone(), *ty, ve.clone()));
@@ -814,6 +864,14 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub(super) fn lower(&mut self, expr: &Expr, hint: Option<IrType>) -> Result<LoweredExpr, String> {
+        let prev_depth = self.expr_depth;
+        self.expr_depth = prev_depth + 1;
+        let res = self.lower_inner(expr, hint, prev_depth);
+        self.expr_depth = prev_depth;
+        res
+    }
+
+    fn lower_inner(&mut self, expr: &Expr, hint: Option<IrType>, current_depth: usize) -> Result<LoweredExpr, String> {
         match expr {
             Expr::Col(name) => {
                 if let Some(&lty) = self.locals.get(name) {
@@ -850,12 +908,11 @@ impl<'a> LowerCtx<'a> {
                 let saved_active_len = self.active_lets.len();
                 let mut lowered_bs = Vec::with_capacity(bindings.len());
                 for (var, val_e) in bindings {
-                    let vhint = self.infer_ty(val_e).or(hint);
-                    let lv = self.lower(val_e, vhint)?;
-                    let lty = lv.ty();
-                    self.locals.insert(var.clone(), lty);
-                    self.active_lets.push((var.clone(), lty, lv.clone()));
-                    lowered_bs.push((var.clone(), lty, lv));
+                    let vty = self.infer_ty(val_e).unwrap_or(IrType::I32);
+                    let lv = coerce_to_type(self.lower(val_e, Some(vty))?, vty);
+                    self.locals.insert(var.clone(), vty);
+                    self.active_lets.push((var.clone(), vty, lv.clone()));
+                    lowered_bs.push((var.clone(), vty, lv));
                 }
                 let lb = self.lower(body, hint)?;
                 self.active_lets.truncate(saved_active_len);
@@ -870,10 +927,9 @@ impl<'a> LowerCtx<'a> {
                 _ => Ok(LoweredExpr::LitI32(*iv as i32)),
             },
             Expr::Add(a, b) => {
-                let h = self.infer_ty(a)
-                    .or_else(|| self.infer_ty(b))
+                let h = join_ir_types(self.infer_ty(a), self.infer_ty(b))
                     .or(hint)
-                    .unwrap_or(IrType::F32);
+                    .unwrap_or(IrType::I32);
                 let la = coerce_to_type(self.lower(a, Some(h))?, h);
                 let lb = coerce_to_type(self.lower(b, Some(h))?, h);
                 if h == IrType::F32 && self.contract_fma {
@@ -887,28 +943,25 @@ impl<'a> LowerCtx<'a> {
                 Ok(LoweredExpr::Add(h, Box::new(la), Box::new(lb)))
             }
             Expr::Sub(a, b) => {
-                let h = self.infer_ty(a)
-                    .or_else(|| self.infer_ty(b))
+                let h = join_ir_types(self.infer_ty(a), self.infer_ty(b))
                     .or(hint)
-                    .unwrap_or(IrType::F32);
+                    .unwrap_or(IrType::I32);
                 let la = coerce_to_type(self.lower(a, Some(h))?, h);
                 let lb = coerce_to_type(self.lower(b, Some(h))?, h);
                 Ok(LoweredExpr::Sub(h, Box::new(la), Box::new(lb)))
             }
             Expr::Mul(a, b) => {
-                let h = self.infer_ty(a)
-                    .or_else(|| self.infer_ty(b))
+                let h = join_ir_types(self.infer_ty(a), self.infer_ty(b))
                     .or(hint)
-                    .unwrap_or(IrType::F32);
+                    .unwrap_or(IrType::I32);
                 let la = coerce_to_type(self.lower(a, Some(h))?, h);
                 let lb = coerce_to_type(self.lower(b, Some(h))?, h);
                 Ok(LoweredExpr::Mul(h, Box::new(la), Box::new(lb)))
             }
             Expr::Div(a, b) => {
-                let h = self.infer_ty(a)
-                    .or_else(|| self.infer_ty(b))
+                let h = join_ir_types(self.infer_ty(a), self.infer_ty(b))
                     .or(hint)
-                    .unwrap_or(IrType::F32);
+                    .unwrap_or(IrType::I32);
                 let la = coerce_to_type(self.lower(a, Some(h))?, h);
                 let lb = coerce_to_type(self.lower(b, Some(h))?, h);
                 Ok(LoweredExpr::Div(h, Box::new(la), Box::new(lb)))
@@ -916,23 +969,22 @@ impl<'a> LowerCtx<'a> {
             Expr::Neg(a) => {
                 let h = self.infer_ty(a)
                     .or(hint)
-                    .unwrap_or(IrType::F32);
+                    .unwrap_or(IrType::I32);
                 let la = coerce_to_type(self.lower(a, Some(h))?, h);
                 Ok(LoweredExpr::Neg(h, Box::new(la)))
             }
             Expr::Abs(a) => {
                 let h = self.infer_ty(a)
                     .or(hint)
-                    .unwrap_or(IrType::F32);
+                    .unwrap_or(IrType::I32);
                 let la = coerce_to_type(self.lower(a, Some(h))?, h);
                 if h == IrType::U32 {
                     return Ok(la);
                 }
-                let zero = if h == IrType::F32 {
-                    LoweredExpr::LitF32(0.0)
-                } else {
-                    LoweredExpr::LitI32(0)
-                };
+                if h == IrType::F32 {
+                    return Ok(LoweredExpr::AbsF32(Box::new(la)));
+                }
+                let zero = LoweredExpr::LitI32(0);
                 let is_neg = make_cmp(RelOp::Lt, la.clone(), zero);
                 let neg_la = LoweredExpr::Neg(h, Box::new(la.clone()));
                 Ok(LoweredExpr::Select {
@@ -940,32 +992,32 @@ impl<'a> LowerCtx<'a> {
                     cond: Box::new(is_neg),
                     then_e: Box::new(neg_la),
                     else_e: Box::new(la),
+                    filter_identity: false,
                 })
             }
             Expr::Min(a, b) => {
-                let h = self.infer_ty(a)
-                    .or_else(|| self.infer_ty(b))
+                let h = join_ir_types(self.infer_ty(a), self.infer_ty(b))
                     .or(hint)
-                    .unwrap_or(IrType::F32);
+                    .unwrap_or(IrType::I32);
                 let la = coerce_to_type(self.lower(a, Some(h))?, h);
                 let lb = coerce_to_type(self.lower(b, Some(h))?, h);
                 Ok(make_min_or_max(false, la, lb))
             }
             Expr::Max(a, b) => {
-                let h = self.infer_ty(a)
-                    .or_else(|| self.infer_ty(b))
+                let h = join_ir_types(self.infer_ty(a), self.infer_ty(b))
                     .or(hint)
-                    .unwrap_or(IrType::F32);
+                    .unwrap_or(IrType::I32);
                 let la = coerce_to_type(self.lower(a, Some(h))?, h);
                 let lb = coerce_to_type(self.lower(b, Some(h))?, h);
                 Ok(make_min_or_max(true, la, lb))
             }
             Expr::Clamp(x, lo, hi) => {
-                let h = self.infer_ty(x)
-                    .or_else(|| self.infer_ty(lo))
-                    .or_else(|| self.infer_ty(hi))
-                    .or(hint)
-                    .unwrap_or(IrType::F32);
+                let h = join_ir_types(
+                    join_ir_types(self.infer_ty(x), self.infer_ty(lo)),
+                    self.infer_ty(hi),
+                )
+                .or(hint)
+                .unwrap_or(IrType::I32);
                 let lx = coerce_to_type(self.lower(x, Some(h))?, h);
                 let llo = coerce_to_type(self.lower(lo, Some(h))?, h);
                 let lhi = coerce_to_type(self.lower(hi, Some(h))?, h);
@@ -980,9 +1032,8 @@ impl<'a> LowerCtx<'a> {
             }
             Expr::Sin2Pi(a) => {
                 let la = coerce_to_type(self.lower(a, Some(IrType::F32))?, IrType::F32);
-                if self.smt_mode.is_some() {
-                    let wrapped = self.wrap_active_lets(la);
-                    let wc = self.smt_mode.as_mut().unwrap();
+                if let Some(wc) = self.smt_mode.as_mut() {
+                    let wrapped = Self::wrap_active_lets_slice(&self.active_lets, la);
                     let id = wc.sin_args.len();
                     wc.sin_args.push(wrapped);
                     Ok(LoweredExpr::SinWitness { id })
@@ -992,9 +1043,8 @@ impl<'a> LowerCtx<'a> {
             }
             Expr::ExpNeg(a) => {
                 let la = coerce_to_type(self.lower(a, Some(IrType::F32))?, IrType::F32);
-                if self.smt_mode.is_some() {
-                    let wrapped = self.wrap_active_lets(la);
-                    let wc = self.smt_mode.as_mut().unwrap();
+                if let Some(wc) = self.smt_mode.as_mut() {
+                    let wrapped = Self::wrap_active_lets_slice(&self.active_lets, la);
                     let id = wc.exp_args.len();
                     wc.exp_args.push(wrapped);
                     Ok(LoweredExpr::ExpWitness { id })
@@ -1009,9 +1059,8 @@ impl<'a> LowerCtx<'a> {
             }
             Expr::Log2(a) => {
                 let la = coerce_to_type(self.lower(a, Some(IrType::F32))?, IrType::F32);
-                if self.smt_mode.is_some() {
-                    let wrapped = self.wrap_active_lets(la);
-                    let wc = self.smt_mode.as_mut().unwrap();
+                if let Some(wc) = self.smt_mode.as_mut() {
+                    let wrapped = Self::wrap_active_lets_slice(&self.active_lets, la);
                     let id = wc.log2_args.len();
                     wc.log2_args.push(wrapped);
                     Ok(LoweredExpr::Log2Witness { id })
@@ -1021,9 +1070,8 @@ impl<'a> LowerCtx<'a> {
             }
             Expr::Exp2(a) => {
                 let la = coerce_to_type(self.lower(a, Some(IrType::F32))?, IrType::F32);
-                if self.smt_mode.is_some() {
-                    let wrapped = self.wrap_active_lets(la);
-                    let wc = self.smt_mode.as_mut().unwrap();
+                if let Some(wc) = self.smt_mode.as_mut() {
+                    let wrapped = Self::wrap_active_lets_slice(&self.active_lets, la);
                     let id = wc.exp2_args.len();
                     wc.exp2_args.push(wrapped);
                     Ok(LoweredExpr::Exp2Witness { id })
@@ -1038,9 +1086,8 @@ impl<'a> LowerCtx<'a> {
                     .ok_or_else(|| format!("unknown lookup column `{col}`"))?;
                 let elem_ty = IrType::from_scalar(cs.ty)?;
                 let lidx = coerce_to_type(self.lower(idx, Some(IrType::I32))?, IrType::I32);
-                if self.smt_mode.is_some() {
-                    let wrapped_idx = self.wrap_active_lets(lidx);
-                    let wc = self.smt_mode.as_mut().unwrap();
+                if let Some(wc) = self.smt_mode.as_mut() {
+                    let wrapped_idx = Self::wrap_active_lets_slice(&self.active_lets, lidx);
                     let id = wc.lookups.len();
                     wc.lookups.push(SmtLookupRecord {
                         col: col.clone(),
@@ -1079,10 +1126,9 @@ impl<'a> LowerCtx<'a> {
                 let height_param = hp.clone();
                 let lx = coerce_to_type(self.lower(x, Some(IrType::I32))?, IrType::I32);
                 let ly = coerce_to_type(self.lower(y, Some(IrType::I32))?, IrType::I32);
-                if self.smt_mode.is_some() {
-                    let wx = self.wrap_active_lets(lx);
-                    let wy = self.wrap_active_lets(ly);
-                    let wc = self.smt_mode.as_mut().unwrap();
+                if let Some(wc) = self.smt_mode.as_mut() {
+                    let wx = Self::wrap_active_lets_slice(&self.active_lets, lx);
+                    let wy = Self::wrap_active_lets_slice(&self.active_lets, ly);
                     let id = wc.lookups.len();
                     wc.lookups.push(SmtLookupRecord {
                         col: col.clone(),
@@ -1125,18 +1171,17 @@ impl<'a> LowerCtx<'a> {
                         Box::new(one),
                     )),
                     else_e: Box::new(la),
+                    filter_identity: false,
                 })
             }
             Expr::SelectGe(a, b, t, f) => {
-                let ch = self.infer_ty(a)
-                    .or_else(|| self.infer_ty(b))
-                    .unwrap_or(IrType::F32);
-                let vh = self.infer_ty(t)
-                    .or_else(|| self.infer_ty(f))
+                let ch = join_ir_types(self.infer_ty(a), self.infer_ty(b))
+                    .unwrap_or(IrType::I32);
+                let vh = join_ir_types(self.infer_ty(t), self.infer_ty(f))
                     .or(hint)
-                    .unwrap_or(IrType::F32);
-                let la = coerce_to_type(self.lower(a, Some(ch))?, ch);
-                let lb = coerce_to_type(self.lower(b, Some(ch))?, ch);
+                    .unwrap_or(IrType::I32);
+                let la = self.lower(a, Some(ch))?;
+                let lb = self.lower(b, Some(ch))?;
                 let lt = coerce_to_type(self.lower(t, Some(vh))?, vh);
                 let lf = coerce_to_type(self.lower(f, Some(vh))?, vh);
                 let cmp = make_cmp(RelOp::Ge, la, lb);
@@ -1145,6 +1190,7 @@ impl<'a> LowerCtx<'a> {
                     cond: Box::new(cmp),
                     then_e: Box::new(lt),
                     else_e: Box::new(lf),
+                    filter_identity: false,
                 })
             }
             Expr::BitOp(op, a, b) => {
@@ -1170,9 +1216,8 @@ impl<'a> LowerCtx<'a> {
                 Ok(LoweredExpr::BitOp(int_ty, *op, Box::new(la), Box::new(lb)))
             }
             Expr::Cmp(op, a, b) => {
-                let ch = self.infer_ty(a)
-                    .or_else(|| self.infer_ty(b))
-                    .unwrap_or(IrType::F32);
+                let ch = join_ir_types(self.infer_ty(a), self.infer_ty(b))
+                    .unwrap_or(IrType::I32);
                 let la = self.lower(a, Some(ch))?;
                 let lb = self.lower(b, Some(ch))?;
                 Ok(make_cmp(*op, la, lb))
@@ -1187,10 +1232,9 @@ impl<'a> LowerCtx<'a> {
                 Ok(LoweredExpr::Not(Box::new(la)))
             }
             Expr::If(c, t, f) => {
-                let vh = self.infer_ty(t)
-                    .or_else(|| self.infer_ty(f))
+                let vh = join_ir_types(self.infer_ty(t), self.infer_ty(f))
                     .or(hint)
-                    .unwrap_or(IrType::F32);
+                    .unwrap_or(IrType::I32);
                 let lc = self.lower(c, Some(IrType::Bool))?;
                 let lt = coerce_to_type(self.lower(t, Some(vh))?, vh);
                 let lf = coerce_to_type(self.lower(f, Some(vh))?, vh);
@@ -1199,6 +1243,7 @@ impl<'a> LowerCtx<'a> {
                     cond: Box::new(lc),
                     then_e: Box::new(lt),
                     else_e: Box::new(lf),
+                    filter_identity: false,
                 })
             }
             Expr::Where(c, v) => {
@@ -1222,11 +1267,14 @@ impl<'a> LowerCtx<'a> {
                     ),
                     IrType::Bool => LoweredExpr::LitBool(false),
                 };
+                let is_filter_ident = current_depth == 0
+                    && matches!(self.monoid_op, Some(ReduceOp::Min | ReduceOp::Max));
                 Ok(LoweredExpr::Select {
                     ty: target_ty,
                     cond: Box::new(lc),
                     then_e: Box::new(lv),
                     else_e: Box::new(else_lit),
+                    filter_identity: is_filter_ident,
                 })
             }
             Expr::ToF32(a) => {
@@ -1304,6 +1352,7 @@ pub(crate) fn lower_expr_with_locals_for_mlir(
         active_lets: Vec::new(),
         allow_nb,
         smt_mode: None,
+        expr_depth: 0,
     };
     let e = ctx.lower(expr, expected_ty)?;
     Ok(match expected_ty {
@@ -1331,6 +1380,7 @@ pub fn lower_typed_expr_with_monoid_for_mlir(
         active_lets: Vec::new(),
         allow_nb: false,
         smt_mode: None,
+        expr_depth: 0,
     };
     let e = ctx.lower(expr, Some(expected_ty))?;
     Ok(coerce_to_type(e, expected_ty))
@@ -1379,91 +1429,10 @@ pub fn lower_typed_expr_with_witnesses_for_smt(
         active_lets: Vec::new(),
         allow_nb,
         smt_mode: Some(witnesses),
+        expr_depth: 0,
     };
     let e = ctx.lower(expr, Some(expected_ty))?;
     Ok(coerce_to_type(e, expected_ty))
-}
-
-/// Compositional typed lowering with explicit monoid operator for `Bitwuzla` `QF_BVFP` queries.
-#[allow(clippy::too_many_arguments)]
-pub fn lower_typed_expr_with_monoid_and_locals_for_smt(
-    table: &TableSpec,
-    expr: &Expr,
-    expected_ty: IrType,
-    contract_fma: bool,
-    reduce_identity: f32,
-    monoid_op: Option<ReduceOp>,
-    locals: &HashMap<String, IrType>,
-    allow_nb: bool,
-    sin_args: &mut Vec<LoweredExpr>,
-    exp_args: &mut Vec<LoweredExpr>,
-    fma_witness_count: &mut usize,
-) -> Result<LoweredExpr, String> {
-    let mut wc = SmtWitnessCollector::default();
-    let res = lower_typed_expr_with_witnesses_for_smt(
-        table,
-        expr,
-        expected_ty,
-        contract_fma,
-        reduce_identity,
-        monoid_op,
-        locals,
-        allow_nb,
-        &mut wc,
-    )?;
-    *sin_args = wc.sin_args;
-    *exp_args = wc.exp_args;
-    *fma_witness_count = wc.fma_witness_count;
-    Ok(res)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn lower_typed_expr_with_monoid_for_smt(
-    table: &TableSpec,
-    expr: &Expr,
-    expected_ty: IrType,
-    contract_fma: bool,
-    reduce_identity: f32,
-    monoid_op: Option<ReduceOp>,
-    sin_args: &mut Vec<LoweredExpr>,
-    fma_witness_count: &mut usize,
-) -> Result<LoweredExpr, String> {
-    let mut dummy_exp = Vec::new();
-    lower_typed_expr_with_monoid_and_locals_for_smt(
-        table,
-        expr,
-        expected_ty,
-        contract_fma,
-        reduce_identity,
-        monoid_op,
-        &HashMap::new(),
-        false,
-        sin_args,
-        &mut dummy_exp,
-        fma_witness_count,
-    )
-}
-
-/// Compositional typed lowering for fast `Bitwuzla` `QF_BVFP` queries.
-pub fn lower_typed_expr_for_smt(
-    table: &TableSpec,
-    expr: &Expr,
-    expected_ty: IrType,
-    contract_fma: bool,
-    reduce_identity: f32,
-    sin_args: &mut Vec<LoweredExpr>,
-    fma_witness_count: &mut usize,
-) -> Result<LoweredExpr, String> {
-    lower_typed_expr_with_monoid_for_smt(
-        table,
-        expr,
-        expected_ty,
-        contract_fma,
-        reduce_identity,
-        None,
-        sin_args,
-        fma_witness_count,
-    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1717,9 +1686,9 @@ impl SsaEmitter {
     }
 
     pub(super) fn emit_lookup_load(&mut self, col: &str, elem_ty: IrType, safe_i32: &str) -> String {
-        let elem = elem_ty.mlir_scalar();
+        let elem = elem_ty.mlir_storage_scalar();
         if let Some(l) = self.lanes {
-            let vty = elem_ty.mlir_vec(l);
+            let vty = format!("vector<{l}x{elem}>");
             let c0_ix = self.fresh("lg0_");
             let ix_vec = self.fresh("lgix_");
             let mask_v = self.emit_bool_const(true);
@@ -1746,7 +1715,18 @@ impl SsaEmitter {
                 "{}{res} = vector.gather %col_{col}[{c0_ix}][{ix_vec}], {mask_v}, {pass_v} : memref<{}x{elem}>, vector<{l}xindex>, vector<{l}xi1>, {vty} into {vty}",
                 self.indent, self.cap_dim
             );
-            res
+            if elem_ty == IrType::Bool {
+                let z = self.emit_int_const(0);
+                let b = self.fresh("lgb_");
+                let _ = writeln!(
+                    self.buf,
+                    "{}{b} = arith.cmpi ne, {res}, {z} : {vty}",
+                    self.indent
+                );
+                b
+            } else {
+                res
+            }
         } else {
             let ix_s = self.fresh("lgsix_");
             let res = self.fresh("lgs_");
@@ -1765,7 +1745,18 @@ impl SsaEmitter {
                 "{}{res} = memref.load %col_{col}[{ix_s}] : memref<{}x{elem}{storage}>",
                 self.indent, self.cap_dim
             );
-            res
+            if elem_ty == IrType::Bool {
+                let z = self.emit_int_const(0);
+                let b = self.fresh("lgsb_");
+                let _ = writeln!(
+                    self.buf,
+                    "{}{b} = arith.cmpi ne, {res}, {z} : i32",
+                    self.indent
+                );
+                b
+            } else {
+                res
+            }
         }
     }
 
@@ -1795,6 +1786,48 @@ impl SsaEmitter {
             let _ = writeln!(
                 self.buf,
                 "{}{reg} = arith.constant {val_i32} : i32",
+                self.indent
+            );
+        }
+        reg
+    }
+
+    pub(super) fn emit_f32_const(&mut self, val: f32) -> String {
+        let reg = self.fresh("fcst_");
+        let lit = fmt_mlir_f32(val);
+        let ty_str = self.mlir_ty(IrType::F32);
+        if self.lanes.is_some() {
+            let _ = writeln!(
+                self.buf,
+                "{}{reg} = arith.constant dense<{lit}> : {ty_str}",
+                self.indent
+            );
+        } else {
+            let _ = writeln!(self.buf, "{}{reg} = arith.constant {lit} : f32", self.indent);
+        }
+        reg
+    }
+
+    pub(super) fn emit_select(
+        &mut self,
+        cond: &str,
+        then_v: &str,
+        else_v: &str,
+        val_ty: IrType,
+    ) -> String {
+        let reg = self.fresh("sel_");
+        let ty_str = self.mlir_ty(val_ty);
+        if self.lanes.is_some() {
+            let cond_ty = self.mlir_ty(IrType::Bool);
+            let _ = writeln!(
+                self.buf,
+                "{}{reg} = arith.select {cond}, {then_v}, {else_v} : {cond_ty}, {ty_str}",
+                self.indent
+            );
+        } else {
+            let _ = writeln!(
+                self.buf,
+                "{}{reg} = arith.select {cond}, {then_v}, {else_v} : {ty_str}",
                 self.indent
             );
         }
@@ -1939,19 +1972,77 @@ impl SsaEmitter {
             LoweredExpr::Div(ty, a, b) => {
                 let ra = self.emit_expr(a, env)?;
                 let rb = self.emit_expr(b, env)?;
-                let reg = self.fresh("div_");
-                let op = match ty {
-                    IrType::F32 => "arith.divf",
-                    IrType::I32 => "arith.divsi",
-                    _ => "arith.divui",
-                };
+                if *ty == IrType::F32 {
+                    let reg = self.fresh("div_");
+                    let _ = writeln!(
+                        self.buf,
+                        "{}{reg} = arith.divf {ra}, {rb} : {}",
+                        self.indent,
+                        self.mlir_ty(*ty)
+                    );
+                    return Ok(reg);
+                }
+                let val_ty = self.mlir_ty(*ty);
+                let cond_ty = self.mlir_ty(IrType::Bool);
+                let c0 = self.emit_int_const(0);
+                let c1 = self.emit_int_const(1);
+                let is_zero = self.fresh("divz_");
                 let _ = writeln!(
                     self.buf,
-                    "{}{reg} = {op} {ra}, {rb} : {}",
-                    self.indent,
-                    self.mlir_ty(*ty)
+                    "{}{is_zero} = arith.cmpi eq, {rb}, {c0} : {val_ty}",
+                    self.indent
                 );
-                Ok(reg)
+                let safe_b = self.fresh("divs_");
+                if self.lanes.is_some() {
+                    let _ = writeln!(
+                        self.buf,
+                        "{}{safe_b} = arith.select {is_zero}, {c1}, {rb} : {cond_ty}, {val_ty}",
+                        self.indent
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.buf,
+                        "{}{safe_b} = arith.select {is_zero}, {c1}, {rb} : {val_ty}",
+                        self.indent
+                    );
+                }
+                let raw_q = self.fresh("divq_");
+                if *ty == IrType::I32 {
+                    let cmin = self.emit_int_const(i32::MIN);
+                    let cm1 = self.emit_int_const(-1);
+                    let a_min = self.fresh("divmin_");
+                    let b_m1 = self.fresh("divm1_");
+                    let is_ovf = self.fresh("divovf_");
+                    let _ = writeln!(self.buf, "{}{a_min} = arith.cmpi eq, {ra}, {cmin} : {val_ty}", self.indent);
+                    let _ = writeln!(self.buf, "{}{b_m1} = arith.cmpi eq, {rb}, {cm1} : {val_ty}", self.indent);
+                    let _ = writeln!(self.buf, "{}{is_ovf} = arith.andi {a_min}, {b_m1} : {cond_ty}", self.indent);
+                    let bad_div = self.fresh("divbad_");
+                    let _ = writeln!(self.buf, "{}{bad_div} = arith.ori {is_zero}, {is_ovf} : {cond_ty}", self.indent);
+                    let safe_b2 = self.fresh("divs2_");
+                    let ovf_q = self.fresh("divoq_");
+                    let reg = self.fresh("div_");
+                    if self.lanes.is_some() {
+                        let _ = writeln!(self.buf, "{}{safe_b2} = arith.select {bad_div}, {c1}, {safe_b} : {cond_ty}, {val_ty}", self.indent);
+                        let _ = writeln!(self.buf, "{}{raw_q} = arith.divsi {ra}, {safe_b2} : {val_ty}", self.indent);
+                        let _ = writeln!(self.buf, "{}{ovf_q} = arith.select {is_ovf}, {cmin}, {raw_q} : {cond_ty}, {val_ty}", self.indent);
+                        let _ = writeln!(self.buf, "{}{reg} = arith.select {is_zero}, {c0}, {ovf_q} : {cond_ty}, {val_ty}", self.indent);
+                    } else {
+                        let _ = writeln!(self.buf, "{}{safe_b2} = arith.select {bad_div}, {c1}, {safe_b} : {val_ty}", self.indent);
+                        let _ = writeln!(self.buf, "{}{raw_q} = arith.divsi {ra}, {safe_b2} : {val_ty}", self.indent);
+                        let _ = writeln!(self.buf, "{}{ovf_q} = arith.select {is_ovf}, {cmin}, {raw_q} : {val_ty}", self.indent);
+                        let _ = writeln!(self.buf, "{}{reg} = arith.select {is_zero}, {c0}, {ovf_q} : {val_ty}", self.indent);
+                    }
+                    Ok(reg)
+                } else {
+                    let _ = writeln!(self.buf, "{}{raw_q} = arith.divui {ra}, {safe_b} : {val_ty}", self.indent);
+                    let reg = self.fresh("div_");
+                    if self.lanes.is_some() {
+                        let _ = writeln!(self.buf, "{}{reg} = arith.select {is_zero}, {c0}, {raw_q} : {cond_ty}, {val_ty}", self.indent);
+                    } else {
+                        let _ = writeln!(self.buf, "{}{reg} = arith.select {is_zero}, {c0}, {raw_q} : {val_ty}", self.indent);
+                    }
+                    Ok(reg)
+                }
             }
             LoweredExpr::Neg(ty, a) => {
                 let ra = self.emit_expr(a, env)?;
@@ -1990,19 +2081,13 @@ impl SsaEmitter {
                     );
                     Ok(reg)
                 } else {
-                    let mul_reg = self.fresh("fmul_");
-                    let add_reg = self.fresh("fadd_");
+                    let reg = self.fresh("fma_");
                     let _ = writeln!(
                         self.buf,
-                        "{}{mul_reg} = arith.mulf {ra}, {rb} : f32",
+                        "{}{reg} = math.fma {ra}, {rb}, {rc} : f32",
                         self.indent
                     );
-                    let _ = writeln!(
-                        self.buf,
-                        "{}{add_reg} = arith.addf {mul_reg}, {rc} : f32",
-                        self.indent
-                    );
-                    Ok(add_reg)
+                    Ok(reg)
                 }
             }
             LoweredExpr::BitOp(ty, op, a, b) => {
@@ -2084,6 +2169,7 @@ impl SsaEmitter {
                 cond,
                 then_e,
                 else_e,
+                ..
             } => {
                 let rc = self.emit_expr(cond, env)?;
                 let rt = self.emit_expr(then_e, env)?;
@@ -2133,15 +2219,55 @@ impl SsaEmitter {
                 if matches!(src_ty, IrType::I32 | IrType::U32) {
                     return Ok(ra);
                 }
-                let reg = self.fresh("ftosi_");
+                let ity = self.mlir_ty(IrType::I32);
+                if src_ty == IrType::Bool {
+                    let bty = self.mlir_ty(IrType::Bool);
+                    let reg = self.fresh("btoi_");
+                    let _ = writeln!(
+                        self.buf,
+                        "{}{reg} = arith.extui {ra} : {bty} to {ity}",
+                        self.indent
+                    );
+                    return Ok(reg);
+                }
+                let fty = self.mlir_ty(IrType::F32);
+                let zero_f = self.emit_f32_const(0.0);
+                let lo_f = self.emit_f32_const(-2147483648.0);
+                let hi_clamp_f = self.emit_f32_const(2147483520.0);
+                let hi_sat_f = self.emit_f32_const(2147483648.0);
+                let i_min = self.emit_int_const(i32::MIN);
+                let i_max = self.emit_int_const(i32::MAX);
+                let i_zero = self.emit_int_const(0);
+                let is_nan = self.fresh("fnan_");
+                let is_lo = self.fresh("flo_");
+                let is_hi = self.fresh("fhi_");
                 let _ = writeln!(
                     self.buf,
-                    "{}{reg} = arith.fptosi {ra} : {} to {}",
-                    self.indent,
-                    self.mlir_ty(IrType::F32),
-                    self.mlir_ty(IrType::I32)
+                    "{}{is_nan} = arith.cmpf uno, {ra}, {ra} : {fty}",
+                    self.indent
                 );
-                Ok(reg)
+                let _ = writeln!(
+                    self.buf,
+                    "{}{is_lo} = arith.cmpf ole, {ra}, {lo_f} : {fty}",
+                    self.indent
+                );
+                let _ = writeln!(
+                    self.buf,
+                    "{}{is_hi} = arith.cmpf oge, {ra}, {hi_sat_f} : {fty}",
+                    self.indent
+                );
+                let safe0 = self.emit_select(&is_nan, &zero_f, &ra, IrType::F32);
+                let safe1 = self.emit_select(&is_lo, &lo_f, &safe0, IrType::F32);
+                let safe2 = self.emit_select(&is_hi, &hi_clamp_f, &safe1, IrType::F32);
+                let raw = self.fresh("ftosi_");
+                let _ = writeln!(
+                    self.buf,
+                    "{}{raw} = arith.fptosi {safe2} : {fty} to {ity}",
+                    self.indent
+                );
+                let r1 = self.emit_select(&is_hi, &i_max, &raw, IrType::I32);
+                let r2 = self.emit_select(&is_lo, &i_min, &r1, IrType::I32);
+                Ok(self.emit_select(&is_nan, &i_zero, &r2, IrType::I32))
             }
             LoweredExpr::ToU32(a) => {
                 let src_ty = a.ty();
@@ -2149,15 +2275,58 @@ impl SsaEmitter {
                 if matches!(src_ty, IrType::I32 | IrType::U32) {
                     return Ok(ra);
                 }
-                let reg = self.fresh("ftoui_");
+                let ity = self.mlir_ty(IrType::U32);
+                if src_ty == IrType::Bool {
+                    let bty = self.mlir_ty(IrType::Bool);
+                    let reg = self.fresh("btou_");
+                    let _ = writeln!(
+                        self.buf,
+                        "{}{reg} = arith.extui {ra} : {bty} to {ity}",
+                        self.indent
+                    );
+                    return Ok(reg);
+                }
+                let fty = self.mlir_ty(IrType::F32);
+                let bty = self.mlir_ty(IrType::Bool);
+                let zero_f = self.emit_f32_const(0.0);
+                let hi_clamp_f = self.emit_f32_const(4294967040.0);
+                let hi_sat_f = self.emit_f32_const(4294967296.0);
+                let u_max = self.emit_int_const(-1);
+                let i_zero = self.emit_int_const(0);
+                let is_nan = self.fresh("unan_");
+                let is_lo = self.fresh("ulo_");
+                let is_bad = self.fresh("ubad_");
+                let is_hi = self.fresh("uhi_");
                 let _ = writeln!(
                     self.buf,
-                    "{}{reg} = arith.fptoui {ra} : {} to {}",
-                    self.indent,
-                    self.mlir_ty(IrType::F32),
-                    self.mlir_ty(IrType::U32)
+                    "{}{is_nan} = arith.cmpf uno, {ra}, {ra} : {fty}",
+                    self.indent
                 );
-                Ok(reg)
+                let _ = writeln!(
+                    self.buf,
+                    "{}{is_lo} = arith.cmpf ole, {ra}, {zero_f} : {fty}",
+                    self.indent
+                );
+                let _ = writeln!(
+                    self.buf,
+                    "{}{is_bad} = arith.ori {is_nan}, {is_lo} : {bty}",
+                    self.indent
+                );
+                let _ = writeln!(
+                    self.buf,
+                    "{}{is_hi} = arith.cmpf oge, {ra}, {hi_sat_f} : {fty}",
+                    self.indent
+                );
+                let safe0 = self.emit_select(&is_bad, &zero_f, &ra, IrType::F32);
+                let safe1 = self.emit_select(&is_hi, &hi_clamp_f, &safe0, IrType::F32);
+                let raw = self.fresh("ftoui_");
+                let _ = writeln!(
+                    self.buf,
+                    "{}{raw} = arith.fptoui {safe1} : {fty} to {ity}",
+                    self.indent
+                );
+                let r1 = self.emit_select(&is_hi, &u_max, &raw, IrType::U32);
+                Ok(self.emit_select(&is_bad, &i_zero, &r1, IrType::U32))
             }
             LoweredExpr::UnpackU8(a, lane) => {
                 let ra = self.emit_expr(a, env)?;
@@ -2238,6 +2407,31 @@ impl SsaEmitter {
                     self.mlir_ty(IrType::F32)
                 );
                 Ok(reg)
+            }
+            LoweredExpr::AbsF32(a) => {
+                let ra = self.emit_expr(a, env)?;
+                let fty = self.mlir_ty(IrType::F32);
+                let ity = self.mlir_ty(IrType::I32);
+                let bits = self.fresh("absb_");
+                let masked = self.fresh("absm_");
+                let res = self.fresh("absf_");
+                let mask = self.emit_int_const(0x7fff_ffff);
+                let _ = writeln!(
+                    self.buf,
+                    "{}{bits} = arith.bitcast {ra} : {fty} to {ity}",
+                    self.indent
+                );
+                let _ = writeln!(
+                    self.buf,
+                    "{}{masked} = arith.andi {bits}, {mask} : {ity}",
+                    self.indent
+                );
+                let _ = writeln!(
+                    self.buf,
+                    "{}{res} = arith.bitcast {masked} : {ity} to {fty}",
+                    self.indent
+                );
+                Ok(res)
             }
             LoweredExpr::BitcastF32FromI32(a) => {
                 let ra = self.emit_expr(a, env)?;
@@ -2333,13 +2527,71 @@ pub(super) struct LoweredScan {
     pub(super) op: ReduceOp,
     pub(super) dst_col: String,
     pub(super) dst_ty: IrType,
+    pub(super) decl_ty: ScalarType,
     pub(super) expr: LoweredExpr,
+}
+
+pub(super) fn emit_mlir_narrow_wrap(
+    out: &mut String,
+    indent: &str,
+    val_reg: &str,
+    decl_ty: ScalarType,
+    tag: &str,
+) -> String {
+    match decl_ty {
+        ScalarType::U8 => {
+            let mask = format!("%{tag}_m8");
+            let wrapped = format!("%{tag}_w8");
+            let _ = writeln!(out, "{indent}{mask} = arith.constant 255 : i32");
+            let _ = writeln!(out, "{indent}{wrapped} = arith.andi {val_reg}, {mask} : i32");
+            wrapped
+        }
+        ScalarType::U16 => {
+            let mask = format!("%{tag}_m16");
+            let wrapped = format!("%{tag}_w16");
+            let _ = writeln!(out, "{indent}{mask} = arith.constant 65535 : i32");
+            let _ = writeln!(out, "{indent}{wrapped} = arith.andi {val_reg}, {mask} : i32");
+            wrapped
+        }
+        ScalarType::I16 => {
+            let sh = format!("%{tag}_sh16");
+            let shl = format!("%{tag}_shl16");
+            let wrapped = format!("%{tag}_s16");
+            let _ = writeln!(out, "{indent}{sh} = arith.constant 16 : i32");
+            let _ = writeln!(out, "{indent}{shl} = arith.shli {val_reg}, {sh} : i32");
+            let _ = writeln!(out, "{indent}{wrapped} = arith.shrsi {shl}, {sh} : i32");
+            wrapped
+        }
+        _ => val_reg.to_string(),
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct LoweredCompact {
     pub(super) dst_col: String,
     pub(super) pred: LoweredExpr,
+}
+
+pub(super) fn collect_kernel_rhs_read_cols(
+    lowered_reduces: &[(ReduceOp, LoweredExpr)],
+    lowered_updates: &[(String, LoweredExpr)],
+    lowered_scans: &[LoweredScan],
+    lowered_compacts: &[LoweredCompact],
+) -> std::collections::HashSet<String> {
+    let mut cols = std::collections::HashSet::new();
+    for (_, e) in lowered_reduces {
+        LowerCtx::collect_free_cols(e, &mut cols);
+    }
+    for (_, e) in lowered_updates {
+        LowerCtx::collect_free_cols(e, &mut cols);
+    }
+    for sc in lowered_scans {
+        LowerCtx::collect_free_cols(&sc.expr, &mut cols);
+    }
+    for cp in lowered_compacts {
+        LowerCtx::collect_free_cols(&cp.pred, &mut cols);
+    }
+    cols
 }
 
 pub(super) fn emit_scalar_reduce_combine(
@@ -2433,6 +2685,7 @@ pub(super) fn emit_mlir_monoid_ident_const(
     reg: &str,
     op: ReduceOp,
     ir_ty: IrType,
+    decl_ty: ScalarType,
 ) {
     match ir_ty {
         IrType::F32 => {
@@ -2446,14 +2699,14 @@ pub(super) fn emit_mlir_monoid_ident_const(
             let _ = writeln!(
                 buf,
                 "{indent}{reg} = arith.constant {} : i32",
-                op.identity_i32()
+                op.identity_i32_for(decl_ty)
             );
         }
         IrType::U32 => {
             let _ = writeln!(
                 buf,
                 "{indent}{reg} = arith.constant {} : i32",
-                op.identity_u32() as i32
+                op.identity_u32_for(decl_ty) as i32
             );
         }
         IrType::Bool => {
@@ -2489,6 +2742,16 @@ pub(crate) fn emit_cpu_params_prolog(
                     params.len()
                 );
                 let _ = writeln!(out, "{indent}{s_reg} = arith.bitcast {raw_reg} : i32 to f32");
+            } else if ir_ty == IrType::Bool {
+                let raw_reg = format!("%prm_raw_{idx}");
+                let z_reg = format!("%prm_bz_{idx}");
+                let _ = writeln!(
+                    out,
+                    "{indent}{raw_reg} = memref.load %params[{idx_reg}] : memref<{}xi32>",
+                    params.len()
+                );
+                let _ = writeln!(out, "{indent}{z_reg} = arith.constant 0 : i32");
+                let _ = writeln!(out, "{indent}{s_reg} = arith.cmpi ne, {raw_reg}, {z_reg} : i32");
             } else {
                 let _ = writeln!(
                     out,
@@ -2499,6 +2762,9 @@ pub(crate) fn emit_cpu_params_prolog(
         } else if ir_ty == IrType::F32 {
             let lit = fmt_mlir_f32(p.default_f32());
             let _ = writeln!(out, "{indent}{s_reg} = arith.constant {lit} : f32");
+        } else if ir_ty == IrType::Bool {
+            let b = if p.default_i32() != 0 { "true" } else { "false" };
+            let _ = writeln!(out, "{indent}{s_reg} = arith.constant {b} : i1");
         } else {
             let iv = p.default_i32();
             let _ = writeln!(out, "{indent}{s_reg} = arith.constant {iv} : i32");
@@ -2534,6 +2800,15 @@ pub(crate) fn emit_gpu_params_prolog(
                     "{indent}{raw_reg} = memref.load %meta[{idx_reg}] : memref<{meta_len}xi32, #spirv.storage_class<StorageBuffer>>"
                 );
                 let _ = writeln!(out, "{indent}{s_reg} = arith.bitcast {raw_reg} : i32 to f32");
+            } else if ir_ty == IrType::Bool {
+                let raw_reg = format!("%prm_mraw_{idx}");
+                let z_reg = format!("%prm_mbz_{idx}");
+                let _ = writeln!(
+                    out,
+                    "{indent}{raw_reg} = memref.load %meta[{idx_reg}] : memref<{meta_len}xi32, #spirv.storage_class<StorageBuffer>>"
+                );
+                let _ = writeln!(out, "{indent}{z_reg} = arith.constant 0 : i32");
+                let _ = writeln!(out, "{indent}{s_reg} = arith.cmpi ne, {raw_reg}, {z_reg} : i32");
             } else {
                 let _ = writeln!(
                     out,
@@ -2543,6 +2818,9 @@ pub(crate) fn emit_gpu_params_prolog(
         } else if ir_ty == IrType::F32 {
             let lit = fmt_mlir_f32(p.default_f32());
             let _ = writeln!(out, "{indent}{s_reg} = arith.constant {lit} : f32");
+        } else if ir_ty == IrType::Bool {
+            let b = if p.default_i32() != 0 { "true" } else { "false" };
+            let _ = writeln!(out, "{indent}{s_reg} = arith.constant {b} : i1");
         } else {
             let iv = p.default_i32();
             let _ = writeln!(out, "{indent}{s_reg} = arith.constant {iv} : i32");
@@ -2551,15 +2829,16 @@ pub(crate) fn emit_gpu_params_prolog(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-
 mod cpu_mlir;
 mod gpu_spirv;
 mod wgsl;
 use cpu_mlir::{emit_cpu_scan_compact_plan, emit_cpu_vector_plan};
 use gpu_spirv::{emit_gpu_cooperative_scan_compact_plan, emit_gpu_spirv_plan};
 pub use wgsl::compile_webgpu_wgsl_kernel;
-pub(crate) use wgsl::{coerce_wgsl_val, emit_wgsl_params_struct, wgsl_scalar_ty, WgslEmitter};
+pub(crate) use wgsl::{
+    coerce_wgsl_val, emit_wgsl_params_struct, wgsl_from_storage, wgsl_scalar_ty, wgsl_storage_ty,
+    wgsl_to_storage, WgslEmitter,
+};
 
 /// Validates and compiles a `SpecModule` + `ScheduleModule` pair into a `CompiledKernelPlan`.
 pub fn compile_kernel_plan(
@@ -2652,6 +2931,13 @@ pub fn compile_kernel_plan_ext(
         });
     }
 
+    if hot_columns.is_empty() {
+        return Err(format!(
+            "schedule layout for table `{}` must specify at least one hot column",
+            tbl.name
+        ));
+    }
+
     let all_reds = k_spec.all_reduces();
     let mut lowered_reduces: Vec<(ReduceOp, LoweredExpr)> = Vec::with_capacity(all_reds.len());
     for &(red_op, ref expr) in &all_reds {
@@ -2705,6 +2991,7 @@ pub fn compile_kernel_plan_ext(
             op: sc.op,
             dst_col: sc.dst_col.clone(),
             dst_ty,
+            decl_ty: cs.ty,
             expr: low,
         });
     }
@@ -2737,7 +3024,22 @@ pub fn compile_kernel_plan_ext(
     };
     let has_scan_or_compact = !lowered_scans.is_empty() || !lowered_compacts.is_empty();
     let cap = tbl.capacity;
-    let tile_steps = k_sched.tile_steps.max(1);
+    if k_sched.tile_steps == 0 || k_sched.tile_steps > 65_536 {
+        return Err(format!(
+            "`tile_steps` ({}) in schedule `{}` must be in 1..=65536",
+            k_sched.tile_steps, sched.name
+        ));
+    }
+    let tile_steps = k_sched.tile_steps;
+    if lowered_stencil.is_some()
+        && matches!(k_sched.target, ExecutionTarget::Gpu { .. })
+        && tile_steps > 1
+    {
+        return Err(format!(
+            "GPU stencil_2d kernel `{}` requires `tile_steps == 1` (got {tile_steps}; inter-workgroup barriers are not supported inside one Vulkan dispatch)",
+            k_spec.name
+        ));
+    }
 
     let (simd_lanes, gpu_workgroup_size) = match layout.hot_layout {
         PhysicalLayout::AoSoA { lane_width, .. } => (lane_width as usize, 64usize),
@@ -2746,6 +3048,12 @@ pub fn compile_kernel_plan_ext(
         }
         PhysicalLayout::SoA { .. } => (8usize, 64usize),
     };
+    if matches!(k_sched.target, ExecutionTarget::Cpu { .. }) && !(2..=64).contains(&simd_lanes) {
+        return Err(format!(
+            "CPU SIMD lane_width ({simd_lanes}) in schedule `{}` must be in 2..=64",
+            sched.name
+        ));
+    }
 
     let gpu_single_workgroup =
         matches!(k_sched.target, ExecutionTarget::Gpu { .. }) && has_scan_or_compact;
@@ -2804,15 +3112,15 @@ pub fn compile_kernel_plan_ext(
         mlir_source,
     ) = match k_sched.target {
         ExecutionTarget::Cpu { .. } => {
-            let out_len = tile_steps * out_stride;
-            let working_bytes = ((hot_columns.len() * cap + out_len) * 4) as u64;
+            let out_len = tile_steps.saturating_mul(out_stride);
+            let working_bytes = (hot_columns.len().saturating_mul(cap).saturating_add(out_len)).saturating_mul(4) as u64;
             let traffic_bytes = if has_scan_or_compact {
-                (((hot_columns.len() + mutated_count) * cap * tile_steps + out_len) * 4) as u64
+                ((hot_columns.len().saturating_add(mutated_count)).saturating_mul(cap).saturating_mul(tile_steps).saturating_add(out_len)).saturating_mul(4) as u64
             } else {
-                (((hot_columns.len() + mutated_count) * cap + out_len) * 4) as u64
+                ((hot_columns.len().saturating_add(mutated_count)).saturating_mul(cap).saturating_add(out_len)).saturating_mul(4) as u64
             };
-            let red_flops = (k_red as u64) * (cap as u64) * (tile_steps as u64);
-            let total_flops = per_row_body_flops * (cap as u64) * (tile_steps as u64) + red_flops;
+            let red_flops = (k_red as u64).saturating_mul(cap as u64).saturating_mul(tile_steps as u64);
+            let total_flops = per_row_body_flops.saturating_mul(cap as u64).saturating_mul(tile_steps as u64).saturating_add(red_flops);
             let mlir = if let Some(ref st_low) = lowered_stencil {
                 emit_cpu_stencil2d_plan(
                     &entry_symbol,
@@ -2854,30 +3162,29 @@ pub fn compile_kernel_plan_ext(
             (out_stride, out_len, total_flops, traffic_bytes, working_bytes, mlir)
         }
         ExecutionTarget::Gpu { .. } => {
-            let elems_per_step = out_stride
-                * if effective_gpu_tree_reduce {
-                    gpu_num_workgroups
-                } else {
-                    cap
-                };
-            let out_len = tile_steps * elems_per_step;
-            let working_bytes = ((hot_columns.len() * cap + out_len) * 4) as u64;
-            let traffic_bytes = if has_scan_or_compact {
-                (((hot_columns.len() + mutated_count) * cap * tile_steps + out_len) * 4) as u64
-            } else if k_sched.stage_workgroup_shared || effective_gpu_tree_reduce {
-                (((hot_columns.len() + mutated_count) * cap + out_len) * 4) as u64
+            let elems_per_step = out_stride.saturating_mul(if effective_gpu_tree_reduce {
+                gpu_num_workgroups
             } else {
-                (((hot_columns.len() + mutated_count) * cap * tile_steps + out_len) * 4) as u64
+                cap
+            });
+            let out_len = tile_steps.saturating_mul(elems_per_step);
+            let working_bytes = (hot_columns.len().saturating_mul(cap).saturating_add(out_len)).saturating_mul(4) as u64;
+            let traffic_bytes = if has_scan_or_compact {
+                ((hot_columns.len().saturating_add(mutated_count)).saturating_mul(cap).saturating_mul(tile_steps).saturating_add(out_len)).saturating_mul(4) as u64
+            } else if k_sched.stage_workgroup_shared || effective_gpu_tree_reduce {
+                ((hot_columns.len().saturating_add(mutated_count)).saturating_mul(cap).saturating_add(out_len)).saturating_mul(4) as u64
+            } else {
+                ((hot_columns.len().saturating_add(mutated_count)).saturating_mul(cap).saturating_mul(tile_steps).saturating_add(out_len)).saturating_mul(4) as u64
             };
             let tree_flops = if !lowered_reduces.is_empty() && effective_gpu_tree_reduce {
                 (k_red as u64)
-                    * (cap.div_ceil(gpu_workgroup_size) as u64)
-                    * (gpu_workgroup_size as u64)
-                    * (tile_steps as u64)
+                    .saturating_mul(cap.div_ceil(gpu_workgroup_size) as u64)
+                    .saturating_mul(gpu_workgroup_size as u64)
+                    .saturating_mul(tile_steps as u64)
             } else {
                 0
             };
-            let total_flops = per_row_body_flops * (cap as u64) * (tile_steps as u64) + tree_flops;
+            let total_flops = per_row_body_flops.saturating_mul(cap as u64).saturating_mul(tile_steps as u64).saturating_add(tree_flops);
             let mlir = if let Some(ref st_low) = lowered_stencil {
                 emit_gpu_spirv_stencil2d_plan(
                     &entry_symbol,
@@ -2957,6 +3264,163 @@ pub fn compile_kernel_plan_ext(
         working_set_bytes,
         mlir_source,
     })
+}
+
+#[cfg(test)]
+mod round4_tests {
+    use super::*;
+    use crate::sched_ast::parse_schedule_sexp;
+    use erminea_spec::parse_spec_sexp;
+
+    #[test]
+    fn round4_where_i32_mixed_cmp_and_select_ge_types() {
+        let src = r#"
+        (spec ir_typing_r4
+          (table T (key id u32) (capacity 4)
+            (col c bool)
+            (col xi i32 (range -10 20000000))
+            (col xu u32 (range 0 10))
+            (col xf f32 (range -10.0 20000000.0))
+            (col out_i i32))
+          (kernel k (table T)
+            (update out_i (where c xi))))
+        "#;
+        let spec = parse_spec_sexp(src).expect("parse ir_typing_r4");
+        let tbl = &spec.tables[0];
+
+        let where_e = Expr::Where(
+            Box::new(Expr::Col("c".into())),
+            Box::new(Expr::Col("xi".into())),
+        );
+        let low_w = lower_typed_expr_for_mlir(
+            tbl,
+            &where_e,
+            IrType::I32,
+            false,
+            SinApproxMode::ChebyshevDeg7Fma,
+            0.0,
+        )
+        .expect("lower where i32");
+        match low_w {
+            LoweredExpr::Select { ty, then_e, .. } => {
+                assert_eq!(ty, IrType::I32);
+                assert_eq!(then_e.ty(), IrType::I32);
+            }
+            other => panic!("expected Select, got {other:?}"),
+        }
+
+        let cmp_e = Expr::Cmp(
+            RelOp::Lt,
+            Box::new(Expr::Col("xi".into())),
+            Box::new(Expr::Col("xu".into())),
+        );
+        let low_c = lower_typed_expr_for_mlir(
+            tbl,
+            &cmp_e,
+            IrType::Bool,
+            false,
+            SinApproxMode::ChebyshevDeg7Fma,
+            0.0,
+        )
+        .expect("lower mixed cmp");
+        assert!(
+            matches!(low_c, LoweredExpr::CmpInt(IntCmpPred::Slt, _, _)),
+            "expected signed I32 comparison, got {low_c:?}"
+        );
+
+        let sel_e = Expr::SelectGe(
+            Box::new(Expr::Col("xi".into())),
+            Box::new(Expr::Col("xf".into())),
+            Box::new(Expr::LitInt(1)),
+            Box::new(Expr::LitInt(0)),
+        );
+        let low_s = lower_typed_expr_for_mlir(
+            tbl,
+            &sel_e,
+            IrType::I32,
+            false,
+            SinApproxMode::ChebyshevDeg7Fma,
+            0.0,
+        )
+        .expect("lower select_ge mixed");
+        match low_s {
+            LoweredExpr::Select { cond, .. } => assert!(
+                matches!(*cond, LoweredExpr::CmpFloat(FloatCmpPred::Oge, _, _)),
+                "expected float comparison in SelectGe(i32, f32), got {cond:?}"
+            ),
+            other => panic!("expected Select, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round5_mixed_int_f32_mul_wgsl_guards_and_sched_bounds() {
+        let src = r#"
+        (spec ir_r5
+          (table T (key id u32) (capacity 8) (col y f32))
+          (kernel k (table T) (update y (* id 0.5))))
+        "#;
+        let spec = parse_spec_sexp(src).expect("parse ir_r5");
+        let mul_e = Expr::Mul(Box::new(Expr::Col("id".into())), Box::new(Expr::LitF32(0.5)));
+        let low_m = lower_typed_expr_for_mlir(
+            &spec.tables[0],
+            &mul_e,
+            IrType::F32,
+            false,
+            SinApproxMode::ChebyshevDeg7Fma,
+            0.0,
+        )
+        .expect("lower (* id 0.5)");
+        assert!(matches!(low_m, LoweredExpr::Mul(IrType::F32, _, _)));
+
+        let st_src = r#"
+        (spec st_r5
+          (table G (key id u32) (capacity 64) (grid w h)
+            (param w i32 8 (range 1 64))
+            (param h i32 8 (range 1 64))
+            (col u f32)
+            (col v f32))
+          (kernel blur (table G)
+            (stencil_2d (border clamp) (axis x) (radius 1 1)
+              (acc (s f32 0.0))
+              (step (next (s (+ s (nb u)))))
+              (commit (update v (* s 0.33333334))))))
+        "#;
+        let st_spec = parse_spec_sexp(st_src).expect("parse st_r5");
+        let bad_steps = parse_schedule_sexp(
+            r#"(schedule s_steps
+              (binds_spec st_r5)
+              (layout G (hot (gpu_tiled (workgroup 64) (tile_items 64)) (cols u v)))
+              (kernel_schedule blur (target gpu "spirv1.6-vulkan1.3") (tile_steps 2)))"#,
+        )
+        .expect("parse s_steps");
+        assert!(compile_webgpu_wgsl_kernel(&st_spec, &bad_steps, None).is_err());
+
+        let bad_cold = parse_schedule_sexp(
+            r#"(schedule s_cold
+              (binds_spec st_r5)
+              (layout G (hot (gpu_tiled (workgroup 64) (tile_items 64)) (cols v)) (cold (soa (align 64)) (cols u)))
+              (kernel_schedule blur (target gpu "spirv1.6-vulkan1.3") (tile_steps 1)))"#,
+        )
+        .expect("parse s_cold");
+        assert!(compile_webgpu_wgsl_kernel(&st_spec, &bad_cold, None).is_err());
+
+        let bad_lanes = parse_schedule_sexp(
+            r#"(schedule s_lanes
+              (binds_spec st_r5)
+              (layout G (hot (aosoa (lanes 0) (align 64)) (cols u v)))
+              (kernel_schedule blur (target cpu "+avx2") (tile_steps 1)))"#,
+        )
+        .expect("parse s_lanes");
+        assert!(compile_kernel_plan(&st_spec, &bad_lanes, None).is_err());
+
+        assert!(parse_schedule_sexp(
+            r#"(schedule s_huge
+              (binds_spec ir_r5)
+              (layout T (hot (aosoa (lanes 8) (align 64)) (cols y)))
+              (kernel_schedule k (target cpu "+avx2") (tile_steps 10000000000000000000)))"#
+        )
+        .is_err());
+    }
 }
 
 

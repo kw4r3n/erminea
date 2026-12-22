@@ -19,7 +19,7 @@ pub(super) fn emit_cpu_scan_compact_plan(
     } else {
         cap.to_string()
     };
-    if lanes < 2 || !cap.is_multiple_of(lanes) {
+    if lanes < 2 || (!dynamic_capacity && !cap.is_multiple_of(lanes)) {
         return Err(format!(
             "table capacity ({cap}) must be divisible by AoSoA SIMD lanes ({lanes} >= 2)"
         ));
@@ -37,7 +37,7 @@ pub(super) fn emit_cpu_scan_compact_plan(
     let _ = writeln!(out, "module {{");
     let _ = writeln!(out, "  func.func @{entry_sym}(");
     for col in hot_cols {
-        let elem = col.ir_ty.mlir_scalar();
+        let elem = col.ir_ty.mlir_storage_scalar();
         let _ = writeln!(
             out,
             "    %col_{}: memref<{cap_dim}x{elem}> {{llvm.noalias}},",
@@ -69,7 +69,7 @@ pub(super) fn emit_cpu_scan_compact_plan(
     }
     if dynamic_capacity {
         let c0_name = &hot_cols[0].name;
-        let c0_elem = hot_cols[0].ir_ty.mlir_scalar();
+        let c0_elem = hot_cols[0].ir_ty.mlir_storage_scalar();
         let _ = writeln!(
             out,
             "    %c_cap = memref.dim %col_{c0_name}, %c0 : memref<?x{c0_elem}>"
@@ -114,6 +114,7 @@ pub(super) fn emit_cpu_scan_compact_plan(
             &format!("%scan_ident_{si}"),
             sc.op,
             sc.dst_ty,
+            sc.decl_ty,
         );
     }
 
@@ -122,42 +123,62 @@ pub(super) fn emit_cpu_scan_compact_plan(
     // Phase A: SIMD-vectorized map + reduction over `%i = 0 .. %c_cap step %c_lanes`
     let has_phase_a = !lowered_reduces.is_empty() || !lowered_updates.is_empty();
     if has_phase_a {
+        let _ = writeln!(out, "      %c_pa_rem = arith.remui %c_cap, %c_lanes : index");
+        let _ = writeln!(out, "      %c_vec_end = arith.subi %c_cap, %c_pa_rem : index");
         if k_red == 1 {
             let _ = writeln!(
                 out,
-                "      %step_red = scf.for %i = %c0 to %c_cap step %c_lanes iter_args(%racc = %ident_f) -> (f32) {{"
+                "      %step_red_v = scf.for %i = %c0 to %c_vec_end step %c_lanes iter_args(%racc = %ident_f) -> (f32) {{"
             );
         } else if k_red > 1 {
             let ib: Vec<String> = (0..k_red).map(|rk| format!("%racc_{rk} = %ident_f_{rk}")).collect();
             let rt: Vec<&str> = vec!["f32"; k_red];
             let _ = writeln!(
                 out,
-                "      %step_red:{k_red} = scf.for %i = %c0 to %c_cap step %c_lanes iter_args({}) -> ({}) {{",
+                "      %step_red_v:{k_red} = scf.for %i = %c0 to %c_vec_end step %c_lanes iter_args({}) -> ({}) {{",
                 ib.join(", "),
                 rt.join(", ")
             );
         } else {
             let _ = writeln!(
                 out,
-                "      scf.for %i = %c0 to %c_cap step %c_lanes {{"
+                "      scf.for %i = %c0 to %c_vec_end step %c_lanes {{"
             );
         }
 
         let mut vec_env: HashMap<String, String> = vec_param_env.clone();
+        let rhs_read_cols = collect_kernel_rhs_read_cols(
+            lowered_reduces,
+            lowered_updates,
+            lowered_scans,
+            lowered_compacts,
+        );
         for col in hot_cols {
             let is_pure_compact_dst = lowered_compacts.iter().any(|c| c.dst_col == col.name)
                 && !lowered_updates.iter().any(|(u, _)| u == &col.name);
-            if is_pure_compact_dst {
+            if is_pure_compact_dst && !rhs_read_cols.contains(&col.name) {
                 continue;
             }
-            let elem = col.ir_ty.mlir_scalar();
-            let vty = col.ir_ty.mlir_vec(lanes);
+            let st_elem = col.ir_ty.mlir_storage_scalar();
+            let st_vty = format!("vector<{lanes}x{st_elem}>");
             let reg = format!("%va_{}", col.name);
-            let _ = writeln!(
-                out,
-                "        {reg} = vector.load %col_{}[%i] : memref<{cap_dim}x{elem}>, {vty}",
-                col.name
-            );
+            if col.ir_ty == IrType::Bool {
+                let raw = format!("%va_raw_{}", col.name);
+                let z = format!("%va_z_{}", col.name);
+                let _ = writeln!(
+                    out,
+                    "        {raw} = vector.load %col_{}[%i] : memref<{cap_dim}x{st_elem}>, {st_vty}",
+                    col.name
+                );
+                let _ = writeln!(out, "        {z} = arith.constant dense<0> : {st_vty}");
+                let _ = writeln!(out, "        {reg} = arith.cmpi ne, {raw}, {z} : {st_vty}");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "        {reg} = vector.load %col_{}[%i] : memref<{cap_dim}x{st_elem}>, {st_vty}",
+                    col.name
+                );
+            }
             vec_env.insert(col.name.clone(), reg);
         }
 
@@ -210,11 +231,21 @@ pub(super) fn emit_cpu_scan_compact_plan(
         out.push_str(&vec_emitter.buf);
 
         for (u_col, uty, u_reg) in &update_vec_regs {
-            let elem = uty.mlir_scalar();
-            let vty = uty.mlir_vec(lanes);
+            let elem = uty.mlir_storage_scalar();
+            let st_vty = format!("vector<{lanes}x{elem}>");
+            let sreg = if *uty == IrType::Bool {
+                let ext = format!("%va_ext_{u_col}");
+                let _ = writeln!(
+                    out,
+                    "        {ext} = arith.extui {u_reg} : vector<{lanes}xi1> to {st_vty}"
+                );
+                ext
+            } else {
+                u_reg.clone()
+            };
             let _ = writeln!(
                 out,
-                "        vector.store {u_reg}, %col_{u_col}[%i] : memref<{cap_dim}x{elem}>, {vty}"
+                "        vector.store {sreg}, %col_{u_col}[%i] : memref<{cap_dim}x{elem}>, {st_vty}"
             );
         }
 
@@ -224,6 +255,117 @@ pub(super) fn emit_cpu_scan_compact_plan(
                 out,
                 "        scf.yield {} : {}",
                 red_yield_regs.join(", "),
+                rt.join(", ")
+            );
+        }
+        let _ = writeln!(out, "      }}");
+
+        // Scalar tail loop for remaining `capacity % lanes` elements (prevents OOB vector.load/store)
+        if k_red == 1 {
+            let _ = writeln!(
+                out,
+                "      %step_red = scf.for %it = %c_vec_end to %c_cap step %c1 iter_args(%racc_t = %step_red_v) -> (f32) {{"
+            );
+        } else if k_red > 1 {
+            let ib: Vec<String> = (0..k_red)
+                .map(|rk| format!("%racc_t_{rk} = %step_red_v#{rk}"))
+                .collect();
+            let rt: Vec<&str> = vec!["f32"; k_red];
+            let _ = writeln!(
+                out,
+                "      %step_red:{k_red} = scf.for %it = %c_vec_end to %c_cap step %c1 iter_args({}) -> ({}) {{",
+                ib.join(", "),
+                rt.join(", ")
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "      scf.for %it = %c_vec_end to %c_cap step %c1 {{"
+            );
+        }
+        let mut t_env: HashMap<String, String> = scalar_param_env.clone();
+        for col in hot_cols {
+            let is_pure_compact_dst = lowered_compacts.iter().any(|c| c.dst_col == col.name)
+                && !lowered_updates.iter().any(|(u, _)| u == &col.name);
+            if is_pure_compact_dst && !rhs_read_cols.contains(&col.name) {
+                continue;
+            }
+            let st_elem = col.ir_ty.mlir_storage_scalar();
+            let reg = format!("%ta_{}", col.name);
+            if col.ir_ty == IrType::Bool {
+                let raw = format!("%ta_raw_{}", col.name);
+                let z = format!("%ta_z_{}", col.name);
+                let _ = writeln!(
+                    out,
+                    "        {raw} = memref.load %col_{}[%it] : memref<{cap_dim}x{st_elem}>",
+                    col.name
+                );
+                let _ = writeln!(out, "        {z} = arith.constant 0 : i32");
+                let _ = writeln!(out, "        {reg} = arith.cmpi ne, {raw}, {z} : i32");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "        {reg} = memref.load %col_{}[%it] : memref<{cap_dim}x{st_elem}>",
+                    col.name
+                );
+            }
+            t_env.insert(col.name.clone(), reg);
+        }
+        let mut t_emitter = SsaEmitter::new_scalar("        ");
+        t_emitter.set_memref_ctx(&cap_dim, false);
+        t_emitter.set_row_idx("%it");
+        let mut t_red_yields: Vec<String> = Vec::with_capacity(k_red);
+        for (rk, (red_op, red_expr)) in lowered_reduces.iter().enumerate() {
+            let rv = t_emitter.emit_expr(red_expr, &t_env)?;
+            let next_acc = t_emitter.fresh("racc_tn_");
+            let cmp_tmp = t_emitter.fresh("rcmp_t_");
+            let racc_name = if k_red == 1 {
+                "%racc_t".to_string()
+            } else {
+                format!("%racc_t_{rk}")
+            };
+            emit_scalar_reduce_combine(
+                &mut t_emitter.buf,
+                "        ",
+                *red_op,
+                &racc_name,
+                &rv,
+                &next_acc,
+                &cmp_tmp,
+            );
+            t_red_yields.push(next_acc);
+        }
+        let mut t_updates: Vec<(&str, IrType, String)> = Vec::new();
+        for (u_col, u_expr) in lowered_updates {
+            let r = t_emitter.emit_expr(u_expr, &t_env)?;
+            let uty = hot_cols
+                .iter()
+                .find(|c| &c.name == u_col)
+                .map(|c| c.ir_ty)
+                .unwrap_or(IrType::F32);
+            t_updates.push((u_col.as_str(), uty, r));
+        }
+        out.push_str(&t_emitter.buf);
+        for (u_col, uty, u_reg) in &t_updates {
+            let elem = uty.mlir_storage_scalar();
+            let sreg = if *uty == IrType::Bool {
+                let ext = format!("%ta_ext_{u_col}");
+                let _ = writeln!(out, "        {ext} = arith.extui {u_reg} : i1 to i32");
+                ext
+            } else {
+                u_reg.clone()
+            };
+            let _ = writeln!(
+                out,
+                "        memref.store {sreg}, %col_{u_col}[%it] : memref<{cap_dim}x{elem}>"
+            );
+        }
+        if k_red > 0 {
+            let rt: Vec<&str> = vec!["f32"; k_red];
+            let _ = writeln!(
+                out,
+                "        scf.yield {} : {}",
+                t_red_yields.join(", "),
                 rt.join(", ")
             );
         }
@@ -288,18 +430,40 @@ pub(super) fn emit_cpu_scan_compact_plan(
         pb_tys.join(", ")
     );
 
+    let rhs_read_cols = collect_kernel_rhs_read_cols(
+        lowered_reduces,
+        lowered_updates,
+        lowered_scans,
+        lowered_compacts,
+    );
     let mut s_env: HashMap<String, String> = scalar_param_env.clone();
     for col in hot_cols {
-        if lowered_compacts.iter().any(|c| c.dst_col == col.name) {
+        if lowered_compacts.iter().any(|c| c.dst_col == col.name)
+            && !rhs_read_cols.contains(&col.name)
+            && !lowered_updates.iter().any(|(u, _)| u == &col.name)
+            && !lowered_scans.iter().any(|s| s.dst_col == col.name)
+        {
             continue;
         }
-        let elem = col.ir_ty.mlir_scalar();
+        let st_elem = col.ir_ty.mlir_storage_scalar();
         let reg = format!("%sb_{}", col.name);
-        let _ = writeln!(
-            out,
-            "        {reg} = memref.load %col_{}[%r] : memref<{cap_dim}x{elem}>",
-            col.name
-        );
+        if col.ir_ty == IrType::Bool {
+            let raw = format!("%sb_raw_{}", col.name);
+            let z = format!("%sb_z_{}", col.name);
+            let _ = writeln!(
+                out,
+                "        {raw} = memref.load %col_{}[%r] : memref<{cap_dim}x{st_elem}>",
+                col.name
+            );
+            let _ = writeln!(out, "        {z} = arith.constant 0 : i32");
+            let _ = writeln!(out, "        {reg} = arith.cmpi ne, {raw}, {z} : i32");
+        } else {
+            let _ = writeln!(
+                out,
+                "        {reg} = memref.load %col_{}[%r] : memref<{cap_dim}x{st_elem}>",
+                col.name
+            );
+        }
         s_env.insert(col.name.clone(), reg);
     }
 
@@ -335,9 +499,16 @@ pub(super) fn emit_cpu_scan_compact_plan(
             ScanMode::Exclusive => format!("%sacc_{si}"),
             ScanMode::Inclusive => snext.clone(),
         };
+        let store_wrapped = emit_mlir_narrow_wrap(
+            &mut out,
+            "        ",
+            &store_val,
+            sc.decl_ty,
+            &format!("sc{si}"),
+        );
         let _ = writeln!(
             out,
-            "        memref.store {store_val}, %col_{}[%r] : memref<{cap_dim}x{elem}>",
+            "        memref.store {store_wrapped}, %col_{}[%r] : memref<{cap_dim}x{elem}>",
             sc.dst_col
         );
         pb_yields.push(snext);
@@ -431,7 +602,7 @@ pub(super) fn emit_cpu_vector_plan(
     let _ = writeln!(out, "module {{");
     let _ = writeln!(out, "  func.func @{entry_sym}(");
     for col in hot_cols {
-        let elem = col.ir_ty.mlir_scalar();
+        let elem = col.ir_ty.mlir_storage_scalar();
         let _ = writeln!(
             out,
             "    %col_{}: memref<{cap_dim}x{elem}> {{llvm.noalias}},",
@@ -464,7 +635,7 @@ pub(super) fn emit_cpu_vector_plan(
     let _ = writeln!(out, "    %c_lanes = arith.constant {lanes} : index");
     if dynamic_capacity {
         let c0_name = &hot_cols[0].name;
-        let c0_elem = hot_cols[0].ir_ty.mlir_scalar();
+        let c0_elem = hot_cols[0].ir_ty.mlir_storage_scalar();
         let _ = writeln!(out, "    %c_cap = memref.dim %col_{c0_name}, %c0 : memref<?x{c0_elem}>");
         let _ = writeln!(out, "    %c_rem = arith.remui %c_cap, %c_lanes : index");
         let _ = writeln!(out, "    %c_vec_end = arith.subi %c_cap, %c_rem : index");
@@ -522,13 +693,31 @@ pub(super) fn emit_cpu_vector_plan(
 
     let _ = writeln!(out, "    scf.for %i = %c0 to %c_vec_end step %c_lanes {{");
     for col in hot_cols {
-        let elem = col.ir_ty.mlir_scalar();
-        let vty = col.ir_ty.mlir_vec(lanes);
-        let _ = writeln!(
-            out,
-            "      %init_{} = vector.load %col_{}[%i] : memref<{cap_dim}x{elem}>, {vty}",
-            col.name, col.name
-        );
+        let st_elem = col.ir_ty.mlir_storage_scalar();
+        let st_vty = format!("vector<{lanes}x{st_elem}>");
+        if col.ir_ty == IrType::Bool {
+            let _ = writeln!(
+                out,
+                "      %init_raw_{} = vector.load %col_{}[%i] : memref<{cap_dim}x{st_elem}>, {st_vty}",
+                col.name, col.name
+            );
+            let _ = writeln!(
+                out,
+                "      %init_z_{} = arith.constant dense<0> : {st_vty}",
+                col.name
+            );
+            let _ = writeln!(
+                out,
+                "      %init_{} = arith.cmpi ne, %init_raw_{}, %init_z_{} : {st_vty}",
+                col.name, col.name, col.name
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "      %init_{} = vector.load %col_{}[%i] : memref<{cap_dim}x{st_elem}>, {st_vty}",
+                col.name, col.name
+            );
+        }
     }
 
     let mut_cols: Vec<&HotColPlan> = hot_cols.iter().filter(|c| c.mutated).collect();
@@ -641,11 +830,21 @@ pub(super) fn emit_cpu_vector_plan(
         } else {
             format!("%final#{idx}")
         };
-        let elem = col.ir_ty.mlir_scalar();
-        let vty = col.ir_ty.mlir_vec(lanes);
+        let elem = col.ir_ty.mlir_storage_scalar();
+        let st_vty = format!("vector<{lanes}x{elem}>");
+        let sreg = if col.ir_ty == IrType::Bool {
+            let ext = format!("%final_ext_{}", col.name);
+            let _ = writeln!(
+                out,
+                "      {ext} = arith.extui {val_ref} : vector<{lanes}xi1> to {st_vty}"
+            );
+            ext
+        } else {
+            val_ref
+        };
         let _ = writeln!(
             out,
-            "      vector.store {val_ref}, %col_{}[%i] : memref<{cap_dim}x{elem}>, {vty}",
+            "      vector.store {sreg}, %col_{}[%i] : memref<{cap_dim}x{elem}>, {st_vty}",
             col.name
         );
     }
@@ -654,12 +853,30 @@ pub(super) fn emit_cpu_vector_plan(
     if dynamic_capacity {
         let _ = writeln!(out, "    scf.for %it = %c_vec_end to %c_cap step %c1 {{");
         for col in hot_cols {
-            let elem = col.ir_ty.mlir_scalar();
-            let _ = writeln!(
-                out,
-                "      %tinit_{} = memref.load %col_{}[%it] : memref<{cap_dim}x{elem}>",
-                col.name, col.name
-            );
+            let st_elem = col.ir_ty.mlir_storage_scalar();
+            if col.ir_ty == IrType::Bool {
+                let _ = writeln!(
+                    out,
+                    "      %tinit_raw_{} = memref.load %col_{}[%it] : memref<{cap_dim}x{st_elem}>",
+                    col.name, col.name
+                );
+                let _ = writeln!(
+                    out,
+                    "      %tinit_z_{} = arith.constant 0 : i32",
+                    col.name
+                );
+                let _ = writeln!(
+                    out,
+                    "      %tinit_{} = arith.cmpi ne, %tinit_raw_{}, %tinit_z_{} : i32",
+                    col.name, col.name, col.name
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "      %tinit_{} = memref.load %col_{}[%it] : memref<{cap_dim}x{st_elem}>",
+                    col.name, col.name
+                );
+            }
         }
         if mut_cols.is_empty() {
             let _ = writeln!(out, "      scf.for %tstep = %c0 to %c_steps step %c1 {{");
@@ -753,10 +970,17 @@ pub(super) fn emit_cpu_vector_plan(
             } else {
                 format!("%tfinal#{idx}")
             };
-            let elem = col.ir_ty.mlir_scalar();
+            let elem = col.ir_ty.mlir_storage_scalar();
+            let sreg = if col.ir_ty == IrType::Bool {
+                let ext = format!("%tfinal_ext_{}", col.name);
+                let _ = writeln!(out, "      {ext} = arith.extui {val_ref} : i1 to i32");
+                ext
+            } else {
+                val_ref
+            };
             let _ = writeln!(
                 out,
-                "      memref.store {val_ref}, %col_{}[%it] : memref<{cap_dim}x{elem}>",
+                "      memref.store {sreg}, %col_{}[%it] : memref<{cap_dim}x{elem}>",
                 col.name
             );
         }

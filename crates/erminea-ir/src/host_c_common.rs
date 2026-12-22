@@ -1,0 +1,59 @@
+//! Shared C11 helpers for `action_codegen`, `host_proc_c`, and `host_proto_c`.
+
+use erminea_spec::host_proto::HostColumnGroup;
+use erminea_spec::ColDomain;
+use std::fmt::Write as _;
+
+pub(crate) fn find_group_for_field<'a>(
+    groups: &'a [HostColumnGroup],
+    field: &str,
+) -> &'a HostColumnGroup {
+    groups
+        .iter()
+        .find(|g| g.fields.iter().any(|f| f == field))
+        .expect("validated group partition must cover every field")
+}
+
+pub(crate) fn emit_c11_domains(
+    out: &mut String,
+    guard_kind: &str,
+    prefix: &str,
+    domains: &[ColDomain],
+) {
+    if domains.is_empty() {
+        return;
+    }
+    let prefix_up = prefix.to_uppercase();
+    let _ = writeln!(out, "#ifndef ERMINEA_{guard_kind}_{prefix_up}_DEFINED");
+    let _ = writeln!(out, "#define ERMINEA_{guard_kind}_{prefix_up}_DEFINED");
+    for dom in domains {
+        match dom {
+            ColDomain::Enum { name, variants } => {
+                let _ = writeln!(out, "typedef enum {{");
+                for (i, v) in variants.iter().enumerate() {
+                    let _ = writeln!(out, "    {prefix_up}_{name}_{v} = {i}u,");
+                }
+                let _ = writeln!(out, "}} {prefix}_{name}_t;\n");
+            }
+            ColDomain::Bitflags {
+                name,
+                flags,
+                all_mask,
+            } => {
+                let is_u64 = *all_mask > u32::MAX as u64;
+                let (cty, suf) = if is_u64 {
+                    ("uint64_t", "ull")
+                } else {
+                    ("uint32_t", "u")
+                };
+                let _ = writeln!(out, "typedef {cty} {prefix}_{name}_t;");
+                let _ = writeln!(out, "#define {prefix_up}_{name}_NONE (({cty})0{suf})");
+                for (f, bit) in flags {
+                    let _ = writeln!(out, "#define {prefix_up}_{name}_{f} (({cty}){bit}{suf})");
+                }
+                let _ = writeln!(out, "#define {prefix_up}_{name}_ALL (({cty}){all_mask}{suf})\n");
+            }
+        }
+    }
+    let _ = writeln!(out, "#endif /* ERMINEA_{guard_kind}_{prefix_up}_DEFINED */\n");
+}

@@ -8,6 +8,7 @@ pub mod host_proc;
 pub mod host_proto;
 pub mod interp;
 pub mod json;
+pub(crate) mod scalar_parse;
 pub mod sexp;
 
 pub use action::{
@@ -17,7 +18,7 @@ pub use action::{
 };
 pub use ast::{
     expand_spec_sexp_from_path, parse_expr, parse_spec_sexp, parse_spec_sexp_from_path,
-    ActionSummary, BinIntOp, ColDomain, ColumnSpec, CompactSpec, DeclarativeProtocolSpec, Expr,
+    BinIntOp, ColDomain, ColumnSpec, CompactSpec, DeclarativeProtocolSpec, Expr,
     KernelSpec, LogicOp, LookupMode, ParamSpec, PipelineSpec, ProtocolPred, ProtocolValExpr,
     ReduceOp, RelOp, ScalarType, ScanMode, ScanSpec, SpecModule, Stencil2dSpec, StencilAxis,
     StencilBorder, StencilVarInit, TableSpec,
@@ -25,9 +26,8 @@ pub use ast::{
 pub use fmt::fmt_ermn_source;
 pub use interp::{
     eval_exp2_poly_f32, eval_exp_neg_poly_f32, eval_log2_poly_f32, eval_lookup_index,
-    eval_spec_expr, run_spec_kernel_multi_reduce_typed, run_spec_kernel_steps,
-    run_spec_kernel_typed, run_spec_kernel_typed_with_params, run_spec_pipeline_typed,
-    synthesize_initial_columns, synthesize_typed_columns, ColBuffer, EXP2_P6_COEFFS,
+    run_spec_kernel_multi_reduce_typed, run_spec_kernel_typed, run_spec_kernel_typed_with_params,
+    run_spec_pipeline_typed, synthesize_typed_columns, ColBuffer, EXP2_P6_COEFFS,
     EXP_NEG_LOG2E, EXP_NEG_P5_COEFFS, LOG2_MIN_NORM, LOG2_P7_COEFFS, LOG2_SQRT2_MANT_BITS,
 };
 pub use json::{parse_json, to_json_compact};
@@ -64,6 +64,10 @@ pub trait ProtocolMachine {
         action: &Self::Action,
         next: &Self::State,
     ) -> Result<(), String>;
+
+    fn check_initial(&self, _state: &Self::State) -> Result<(), String> {
+        Ok(())
+    }
 
     fn allows_terminal(&self, _state: &Self::State) -> bool {
         false
@@ -105,6 +109,13 @@ pub fn check_protocol<M: ProtocolMachine>(
     let mut transitions_checked = 0usize;
 
     for init in machine.initial_states() {
+        if let Err(reason) = machine.check_initial(&init) {
+            return Err(ProtocolViolation::InvariantFailed {
+                reason,
+                trace: Vec::new(),
+                final_state: init,
+            });
+        }
         if visited.insert(init.clone()) {
             queue.push_back((init, Vec::new()));
         }
@@ -299,12 +310,22 @@ impl ProtocolMachine for AsyncGpuConvolverSpec {
         out
     }
 
+    fn check_initial(&self, state: &Self::State) -> Result<(), String> {
+        self.check_state_preds(state)
+    }
+
     fn check_invariant(
         &self,
         _prev: &Self::State,
         _action: &Self::Action,
         next: &Self::State,
     ) -> Result<(), String> {
+        self.check_state_preds(next)
+    }
+}
+
+impl AsyncGpuConvolverSpec {
+    fn check_state_preds(&self, next: &AsyncGpuProtocolState) -> Result<(), String> {
         if let Some(mixed_ep) = next.last_mixed_epoch {
             if mixed_ep != next.current_epoch {
                 return Err(format!(

@@ -23,8 +23,13 @@ fi
 
 cp "${SCRIPT_DIR}/sdl3_poly_synth.c" "${OUT_DIR}/sdl3_poly_synth.c"
 
+LD_FLAG=()
+if command -v mold >/dev/null 2>&1; then
+  LD_FLAG=(-fuse-ld=mold)
+fi
+
 T0="$(date +%s%N)"
-clang -std=c11 -O1 -march=native -Wall -Wextra -fuse-ld=mold \
+clang -std=c11 -O1 -march=native -Wall -Wextra "${LD_FLAG[@]}" \
   -I"${OUT_DIR}" \
   "${OUT_DIR}/sdl3_poly_synth.c" \
   "${OUT_DIR}/poly_synth_cpu.o" \

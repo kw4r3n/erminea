@@ -318,6 +318,8 @@ pub fn check_kernel_columns_and_reduce_equivalence(
     let mut max_prefix_f32_err = 0.0f64;
     let mut max_reported_col_err = 0.0f64;
     let mut int_exact_ok = true;
+    let mut exact_bits_cols_ok = true;
+    let mut ulp_cols_ok = true;
     let mut all_finite = out_finite;
 
     for (i, hc) in hot_cols.iter().enumerate() {
@@ -325,9 +327,14 @@ pub fn check_kernel_columns_and_reduce_equivalence(
         after_col.update_from_raw_u32_words(&hw_col_words[i]);
         all_finite &= after_col.all_finite();
         if hc.mutated {
+            if matches!(kernel.equivalence, EquivalencePolicy::ExactBits)
+                && spec_cols[&hc.name].to_raw_u32_words() != hw_col_words[i]
+            {
+                exact_bits_cols_ok = false;
+            }
             let err = spec_cols[&hc.name].max_abs_diff(&after_col);
             max_reported_col_err = max_reported_col_err.max(err);
-            if matches!(hc.ty, ScalarType::U32 | ScalarType::I32) {
+            if hc.ty != ScalarType::F32 {
                 if err != 0.0 {
                     int_exact_ok = false;
                 }
@@ -338,24 +345,86 @@ pub fn check_kernel_columns_and_reduce_equivalence(
                 if is_prefix_add_scan {
                     max_prefix_f32_err = max_prefix_f32_err.max(err);
                 } else {
+                    if let (
+                        EquivalencePolicy::MaxUlp { max_ulp, .. },
+                        ColBuffer::F32(sv),
+                        ColBuffer::F32(hv),
+                    ) = (kernel.equivalence, &spec_cols[&hc.name], &after_col)
+                    {
+                        let col_ulp_budget = max_ulp.saturating_mul(tile_steps.max(1) as u32);
+                        if !sv
+                            .iter()
+                            .zip(hv.iter())
+                            .all(|(&a, &b)| matches!(crate::f32_ulp_diff(a, b), Some(d) if d <= col_ulp_budget))
+                        {
+                            ulp_cols_ok = false;
+                        }
+                    }
                     max_local_f32_err = max_local_f32_err.max(err);
                 }
             }
         }
     }
 
-    let kernel_red_op = kernel.reduce.as_ref().map(|(op, _)| *op);
-    let (base_ok, rb, cb) = check_multi_row_equivalence_for_op(
-        kernel.equivalence,
-        kernel_red_op,
-        capacity,
-        tile_steps,
-        spec_outs,
-        hw_outs,
-        max_red_err,
-        max_local_f32_err,
-        all_finite,
-    );
+    let all_reds = kernel.all_reduces();
+    let num_reds = all_reds.len();
+    let mut base_ok = true;
+    let mut rb = 0.0f64;
+    let mut cb = 0.0f64;
+    let passed_local_col_err = if matches!(kernel.equivalence, EquivalencePolicy::MaxUlp { .. }) {
+        0.0
+    } else {
+        max_local_f32_err
+    };
+    if num_reds > 1 && spec_outs.len() == tile_steps * num_reds && hw_outs.len() == tile_steps * num_reds {
+        for (ri, (red_op, _)) in all_reds.iter().enumerate() {
+            let s_slot: Vec<f32> = (0..tile_steps).map(|st| spec_outs[st * num_reds + ri]).collect();
+            let h_slot: Vec<f32> = (0..tile_steps).map(|st| hw_outs[st * num_reds + ri]).collect();
+            let slot_err = s_slot
+                .iter()
+                .zip(h_slot.iter())
+                .map(|(&a, &b)| {
+                    if a.is_nan() && b.is_nan() {
+                        0.0
+                    } else if a.is_nan() || b.is_nan() {
+                        f64::INFINITY
+                    } else {
+                        ((a as f64) - (b as f64)).abs()
+                    }
+                })
+                .fold(0.0f64, f64::max);
+            let (ok_r, rb_r, cb_r) = check_multi_row_equivalence_for_op(
+                kernel.equivalence,
+                Some(*red_op),
+                capacity,
+                tile_steps,
+                &s_slot,
+                &h_slot,
+                slot_err,
+                if ri == 0 { passed_local_col_err } else { 0.0 },
+                all_finite,
+            );
+            base_ok &= ok_r;
+            rb = rb.max(rb_r);
+            cb = cb.max(cb_r);
+        }
+    } else {
+        let kernel_red_op = kernel.reduce.as_ref().map(|(op, _)| *op);
+        let (ok0, rb0, cb0) = check_multi_row_equivalence_for_op(
+            kernel.equivalence,
+            kernel_red_op,
+            capacity,
+            tile_steps,
+            spec_outs,
+            hw_outs,
+            max_red_err,
+            passed_local_col_err,
+            all_finite,
+        );
+        base_ok = ok0;
+        rb = rb0;
+        cb = cb0;
+    }
     let has_f32_add_scan = kernel.scans.iter().any(|s| {
         hot_cols
             .iter()
@@ -371,8 +440,8 @@ pub fn check_kernel_columns_and_reduce_equivalence(
             Some(ReduceOp::Add),
             capacity,
             tile_steps,
-            spec_outs,
-            hw_outs,
+            &[],
+            &[],
             max_prefix_f32_err,
             0.0,
             all_finite,
@@ -386,14 +455,14 @@ pub fn check_kernel_columns_and_reduce_equivalence(
         cb
     };
     (
-        base_ok && prefix_ok && int_exact_ok,
+        base_ok && prefix_ok && int_exact_ok && exact_bits_cols_ok && ulp_cols_ok,
         rb,
         reported_col_budget,
         max_reported_col_err,
     )
 }
 
-fn factor_2d_grid_capacity(cap: usize) -> (i32, i32) {
+pub fn factor_2d_grid_capacity(cap: usize) -> (i32, i32) {
     let root = (cap as f64).sqrt().floor() as usize;
     for w in (1..=root.max(1)).rev() {
         if cap.is_multiple_of(w) {
@@ -448,49 +517,18 @@ fn partition_hot_cold_columns_for_spec(
     Ok((hot, cold))
 }
 
-#[allow(dead_code)]
-fn partition_hot_cold_columns(
-    table: &TableSpec,
-    kernel: &KernelSpec,
-) -> Result<(Vec<String>, Vec<String>), String> {
-    let ref_cols = kernel.referenced_columns();
-    let mut hot = Vec::new();
-    let mut cold = Vec::new();
-
-    for col in &table.columns {
-        if ref_cols.iter().any(|r| r == &col.name) {
-            if !col.ty.is_hot_kernel_scalar() {
-                return Err(format!(
-                    "kernel `{}` references non-32-bit column `{}` ({:?})",
-                    kernel.name, col.name, col.ty
-                ));
-            }
-            hot.push(col.name.clone());
-        } else {
-            cold.push(col.name.clone());
-        }
-    }
-
-    if hot.is_empty() {
-        for col in &table.columns {
-            if col.ty.is_hot_kernel_scalar() {
-                hot.push(col.name.clone());
-            }
-        }
-    }
-    if hot.is_empty() {
-        return Err(format!(
-            "table `{}` has no 32-bit (`f32`/`i32`/`u32`) hot columns for kernel `{}`",
-            table.name, kernel.name
-        ));
-    }
-    Ok((hot, cold))
-}
-
-fn max_slice_abs_diff(a: &[f32], b: &[f32]) -> f64 {
+pub fn max_slice_abs_diff(a: &[f32], b: &[f32]) -> f64 {
     a.iter()
         .zip(b.iter())
-        .map(|(&x, &y)| ((x as f64) - (y as f64)).abs())
+        .map(|(&x, &y)| {
+            if x.is_nan() && y.is_nan() {
+                0.0
+            } else if x.is_nan() || y.is_nan() {
+                f64::INFINITY
+            } else {
+                ((x as f64) - (y as f64)).abs()
+            }
+        })
         .fold(0.0f64, f64::max)
 }
 
@@ -514,11 +552,11 @@ pub fn check_multi_row_equivalence_for_op(
     match policy {
         EquivalencePolicy::ExactBits => {
             let ok = all_finite
-                && max_col_err == 0.0
                 && spec_outs
                     .iter()
                     .zip(hw_outs)
-                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                && max_col_err == 0.0;
             (ok, 0.0, 0.0)
         }
         EquivalencePolicy::MaxUlp {
@@ -528,7 +566,14 @@ pub fn check_multi_row_equivalence_for_op(
             let tol = (max_ulp as f64) * (f32::EPSILON as f64);
             let rb = tol * red_scale;
             let cb = tol * col_scale;
-            let ok = (!forbid_nan_inf || all_finite) && max_red_err <= rb && max_col_err <= cb;
+            let red_ulp_ok = !spec_outs.is_empty()
+                && spec_outs
+                    .iter()
+                    .zip(hw_outs)
+                    .all(|(&a, &b)| matches!(crate::f32_ulp_diff(a, b), Some(d) if d <= max_ulp) || ((a as f64) - (b as f64)).abs() <= rb);
+            let ok = (!forbid_nan_inf || all_finite)
+                && (max_red_err <= rb || red_ulp_ok)
+                && max_col_err <= cb;
             (ok, rb, cb)
         }
         EquivalencePolicy::MaxAbsErr {
@@ -541,30 +586,6 @@ pub fn check_multi_row_equivalence_for_op(
             (ok, rb, cb)
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn check_multi_row_equivalence(
-    policy: EquivalencePolicy,
-    capacity: usize,
-    tile_steps: usize,
-    spec_outs: &[f32],
-    hw_outs: &[f32],
-    max_red_err: f64,
-    max_col_err: f64,
-    all_finite: bool,
-) -> (bool, f64, f64) {
-    check_multi_row_equivalence_for_op(
-        policy,
-        Some(ReduceOp::Add),
-        capacity,
-        tile_steps,
-        spec_outs,
-        hw_outs,
-        max_red_err,
-        max_col_err,
-        all_finite,
-    )
 }
 
 struct OracleCache {
@@ -708,84 +729,6 @@ fn prescreen_algebraic_modes_for_spec(
     Ok((valid_modes, smt_pruned_modes))
 }
 
-#[allow(dead_code)]
-fn prescreen_algebraic_modes(
-    table: &TableSpec,
-    kernel: &KernelSpec,
-) -> Result<(Vec<(SinApproxMode, bool)>, Vec<SmtPrunedMode>), String> {
-    let uses_sin = kernel_uses_sin(kernel);
-    let candidate_modes: &[SinApproxMode] = if uses_sin {
-        &SinApproxMode::ALL_BY_COST_ASC
-    } else {
-        &[SinApproxMode::ChebyshevDeg7Fma]
-    };
-
-    let mut valid_modes: Vec<(SinApproxMode, bool)> = Vec::new();
-    let mut smt_pruned_modes: Vec<SmtPrunedMode> = Vec::new();
-
-    for &mode in candidate_modes {
-        let probe = KernelSchedule {
-            kernel_name: kernel.name.clone(),
-            target: ExecutionTarget::Cpu {
-                features: detect_cpu_simd_features(8).to_string(),
-            },
-            tile_steps: 1,
-            contract_fma: true,
-            stage_workgroup_shared: false,
-            gpu_tree_reduce: false,
-            device_local_vram: false,
-            sin_approx: mode,
-        };
-        let rep = prove_kernel_schedule_smt(table, kernel, &probe);
-        if rep.all_proved {
-            valid_modes.push((mode, true));
-        } else {
-            let probe_nofma = KernelSchedule {
-                contract_fma: false,
-                ..probe.clone()
-            };
-            let rep_nofma = prove_kernel_schedule_smt(table, kernel, &probe_nofma);
-            if rep_nofma.all_proved {
-                valid_modes.push((mode, false));
-            } else if let Some(failed) = rep
-                .obligations
-                .iter()
-                .find(|o| !matches!(o.outcome, SmtProofOutcome::UnsatProved { .. }))
-            {
-                let (solver, excerpt) = match &failed.outcome {
-                    SmtProofOutcome::SatCounterexample { solver, model } => {
-                        let one_line = model
-                            .lines()
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty() && *l != "(" && *l != ")")
-                            .collect::<Vec<_>>()
-                            .join(" ; ");
-                        (solver.clone(), one_line)
-                    }
-                    other => ("smt".to_string(), format!("{other:?}")),
-                };
-                smt_pruned_modes.push(SmtPrunedMode {
-                    sin_approx: mode.as_sexp_str().to_string(),
-                    contract_fma: true,
-                    certified_univariate_sin_err: rep.certified_univariate_sin_err,
-                    failed_obligation: failed.name.clone(),
-                    solver,
-                    counterexample_excerpt: excerpt,
-                });
-            }
-        }
-    }
-
-    if valid_modes.is_empty() {
-        return Err(format!(
-            "all candidate schedules for kernel `{}` were rejected by Bitwuzla QF_BVFP",
-            kernel.name
-        ));
-    }
-
-    Ok((valid_modes, smt_pruned_modes))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn evaluate_cpu_candidate(
     tc: &MlirToolchain,
@@ -884,6 +827,71 @@ fn evaluate_cpu_candidate(
     })
 }
 
+pub fn init_gpu_output_words(
+    output_buffer_len: usize,
+    output_elems_per_step: usize,
+    tile_steps: usize,
+    all_red_ops: &[ReduceOp],
+    single_reduce_op: Option<ReduceOp>,
+) -> Vec<u32> {
+    let mut gpu_raw_out_words = vec![0u32; output_buffer_len];
+    if all_red_ops.len() > 1 {
+        let per_red_elems = (output_elems_per_step / all_red_ops.len()).max(1);
+        for step in 0..tile_steps {
+            for (ri, rop) in all_red_ops.iter().enumerate() {
+                let s = (step * all_red_ops.len() + ri) * per_red_elems;
+                let end = (s + per_red_elems).min(gpu_raw_out_words.len());
+                if s < end {
+                    gpu_raw_out_words[s..end].fill(rop.identity_f32().to_bits());
+                }
+            }
+        }
+    } else if let Some(op) = single_reduce_op {
+        gpu_raw_out_words.fill(op.identity_f32().to_bits());
+    }
+    gpu_raw_out_words
+}
+
+pub fn fold_gpu_output_words(
+    gpu_raw_out: &[f32],
+    output_elems_per_step: usize,
+    tile_steps: usize,
+    all_red_ops: &[ReduceOp],
+    single_reduce_op: Option<ReduceOp>,
+) -> Vec<f32> {
+    let num_reds = all_red_ops.len();
+    let mut hw_outs = vec![0.0f32; tile_steps * num_reds.max(1)];
+    if num_reds > 1 {
+        let per_red_elems = (output_elems_per_step / num_reds).max(1);
+        for step in 0..tile_steps {
+            for (ri, red_op) in all_red_ops.iter().enumerate() {
+                let s = (step * num_reds + ri) * per_red_elems;
+                let ident = red_op.identity_f32();
+                let val = gpu_raw_out
+                    .get(s..s + per_red_elems)
+                    .map(|sl| {
+                        sl.iter()
+                            .copied()
+                            .fold(ident, |acc, v| red_op.combine_f32(acc, v))
+                    })
+                    .unwrap_or(ident);
+                hw_outs[step * num_reds + ri] = val;
+            }
+        }
+    } else if let Some(red_op) = single_reduce_op {
+        let stride = output_elems_per_step;
+        let ident = red_op.identity_f32();
+        for (step, slot) in hw_outs.iter_mut().enumerate() {
+            let s = step * stride;
+            *slot = gpu_raw_out[s..s + stride]
+                .iter()
+                .copied()
+                .fold(ident, |acc, v| red_op.combine_f32(acc, v));
+        }
+    }
+    hw_outs
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_gpu_candidate(
     tc: &MlirToolchain,
@@ -914,11 +922,14 @@ fn evaluate_gpu_candidate(
         .iter()
         .map(|hc| oracle.init_cols[&hc.name].to_raw_u32_words())
         .collect();
-    let ident_bits = plan
-        .reduce_op
-        .map(|op| op.identity_f32().to_bits())
-        .unwrap_or(0);
-    let mut gpu_raw_out_words = vec![ident_bits; plan.output_buffer_len];
+    let all_red_ops = plan.all_reduce_ops();
+    let mut gpu_raw_out_words = init_gpu_output_words(
+        plan.output_buffer_len,
+        plan.output_elems_per_step,
+        plan.tile_steps,
+        &all_red_ops,
+        plan.reduce_op,
+    );
     let workgroups_x = plan.gpu_num_workgroups as u32;
 
     let gpu_perf = {
@@ -942,37 +953,13 @@ fn evaluate_gpu_candidate(
         .map(|&w| f32::from_bits(w))
         .collect();
 
-    let all_reds = kernel.all_reduces();
-    let num_reds = all_reds.len();
-    let mut hw_outs = vec![0.0f32; plan.tile_steps * num_reds.max(1)];
-    if num_reds > 1 {
-        let per_red_elems = (plan.output_elems_per_step / num_reds).max(1);
-        for step in 0..plan.tile_steps {
-            for (ri, (red_op, _)) in all_reds.iter().enumerate() {
-                let s = (step * num_reds + ri) * per_red_elems;
-                let ident = red_op.identity_f32();
-                let val = gpu_raw_out
-                    .get(s..s + per_red_elems)
-                    .map(|sl| {
-                        sl.iter()
-                            .copied()
-                            .fold(ident, |acc, v| red_op.combine_f32(acc, v))
-                    })
-                    .unwrap_or(ident);
-                hw_outs[step * num_reds + ri] = val;
-            }
-        }
-    } else if let Some(red_op) = plan.reduce_op {
-        let stride = plan.output_elems_per_step;
-        let ident = red_op.identity_f32();
-        for (step, slot) in hw_outs.iter_mut().enumerate() {
-            let s = step * stride;
-            *slot = gpu_raw_out[s..s + stride]
-                .iter()
-                .copied()
-                .fold(ident, |acc, v| red_op.combine_f32(acc, v));
-        }
-    }
+    let hw_outs = fold_gpu_output_words(
+        &gpu_raw_out,
+        plan.output_elems_per_step,
+        plan.tile_steps,
+        &all_red_ops,
+        plan.reduce_op,
+    );
 
     let (spec_outs, spec_cols) = oracle.get_or_run(table, kernel, plan.tile_steps)?;
     let max_red_err = if plan.reduce_op.is_some() {
@@ -1194,7 +1181,8 @@ pub fn autotune_spec(
             }
             if let Some(sec_alg) = secondary_alg {
                 let ref_wg = if valid_wgs.contains(&64) { 64 } else { 32 };
-                gpu_jobs.push((ref_wg, 64, true, true, true, sec_alg));
+                let sec_ts = if is_multi_stage { 1 } else { 64 };
+                gpu_jobs.push((ref_wg, sec_ts, !is_multi_stage, true, true, sec_alg));
             }
 
             for (wg, ts, shared, tree_red, dev_local, (approx_mode, fma)) in gpu_jobs {
@@ -1409,7 +1397,7 @@ pub fn sweep_capacities_spec(
         .ok_or_else(|| format!("table `{}` not found", base_kernel.table))?;
 
     let (hot_cols, cold_cols) =
-        partition_hot_cold_columns(&base_spec.tables[tbl_idx], base_kernel)?;
+        partition_hot_cold_columns_for_spec(&base_spec.tables[tbl_idx], base_spec)?;
 
     let (Some(tc), _) = probe_mlir_toolchain() else {
         return Err("MLIR toolchain not found".to_string());
@@ -1417,7 +1405,7 @@ pub fn sweep_capacities_spec(
     let runner = VulkanComputeRunner::new()?;
 
     let (valid_modes, smt_pruned_modes) =
-        prescreen_algebraic_modes(&base_spec.tables[tbl_idx], base_kernel)?;
+        prescreen_algebraic_modes_for_spec(&base_spec.tables[tbl_idx], std::slice::from_ref(base_kernel))?;
     let (approx_mode, fma) = valid_modes[0];
 
     let mut points = Vec::with_capacity(capacities.len());
@@ -1442,12 +1430,15 @@ pub fn sweep_capacities_spec(
         let mut oracle = OracleCache::new(table);
 
         // 1) Autotune Pareto CPU schedules at `cap`
+        let is_multi_stage = spec.kernels.len() > 1 || !kernel.stencils.is_empty();
+        let cpu_ts_list: &[usize] = if is_multi_stage { &[1] } else { &[16, 64] };
+        let gpu_ts_list: &[usize] = if is_multi_stage { &[1] } else { &[64, 128] };
         let mut best_cpu: Option<EvaluatedCandidate> = None;
-        for &lanes in &[8u32, 16] {
+        for &lanes in &[4u32, 8, 16] {
             if cap < (lanes as usize) || cap % (lanes as usize) != 0 {
                 continue;
             }
-            for &ts in &[16usize, 64] {
+            for &ts in cpu_ts_list {
                 let sched = ScheduleModule {
                     name: format!("cpu_n{cap}_l{lanes}_t{ts}"),
                     binds_spec: spec.name.clone(),
@@ -1496,7 +1487,7 @@ pub fn sweep_capacities_spec(
             if (wg as usize) > cap.max(32) {
                 continue;
             }
-            for &ts in &[64usize, 128] {
+            for &ts in gpu_ts_list {
                 let sched = ScheduleModule {
                     name: format!("gpu_n{cap}_wg{wg}_t{ts}_vram_sram_tree"),
                     binds_spec: spec.name.clone(),
@@ -1516,7 +1507,7 @@ pub fn sweep_capacities_spec(
                         },
                         tile_steps: ts,
                         contract_fma: fma,
-                        stage_workgroup_shared: true,
+                        stage_workgroup_shared: !is_multi_stage,
                         gpu_tree_reduce: true,
                         device_local_vram: true,
                         sin_approx: approx_mode,

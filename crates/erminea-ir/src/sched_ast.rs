@@ -437,11 +437,14 @@ fn parse_kernel_schedule(body: &[Sexp]) -> Result<KernelSchedule, String> {
                 if items.len() != 2 {
                     return Err(format!("`({tag} <N>)` expects 1 integer"));
                 }
-                tile_steps = items[1]
+                let ts: usize = items[1]
                     .as_atom()?
                     .parse::<usize>()
-                    .map_err(|e| format!("invalid `{tag}`: {e}"))?
-                    .max(1);
+                    .map_err(|e| format!("invalid `{tag}`: {e}"))?;
+                if ts == 0 || ts > 65_536 {
+                    return Err(format!("`({tag} {ts})` must be in 1..=65536"));
+                }
+                tile_steps = ts;
             }
             "contract_fma" => {
                 if items.len() != 2 {
@@ -528,11 +531,11 @@ fn parse_schedule_from_root(
                 err
             }
         };
-        let items = clause.as_list().map_err(&wrap)?;
+        let items = clause.as_list().map_err(wrap)?;
         let Some(head) = items.first() else {
             continue;
         };
-        let tag = head.as_atom().map_err(&wrap)?;
+        let tag = head.as_atom().map_err(wrap)?;
         match tag {
             "binds_spec" => {
                 if items.len() != 2 {
@@ -540,7 +543,7 @@ fn parse_schedule_from_root(
                         clause.err("`(binds_spec <spec_name>)` expects 1 identifier"),
                     ));
                 }
-                binds_spec = Some(items[1].as_atom().map_err(&wrap)?.to_string());
+                binds_spec = Some(items[1].as_atom().map_err(wrap)?.to_string());
             }
             "layout" => layouts.push(parse_layout_binding(&items[1..]).map_err(|e| wrap(clause.err(e)))?),
             "kernel_schedule" => kernel_schedules

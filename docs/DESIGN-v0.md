@@ -43,7 +43,7 @@ Erminea は「人間が監査する仕様」と「AI が最適化する物理ス
 - **2 状態関係契約 (`ensures` with `old`)**: 単なる値域チェック（`0 <= idx < len`）ではなく、「削除対象以外の全キーについて `Voices[k] == old(Voices)[k]` が保たれる」「分割前後で面積総和が保存される」「`hitTest(renderX(col)) == col` の往復則が成り立つ」といったドメイン保存則を記述する。
 - **浮動小数等価ポリシー (`EquivalencePolicy`)**:
   - `ExactBits`: 整数・ビットマスク・状態遷移向けの完全ビット一致。
-  - `MaxUlp(u32)` / `MaxAbsErr { max_abs: f64, allow_nan: bool }`: SIMD ツリー加算やチェビシェフ多項式近似・GPU 閉形式変形を許容しつつ誤差上限を厳格に縛る契約。
+  - `MaxUlp(u32)` / `MaxAbsErr { max_abs_err: f64, forbid_nan_inf: bool }`: SIMD ツリー加算やチェビシェフ多項式近似・GPU 閉形式変形を許容しつつ誤差上限を厳格に縛る契約。
 - **非同期プロトコル (`protocol`)**: CPU RT スレッド、ワーカー、GPU キュー、世代番号（`epoch`）の有限状態機械を定義し、インプロセス BFS モデル検査器で全到達状態の `always` / `never` とデッドロック不在を数ミリ秒で網羅検証する。
 
 ### 3.2 `Schedule & Kernel IR` 層とマルチターゲット出力（`erminea-ir` / `erminea-cli`）
@@ -52,7 +52,7 @@ Erminea は「人間が監査する仕様」と「AI が最適化する物理ス
 - **線形 Typestate トークン**:
   - 複雑な汎用ライフタイム推論の代わりに、CPU-GPU 共有スロット等の外部資源を「必ず 1 回だけ消費して次状態トークンへ遷移する線形値（`Slot<Free> -> Slot<GpuInFlight(ep)> -> Slot<Free>`）」として検査する。`non_blocking` 関数内でのブロッキング待機命令は IR 型検査で即座に拒否する。
 - **4 系統の出力経路（`erminea emit-bundle`）**:
-  - **ネイティブ CPU / C11 ABI & Python NumPy ゼロコピー**: `func` + `scf` + `vector` + `memref`（`noalias` 付与）から `mlir-opt` -> `mlir-translate --mlir-to-llvmir` -> `clang -O3 -march=native` で `.o` / `.so` を生成し、単一ヘッダ `erminea_rt.h`（サブ 200ms リンク）および `pip` 依存ゼロの NumPy in-place モジュール（`_bundle.py`）と結合する。
+  - **ネイティブ CPU / C11 ABI・Python NumPy & Rust FFI ゼロコピー**: `func` + `scf` + `vector` + `memref`（`noalias` 付与）から `mlir-opt` -> `mlir-translate --mlir-to-llvmir` -> `clang -O3 -march=native` で `.o` / `.so` を生成し、単一ヘッダ `erminea_rt.h`（サブ 200ms リンク）、`pip` 依存ゼロの NumPy in-place モジュール（`_bundle.py`）、および安全ラッパ（`<spec>_bundle.rs`）と結合する。
   - **ネイティブ GPU（Vulkan 1.3 SPIR-V）**: `gpu.module` + Workgroup 共有 SRAM（奇数ストライド `W + 1` バンク競合回避）から `mlir-opt --convert-gpu-to-spirv` -> `mlir-translate --serialize-spirv` で `.spv` を生成し、`DEVICE_LOCAL` VRAM ＋ `HOST_CACHED` ステージングで実行する。
   - **WebAssembly SIMD128（単体 `.wasm` + ES Module）**: `clang --target=wasm32-unknown-unknown -O3 -msimd128 -nostdlib` により外部インポート `0` の約 2 KB `.wasm` と線形メモリ `TypedArray` ゼロコピービュー（`_wasm.mjs`）を生成する。
   - **Browser WebGPU Compute（2 段並列縮約 WGSL + 自動切替 ES Module）**: 同一 GPU スケジュールから Stage 1（`main`）＋ Stage 2（`reduce_finalize`）の 2 段 GPU 並列モノイド縮約 WGSL（`_gpu.wgsl`）と、損益分岐点（`N * numTiles >= 16,384`）およびソフトウェアアダプタ判定を備えた `BrowserAutoBundle`（`_webgpu.mjs`）を生成する。

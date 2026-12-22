@@ -7,8 +7,9 @@
 
 use crate::codegen::{
     coerce_to_type, coerce_wgsl_val, emit_cpu_params_prolog, emit_gpu_params_prolog,
-    emit_wgsl_params_struct, fmt_mlir_f32, lower_expr_with_locals_for_mlir, wgsl_scalar_ty,
-    wrap_narrow_store, HotColPlan, IrType, LoweredExpr, SsaEmitter, WgslEmitter,
+    emit_wgsl_params_struct, fmt_mlir_f32, lower_expr_with_locals_for_mlir, wgsl_from_storage,
+    wgsl_scalar_ty, wgsl_storage_ty, wgsl_to_storage, wrap_narrow_store, HotColPlan, IrType,
+    LoweredExpr, SsaEmitter, WgslEmitter,
 };
 use crate::sched_ast::SinApproxMode;
 use erminea_spec::{
@@ -148,7 +149,9 @@ pub fn lower_stencil2d_for_mlir(
     let radius_expr = coerce_to_type(radius_expr, IrType::I32);
     let mut rad_syms = Vec::new();
     st.radius_expr.collect_columns_scoped(&[], &mut rad_syms);
-    let radius_is_uniform = !rad_syms.iter().any(|sym| tbl.find_column(sym).is_some());
+    let radius_is_uniform = !rad_syms
+        .iter()
+        .any(|sym| sym == &tbl.key_name || tbl.find_column(sym).is_some());
 
     let mut states = Vec::with_capacity(st.states.len());
     for sv in &st.states {
@@ -248,7 +251,7 @@ pub fn lower_stencil2d_for_mlir(
         after_pass.push((sn.clone(), *sty, coerce_to_type(low, *sty)));
     }
 
-    let commit_locals = if st.passes == 1 {
+    let commit_locals = if st.passes == 1 && st.after_pass.is_empty() {
         let mut m = locals;
         for (an, aty, _) in &accs {
             m.insert(an.clone(), *aty);
@@ -284,7 +287,15 @@ pub fn lower_stencil2d_for_mlir(
     uniform_let_names.push("dx".to_string());
     uniform_let_names.push("dy".to_string());
     if let Some(ref pv) = st.pass_var {
-        uniform_let_names.push(pv.clone());
+        if !uniform_let_names.iter().any(|u| u == pv) {
+            uniform_let_names.push(pv.clone());
+        }
+    }
+    for sv in &st.states {
+        uniform_let_names.retain(|u| u != &sv.name);
+    }
+    for av in &st.accs {
+        uniform_let_names.retain(|u| u != &av.name);
     }
     let mut tap_uniform_lets = Vec::with_capacity(st.step_lets.len());
     for (ln, le) in &st.step_lets {
@@ -292,7 +303,11 @@ pub fn lower_stencil2d_for_mlir(
         le.collect_columns_scoped(&[], &mut lsyms);
         let is_unif = !expr_has_nb(le) && lsyms.iter().all(|sym| uniform_let_names.iter().any(|u| u == sym));
         if is_unif {
-            uniform_let_names.push(ln.clone());
+            if !uniform_let_names.iter().any(|u| u == ln) {
+                uniform_let_names.push(ln.clone());
+            }
+        } else {
+            uniform_let_names.retain(|u| u != ln);
         }
         tap_uniform_lets.push(is_unif);
     }
@@ -415,15 +430,30 @@ fn emit_mlir_stencil_point(
 
     let mut env = base_env.clone();
     for col in hot_cols.iter().filter(|c| st.center_cols.contains(&c.name)) {
-        let mty = memref_ty(col.ir_ty.mlir_scalar());
+        let st_elem = col.ir_ty.mlir_storage_scalar();
+        let mty = memref_ty(st_elem);
         let reg = format!("%{tag}_cen_{}", col.name);
         if let Some(l) = lanes {
-            let vty = col.ir_ty.mlir_vec(l);
-            let _ = writeln!(
-                out,
-                "{indent}{reg} = vector.load %col_{}[{center_idx}] : {mty}, {vty}",
-                col.name
-            );
+            let vty = format!("vector<{l}x{st_elem}>");
+            if col.ir_ty == IrType::Bool {
+                let raw = format!("%{tag}_cen_r_{}", col.name);
+                let z = format!("%{tag}_cen_z_{}", col.name);
+                let _ = writeln!(out, "{indent}{raw} = vector.load %col_{}[{center_idx}] : {mty}, {vty}", col.name);
+                let _ = writeln!(out, "{indent}{z} = arith.constant dense<0> : {vty}");
+                let _ = writeln!(out, "{indent}{reg} = arith.cmpi ne, {raw}, {z} : {vty}");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{indent}{reg} = vector.load %col_{}[{center_idx}] : {mty}, {vty}",
+                    col.name
+                );
+            }
+        } else if col.ir_ty == IrType::Bool {
+            let raw = format!("%{tag}_cen_r_{}", col.name);
+            let z = format!("%{tag}_cen_z_{}", col.name);
+            let _ = writeln!(out, "{indent}{raw} = memref.load %col_{}[{center_idx}] : {mty}", col.name);
+            let _ = writeln!(out, "{indent}{z} = arith.constant 0 : i32");
+            let _ = writeln!(out, "{indent}{reg} = arith.cmpi ne, {raw}, {z} : i32");
         } else {
             let _ = writeln!(
                 out,
@@ -512,7 +542,24 @@ fn emit_mlir_stencil_point(
         out.push_str(&st_em.buf);
     }
 
-    let multi_pass = st.passes > 1 || st.pass_var.is_some() || !st.after_pass.is_empty();
+    let multi_pass = st.passes > 1 || !st.after_pass.is_empty();
+    if !multi_pass {
+        if let Some(ref pv) = st.pass_var {
+            let p0 = format!("%{tag}_p0_i32");
+            let _ = writeln!(out, "{indent}{p0} = arith.constant 0 : i32");
+            let pv_reg = if let Some(l) = lanes {
+                let pb = format!("%{tag}_p0_vec");
+                let _ = writeln!(
+                    out,
+                    "{indent}{pb} = vector.broadcast {p0} : i32 to vector<{l}xi32>"
+                );
+                pb
+            } else {
+                p0
+            };
+            env.insert(pv.clone(), pv_reg);
+        }
+    }
     let pass_indent = if multi_pass {
         format!("{indent}  ")
     } else {
@@ -704,9 +751,13 @@ fn emit_mlir_stencil_point(
             "{dx_indent}%{tag}_nb_idx = arith.index_cast %{tag}_nb_i32 : i32 to index"
         );
         for (nb_i, (nb_col, nb_ty)) in st.nb_cols.iter().enumerate() {
-            let elem = nb_ty.mlir_scalar();
+            let elem = nb_ty.mlir_storage_scalar();
             let mty = memref_ty(elem);
             let v_ty = val_ty(*nb_ty);
+            let st_vty = match lanes {
+                Some(l) => format!("vector<{l}x{elem}>"),
+                None => elem.to_string(),
+            };
             let nb_reg = format!("%{tag}_nb_{nb_col}");
             if st.border == StencilBorder::Zero {
                 let z_lit = if *nb_ty == IrType::F32 { "0.000000000e+00" } else { "0" };
@@ -714,7 +765,7 @@ fn emit_mlir_stencil_point(
                 if lanes.is_some() {
                     let _ = writeln!(
                         out,
-                        "{dx_indent}  %{tag}_ld_{nb_i} = vector.load %col_{nb_col}[%{tag}_nb_idx] : {mty}, {v_ty}"
+                        "{dx_indent}  %{tag}_ld_{nb_i} = vector.load %col_{nb_col}[%{tag}_nb_idx] : {mty}, {st_vty}"
                     );
                 } else {
                     let _ = writeln!(
@@ -722,7 +773,14 @@ fn emit_mlir_stencil_point(
                         "{dx_indent}  %{tag}_ld_{nb_i} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}"
                     );
                 }
-                let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_ld_{nb_i} : {v_ty}");
+                if *nb_ty == IrType::Bool {
+                    let z_c = if lanes.is_some() { format!("dense<0> : {st_vty}") } else { "0 : i32".to_string() };
+                    let _ = writeln!(out, "{dx_indent}  %{tag}_lz_{nb_i} = arith.constant {z_c}");
+                    let _ = writeln!(out, "{dx_indent}  %{tag}_lb_{nb_i} = arith.cmpi ne, %{tag}_ld_{nb_i}, %{tag}_lz_{nb_i} : {st_vty}");
+                    let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_lb_{nb_i} : {v_ty}");
+                } else {
+                    let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_ld_{nb_i} : {v_ty}");
+                }
                 let _ = writeln!(out, "{dx_indent}}} else {{");
                 if lanes.is_some() {
                     let _ = writeln!(
@@ -735,10 +793,20 @@ fn emit_mlir_stencil_point(
                 let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_zv_{nb_i} : {v_ty}");
                 let _ = writeln!(out, "{dx_indent}}}");
             } else if lanes.is_some() {
-                let _ = writeln!(
-                    out,
-                    "{dx_indent}{nb_reg} = vector.load %col_{nb_col}[%{tag}_nb_idx] : {mty}, {v_ty}"
-                );
+                if *nb_ty == IrType::Bool {
+                    let _ = writeln!(out, "{dx_indent}%{tag}_nbr_{nb_i} = vector.load %col_{nb_col}[%{tag}_nb_idx] : {mty}, {st_vty}");
+                    let _ = writeln!(out, "{dx_indent}%{tag}_nbz_{nb_i} = arith.constant dense<0> : {st_vty}");
+                    let _ = writeln!(out, "{dx_indent}{nb_reg} = arith.cmpi ne, %{tag}_nbr_{nb_i}, %{tag}_nbz_{nb_i} : {st_vty}");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{dx_indent}{nb_reg} = vector.load %col_{nb_col}[%{tag}_nb_idx] : {mty}, {v_ty}"
+                    );
+                }
+            } else if *nb_ty == IrType::Bool {
+                let _ = writeln!(out, "{dx_indent}%{tag}_nbr_{nb_i} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}");
+                let _ = writeln!(out, "{dx_indent}%{tag}_nbz_{nb_i} = arith.constant 0 : i32");
+                let _ = writeln!(out, "{dx_indent}{nb_reg} = arith.cmpi ne, %{tag}_nbr_{nb_i}, %{tag}_nbz_{nb_i} : i32");
             } else {
                 let _ = writeln!(
                     out,
@@ -784,21 +852,32 @@ fn emit_mlir_stencil_point(
             );
         }
         for (nb_i, (nb_col, nb_ty)) in st.nb_cols.iter().enumerate() {
-            let elem = nb_ty.mlir_scalar();
+            let elem = nb_ty.mlir_storage_scalar();
+            let val_e = nb_ty.mlir_scalar();
             let mty = memref_ty(elem);
             let nb_reg = format!("%{tag}_nb_{nb_col}");
             if st.border == StencilBorder::Zero {
                 let z_lit = if *nb_ty == IrType::F32 { "0.000000000e+00" } else { "0" };
-                let _ = writeln!(out, "{dx_indent}{nb_reg} = scf.if %{tag}_xyin -> ({elem}) {{");
+                let _ = writeln!(out, "{dx_indent}{nb_reg} = scf.if %{tag}_xyin -> ({val_e}) {{");
                 let _ = writeln!(
                     out,
                     "{dx_indent}  %{tag}_ld_{nb_i} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}"
                 );
-                let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_ld_{nb_i} : {elem}");
+                if *nb_ty == IrType::Bool {
+                    let _ = writeln!(out, "{dx_indent}  %{tag}_lz_{nb_i} = arith.constant 0 : i32");
+                    let _ = writeln!(out, "{dx_indent}  %{tag}_lb_{nb_i} = arith.cmpi ne, %{tag}_ld_{nb_i}, %{tag}_lz_{nb_i} : i32");
+                    let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_lb_{nb_i} : {val_e}");
+                } else {
+                    let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_ld_{nb_i} : {val_e}");
+                }
                 let _ = writeln!(out, "{dx_indent}}} else {{");
-                let _ = writeln!(out, "{dx_indent}  %{tag}_zv_{nb_i} = arith.constant {z_lit} : {elem}");
-                let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_zv_{nb_i} : {elem}");
+                let _ = writeln!(out, "{dx_indent}  %{tag}_zv_{nb_i} = arith.constant {z_lit} : {val_e}");
+                let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_zv_{nb_i} : {val_e}");
                 let _ = writeln!(out, "{dx_indent}}}");
+            } else if *nb_ty == IrType::Bool {
+                let _ = writeln!(out, "{dx_indent}%{tag}_nbr_{nb_i} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}");
+                let _ = writeln!(out, "{dx_indent}%{tag}_nbz_{nb_i} = arith.constant 0 : i32");
+                let _ = writeln!(out, "{dx_indent}{nb_reg} = arith.cmpi ne, %{tag}_nbr_{nb_i}, %{tag}_nbz_{nb_i} : i32");
             } else {
                 let _ = writeln!(
                     out,
@@ -814,7 +893,14 @@ fn emit_mlir_stencil_point(
         m.insert("dy".to_string(), format!("%{tag}_dy_i"));
         m.insert("dx".to_string(), format!("%{tag}_dx_i"));
         if let Some(ref pv) = st.pass_var {
-            m.insert(pv.clone(), format!("%{tag}_pi32"));
+            m.insert(
+                pv.clone(),
+                if multi_pass {
+                    format!("%{tag}_pi32")
+                } else {
+                    format!("%{tag}_p0_i32")
+                },
+            );
         }
         m
     });
@@ -842,6 +928,9 @@ fn emit_mlir_stencil_point(
         } else {
             let r = step_em.emit_expr(le, &step_env)?;
             step_env.insert(ln.clone(), r);
+            if let Some(ref mut s_env) = scalar_step_env {
+                s_env.remove(ln);
+            }
         }
     }
     let mut next_acc_regs = Vec::with_capacity(st.step_next.len());
@@ -920,18 +1009,32 @@ fn emit_mlir_stencil_point(
     }
     out.push_str(&cm_em.buf);
     for (dst_col, dty, reg) in commit_stores {
-        let elem = dty.mlir_scalar();
+        let elem = dty.mlir_storage_scalar();
         let mty = memref_ty(elem);
         if let Some(l) = lanes {
-            let vty = dty.mlir_vec(l);
+            let st_vty = format!("vector<{l}x{elem}>");
+            let sreg = if dty == IrType::Bool {
+                let ext = format!("%{tag}_ext_{dst_col}");
+                let _ = writeln!(out, "{indent}{ext} = arith.extui {reg} : vector<{l}xi1> to {st_vty}");
+                ext
+            } else {
+                reg
+            };
             let _ = writeln!(
                 out,
-                "{indent}vector.store {reg}, %col_{dst_col}[{center_idx}] : {mty}, {vty}"
+                "{indent}vector.store {sreg}, %col_{dst_col}[{center_idx}] : {mty}, {st_vty}"
             );
         } else {
+            let sreg = if dty == IrType::Bool {
+                let ext = format!("%{tag}_ext_{dst_col}");
+                let _ = writeln!(out, "{indent}{ext} = arith.extui {reg} : i1 to i32");
+                ext
+            } else {
+                reg
+            };
             let _ = writeln!(
                 out,
-                "{indent}memref.store {reg}, %col_{dst_col}[{center_idx}] : {mty}"
+                "{indent}memref.store {sreg}, %col_{dst_col}[{center_idx}] : {mty}"
             );
         }
     }
@@ -969,11 +1072,20 @@ fn emit_mlir_stencil_quad_point(
 
     let mut block_envs: Vec<HashMap<String, String>> = (0..BLOCKS).map(|_| vec_param_env.clone()).collect();
     for col in hot_cols.iter().filter(|c| st.center_cols.contains(&c.name)) {
-        let mty = memref_ty(col.ir_ty.mlir_scalar());
-        let vty = col.ir_ty.mlir_vec(lanes);
+        let st_elem = col.ir_ty.mlir_storage_scalar();
+        let mty = memref_ty(st_elem);
+        let st_vty = format!("vector<{lanes}x{st_elem}>");
         for (b, b_env) in block_envs.iter_mut().enumerate() {
             let reg = format!("%{tag}_cen_{}_b{b}", col.name);
-            let _ = writeln!(out, "{indent}{reg} = vector.load %col_{}[%{tag}_cidx_{b}] : {mty}, {vty}", col.name);
+            if col.ir_ty == IrType::Bool {
+                let raw = format!("%{tag}_cenr_{}_b{b}", col.name);
+                let z = format!("%{tag}_cenz_{}_b{b}", col.name);
+                let _ = writeln!(out, "{indent}{raw} = vector.load %col_{}[%{tag}_cidx_{b}] : {mty}, {st_vty}", col.name);
+                let _ = writeln!(out, "{indent}{z} = arith.constant dense<0> : {st_vty}");
+                let _ = writeln!(out, "{indent}{reg} = arith.cmpi ne, {raw}, {z} : {st_vty}");
+            } else {
+                let _ = writeln!(out, "{indent}{reg} = vector.load %col_{}[%{tag}_cidx_{b}] : {mty}, {st_vty}", col.name);
+            }
             b_env.insert(col.name.clone(), reg);
         }
     }
@@ -1098,10 +1210,19 @@ fn emit_mlir_stencil_quad_point(
             step_env.insert(an.clone(), format!("%{tag}_ax_{}", b * n_accs + i));
         }
         for (nb_col, nb_ty) in &st.nb_cols {
-            let mty = memref_ty(nb_ty.mlir_scalar());
-            let v_ty = val_ty(*nb_ty);
+            let st_elem = nb_ty.mlir_storage_scalar();
+            let mty = memref_ty(st_elem);
+            let st_vty = format!("vector<{lanes}x{st_elem}>");
             let nb_reg = format!("%{tag}_nb_{nb_col}_b{b}");
-            let _ = writeln!(out, "{dx_indent}{nb_reg} = vector.load %col_{nb_col}[{nb_idx_b}] : {mty}, {v_ty}");
+            if *nb_ty == IrType::Bool {
+                let raw = format!("%{tag}_nbr_{nb_col}_b{b}");
+                let z = format!("%{tag}_nbz_{nb_col}_b{b}");
+                let _ = writeln!(out, "{dx_indent}{raw} = vector.load %col_{nb_col}[{nb_idx_b}] : {mty}, {st_vty}");
+                let _ = writeln!(out, "{dx_indent}{z} = arith.constant dense<0> : {st_vty}");
+                let _ = writeln!(out, "{dx_indent}{nb_reg} = arith.cmpi ne, {raw}, {z} : {st_vty}");
+            } else {
+                let _ = writeln!(out, "{dx_indent}{nb_reg} = vector.load %col_{nb_col}[{nb_idx_b}] : {mty}, {st_vty}");
+            }
             step_env.insert(format!("__nb__{nb_col}"), nb_reg);
         }
         for (k, v) in &shared_vec_lets {
@@ -1146,9 +1267,17 @@ fn emit_mlir_stencil_quad_point(
         }
         out.push_str(&cm_em.buf);
         for (dst_col, dst_ty, val_reg) in stores {
-            let mty = memref_ty(dst_ty.mlir_scalar());
-            let vty = dst_ty.mlir_vec(lanes);
-            let _ = writeln!(out, "{indent}vector.store {val_reg}, %col_{dst_col}[%{tag}_cidx_{b}] : {mty}, {vty}");
+            let st_elem = dst_ty.mlir_storage_scalar();
+            let mty = memref_ty(st_elem);
+            let st_vty = format!("vector<{lanes}x{st_elem}>");
+            let sreg = if dst_ty == IrType::Bool {
+                let ext = format!("%{tag}_ext_{dst_col}_b{b}");
+                let _ = writeln!(out, "{indent}{ext} = arith.extui {val_reg} : vector<{lanes}xi1> to {st_vty}");
+                ext
+            } else {
+                val_reg
+            };
+            let _ = writeln!(out, "{indent}vector.store {sreg}, %col_{dst_col}[%{tag}_cidx_{b}] : {mty}, {st_vty}");
         }
     }
     Ok(())
@@ -1165,6 +1294,11 @@ pub fn emit_cpu_stencil2d_plan(
     params: &[ParamSpec],
     st: &LoweredStencil2d,
 ) -> Result<String, String> {
+    if !(2..=64).contains(&lanes) {
+        return Err(format!(
+            "CPU SIMD stencil2d lane_width ({lanes}) must be in 2..=64"
+        ));
+    }
     let cap_dim = if dynamic_capacity {
         "?".to_string()
     } else {
@@ -1174,7 +1308,7 @@ pub fn emit_cpu_stencil2d_plan(
     let _ = writeln!(out, "module {{");
     let _ = writeln!(out, "  func.func @{entry_sym}(");
     for col in hot_cols {
-        let elem = col.ir_ty.mlir_scalar();
+        let elem = col.ir_ty.mlir_storage_scalar();
         let _ = writeln!(
             out,
             "    %col_{}: memref<{cap_dim}x{elem}> {{llvm.noalias}},",
@@ -1228,12 +1362,22 @@ pub fn emit_cpu_stencil2d_plan(
     let _ = writeln!(out, "    %h_idx = arith.index_cast {h_i32} : i32 to index");
     if dynamic_capacity {
         let c0_name = &hot_cols[0].name;
-        let c0_elem = hot_cols[0].ir_ty.mlir_scalar();
+        let c0_elem = hot_cols[0].ir_ty.mlir_storage_scalar();
         let _ = writeln!(out, "    %c_cap_st = memref.dim %col_{c0_name}, %c0 : memref<?x{c0_elem}>");
         let _ = writeln!(out, "    %c_cap_i32 = arith.index_cast %c_cap_st : index to i32");
     } else {
         let _ = writeln!(out, "    %c_cap_i32 = arith.constant {cap} : i32");
     }
+    let _ = writeln!(out, "    %c0_i32_chk = arith.constant 0 : i32");
+    let _ = writeln!(out, "    %w_ge_0 = arith.cmpi sgt, {w_i32}, %c0_i32_chk : i32");
+    let _ = writeln!(out, "    %h_ge_0 = arith.cmpi sgt, {h_i32}, %c0_i32_chk : i32");
+    let _ = writeln!(out, "    %wh_pos = arith.andi %w_ge_0, %h_ge_0 : i1");
+    let _ = writeln!(out, "    %w_i64 = arith.extsi {w_i32} : i32 to i64");
+    let _ = writeln!(out, "    %h_i64 = arith.extsi {h_i32} : i32 to i64");
+    let _ = writeln!(out, "    %wh_i64 = arith.muli %w_i64, %h_i64 : i64");
+    let _ = writeln!(out, "    %cap_i64 = arith.extui %c_cap_i32 : i32 to i64");
+    let _ = writeln!(out, "    %wh_fit = arith.cmpi sle, %wh_i64, %cap_i64 : i64");
+    let _ = writeln!(out, "    %grid_ok = arith.andi %wh_pos, %wh_fit : i1");
 
     let rx_bound = match st.axis {
         StencilAxis::Y => 0,
@@ -1257,13 +1401,15 @@ pub fn emit_cpu_stencil2d_plan(
     } else {
         let _ = writeln!(out, "    %c_rx = arith.constant {rx_bound} : index");
     }
-    let _ = writeln!(out, "    %w_lt_rx = arith.cmpi ult, %w_idx, %c_rx : index");
+    let _ = writeln!(out, "    %w_idx_ok = arith.select %grid_ok, %w_idx, %c0 : index");
+    let _ = writeln!(out, "    %h_idx_ok = arith.select %grid_ok, %h_idx, %c0 : index");
+    let _ = writeln!(out, "    %w_lt_rx = arith.cmpi ult, %w_idx_ok, %c_rx : index");
     let _ = writeln!(
         out,
-        "    %left_end = arith.select %w_lt_rx, %w_idx, %c_rx : index"
+        "    %left_end = arith.select %w_lt_rx, %w_idx_ok, %c_rx : index"
     );
-    let _ = writeln!(out, "    %w_ge_rx = arith.cmpi uge, %w_idx, %c_rx : index");
-    let _ = writeln!(out, "    %w_sub_rx_raw = arith.subi %w_idx, %c_rx : index");
+    let _ = writeln!(out, "    %w_ge_rx = arith.cmpi uge, %w_idx_ok, %c_rx : index");
+    let _ = writeln!(out, "    %w_sub_rx_raw = arith.subi %w_idx_ok, %c_rx : index");
     let _ = writeln!(
         out,
         "    %w_sub_rx = arith.select %w_ge_rx, %w_sub_rx_raw, %c0 : index"
@@ -1279,14 +1425,20 @@ pub fn emit_cpu_stencil2d_plan(
     let _ = writeln!(out, "    %avail = arith.subi %right_lim, %left_end : index");
     let _ = writeln!(out, "    %rem_l = arith.remui %avail, %c_lanes : index");
     let _ = writeln!(out, "    %vec_span = arith.subi %avail, %rem_l : index");
-    let _ = writeln!(out, "    %vec_end = arith.addi %left_end, %vec_span : index");
-
+    if st.radius_is_uniform {
+        let _ = writeln!(
+            out,
+            "    %vec_end = arith.addi %left_end, %vec_span : index"
+        );
+    } else {
+        let _ = writeln!(out, "    %vec_end = arith.addi %left_end, %c0 : index");
+    }
     let _ = writeln!(out, "    scf.for %step = %c0 to %c_steps step %c1 {{");
     let _ = writeln!(
         out,
         "      memref.store %zero_f, %out[%step] : memref<{tile_steps}xf32>"
     );
-    let _ = writeln!(out, "      scf.for %y = %c0 to %h_idx step %c1 {{");
+    let _ = writeln!(out, "      scf.for %y = %c0 to %h_idx_ok step %c1 {{");
     let _ = writeln!(out, "        %y_i32 = arith.index_cast %y : index to i32");
     let _ = writeln!(out, "        %y_row_base = arith.muli %y, %w_idx : index");
 
@@ -1416,7 +1568,7 @@ pub fn emit_gpu_spirv_stencil2d_plan(
     let _ = writeln!(out, "  gpu.module @kernels {{");
     let _ = writeln!(out, "    gpu.func @{entry_sym}(");
     for (b_idx, col) in hot_cols.iter().enumerate() {
-        let elem = col.ir_ty.mlir_scalar();
+        let elem = col.ir_ty.mlir_storage_scalar();
         let _ = writeln!(
             out,
             "      %col_{}: memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>> {{spirv.interface_var_abi = #spirv.interface_var_abi<(0, {b_idx})>}},",
@@ -1471,30 +1623,38 @@ pub fn emit_gpu_spirv_stencil2d_plan(
         .get(&st.height_param)
         .cloned()
         .ok_or_else(|| format!("missing grid height param `{}`", st.height_param))?;
+    let _ = writeln!(out, "      %c0_dim = arith.constant 0 : i32");
+    let _ = writeln!(out, "      %c1_dim = arith.constant 1 : i32");
+    let _ = writeln!(out, "      %w_pos = arith.cmpi sgt, {w_i32}, %c0_dim : i32");
+    let _ = writeln!(out, "      %h_pos = arith.cmpi sgt, {h_i32}, %c0_dim : i32");
+    let _ = writeln!(out, "      %wh_pos = arith.andi %w_pos, %h_pos : i1");
     let _ = writeln!(out, "      %total_i32 = arith.muli {w_i32}, {h_i32} : i32");
     if dynamic_capacity {
         let _ = writeln!(
             out,
             "      %cap_i32 = memref.load %meta[%c0] : memref<{meta_len}xi32, #spirv.storage_class<StorageBuffer>>"
         );
-        let _ = writeln!(
-            out,
-            "      %use_tot = arith.cmpi slt, %total_i32, %cap_i32 : i32"
-        );
-        let _ = writeln!(
-            out,
-            "      %lim_i32 = arith.select %use_tot, %total_i32, %cap_i32 : i32"
-        );
     } else {
-        let _ = writeln!(out, "      %c_cap_i = arith.constant {cap} : i32");
+        let _ = writeln!(out, "      %cap_i32 = arith.constant {cap} : i32");
     }
-    let eff_lim = if dynamic_capacity { "%lim_i32" } else { "%c_cap_i" };
-    let _ = writeln!(out, "      %z_cap0 = arith.constant 0 : i32");
-    let _ = writeln!(out, "      %c_cap_i32 = arith.addi {eff_lim}, %z_cap0 : i32");
-    let _ = writeln!(out, "      %c_lim = arith.index_cast {eff_lim} : i32 to index");
+    let _ = writeln!(out, "      %safe_h = arith.select %h_pos, {h_i32}, %c1_dim : i32");
+    let _ = writeln!(out, "      %max_w = arith.divui %cap_i32, %safe_h : i32");
+    let _ = writeln!(out, "      %wh_fit = arith.cmpi ule, {w_i32}, %max_w : i32");
+    let _ = writeln!(out, "      %grid_ok = arith.andi %wh_pos, %wh_fit : i1");
+    let _ = writeln!(out, "      %lim_i32 = arith.select %grid_ok, %total_i32, %c0_dim : i32");
+    let _ = writeln!(out, "      %c_cap_i32 = arith.addi %cap_i32, %c0_dim : i32");
+    let _ = writeln!(out, "      %c_lim = arith.index_cast %lim_i32 : i32 to index");
     let _ = writeln!(out, "      %in_bounds = arith.cmpi ult, %idx, %c_lim : index");
 
     let _ = writeln!(out, "      scf.for %step = %c0 to %c_steps step %c1 {{");
+    let _ = writeln!(out, "        %is_t0 = arith.cmpi eq, %idx, %c0 : index");
+    let _ = writeln!(out, "        scf.if %is_t0 {{");
+    let _ = writeln!(out, "          %z_out = arith.constant 0.0 : f32");
+    let _ = writeln!(
+        out,
+        "          memref.store %z_out, %out[%step] : memref<{out_dim}xf32, #spirv.storage_class<StorageBuffer>>"
+    );
+    let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "        scf.if %in_bounds {{");
     let _ = writeln!(out, "          %gid_i32 = arith.index_cast %idx : index to i32");
     let _ = writeln!(out, "          %y_i32 = arith.divsi %gid_i32, {w_i32} : i32");
@@ -1562,7 +1722,7 @@ pub fn emit_webgpu_wgsl_stencil2d_kernel(
             w,
             "@group(0) @binding({idx}) var<storage, {access}> col_{}: array<{}>;",
             col.name,
-            wgsl_scalar_ty(col.ir_ty)
+            wgsl_storage_ty(col.ir_ty)
         );
     }
     let param_binding = hot_cols.len() + 1;
@@ -1597,11 +1757,9 @@ pub fn emit_webgpu_wgsl_stencil2d_kernel(
     let _ = writeln!(w, "  let gid: u32 = bx * WG_SIZE + lid.x;");
     let _ = writeln!(w, "  let w_dim: i32 = params.p_{};", st.width_param);
     let _ = writeln!(w, "  let h_dim: i32 = params.p_{};", st.height_param);
-    let _ = writeln!(
-        w,
-        "  let grid_total: u32 = u32(max(w_dim, 0i)) * u32(max(h_dim, 0i));"
-    );
-    let _ = writeln!(w, "  if (gid >= min(params.capacity, grid_total) || w_dim <= 0i || h_dim <= 0i) {{ return; }}");
+    let _ = writeln!(w, "  if (w_dim <= 0i || h_dim <= 0i || u32(w_dim) > params.capacity / u32(h_dim)) {{ return; }}");
+    let _ = writeln!(w, "  let grid_total: u32 = u32(w_dim) * u32(h_dim);");
+    let _ = writeln!(w, "  if (gid >= grid_total) {{ return; }}");
     let _ = writeln!(w, "  let gid_i: i32 = i32(gid);");
     let _ = writeln!(w, "  let y_c: i32 = gid_i / w_dim;");
     let _ = writeln!(w, "  let x_c: i32 = gid_i - y_c * w_dim;");
@@ -1611,9 +1769,10 @@ pub fn emit_webgpu_wgsl_stencil2d_kernel(
     for col in hot_cols.iter().filter(|c| st.center_cols.contains(&c.name)) {
         let _ = writeln!(
             w,
-            "    let cen_{0}: {1} = col_{0}[gid];",
+            "    let cen_{0}: {1} = {2};",
             col.name,
-            wgsl_scalar_ty(col.ir_ty)
+            wgsl_scalar_ty(col.ir_ty),
+            wgsl_from_storage(&format!("col_{}[gid]", col.name), col.ir_ty)
         );
         env.insert(col.name.clone(), format!("cen_{}", col.name));
     }
@@ -1649,7 +1808,12 @@ pub fn emit_webgpu_wgsl_stencil2d_kernel(
         env.insert(sn.clone(), format!("st_{sn}"));
     }
 
-    let multi_pass = st.passes > 1 || st.pass_var.is_some() || !st.after_pass.is_empty();
+    let multi_pass = st.passes > 1 || !st.after_pass.is_empty();
+    if !multi_pass {
+        if let Some(ref pv) = st.pass_var {
+            env.insert(pv.clone(), "0i".to_string());
+        }
+    }
     if multi_pass {
         let _ = writeln!(
             w,
@@ -1707,14 +1871,16 @@ pub fn emit_webgpu_wgsl_stencil2d_kernel(
         if st.border == StencilBorder::Zero {
             let _ = writeln!(
                 w,
-                "{xy_ind}let nb_{nb_col}: {} = select({zero_s}, col_{nb_col}[nb_idx], nb_valid);",
-                wgsl_scalar_ty(*nb_ty)
+                "{xy_ind}let nb_{nb_col}: {} = select({zero_s}, {}, nb_valid);",
+                wgsl_scalar_ty(*nb_ty),
+                wgsl_from_storage(&format!("col_{nb_col}[nb_idx]"), *nb_ty)
             );
         } else {
             let _ = writeln!(
                 w,
-                "{xy_ind}let nb_{nb_col}: {} = col_{nb_col}[nb_idx];",
-                wgsl_scalar_ty(*nb_ty)
+                "{xy_ind}let nb_{nb_col}: {} = {};",
+                wgsl_scalar_ty(*nb_ty),
+                wgsl_from_storage(&format!("col_{nb_col}[nb_idx]"), *nb_ty)
             );
         }
         step_env.insert(format!("__nb__{nb_col}"), format!("nb_{nb_col}"));
@@ -1729,11 +1895,14 @@ pub fn emit_webgpu_wgsl_stencil2d_kernel(
     let mut next_acc_exprs = Vec::with_capacity(st.step_next.len());
     for (an, aty, ne) in &st.step_next {
         let (nv, nty) = step_em.emit_expr(ne, &step_env)?;
-        next_acc_exprs.push((an.clone(), coerce_wgsl_val(&nv, nty, *aty)));
+        next_acc_exprs.push((an.clone(), *aty, coerce_wgsl_val(&nv, nty, *aty)));
     }
     w.push_str(&step_em.buf);
-    for (an, n_str) in next_acc_exprs {
-        let _ = writeln!(w, "{xy_ind}acc_{an} = {n_str};");
+    for (ai, (_an, aty, n_str)) in next_acc_exprs.iter().enumerate() {
+        let _ = writeln!(w, "{xy_ind}let _ermn_nacc_{ai}: {} = {n_str};", wgsl_scalar_ty(*aty));
+    }
+    for (ai, (an, _aty, _)) in next_acc_exprs.iter().enumerate() {
+        let _ = writeln!(w, "{xy_ind}acc_{an} = _ermn_nacc_{ai};");
     }
     let _ = writeln!(w, "{p_ind}  }}");
     let _ = writeln!(w, "{p_ind}}}");
@@ -1745,11 +1914,14 @@ pub fn emit_webgpu_wgsl_stencil2d_kernel(
             let mut next_st_exprs = Vec::with_capacity(st.after_pass.len());
             for (sn, sty, ae) in &st.after_pass {
                 let (sv, sty_got) = ap_em.emit_expr(ae, &env)?;
-                next_st_exprs.push((sn.clone(), coerce_wgsl_val(&sv, sty_got, *sty)));
+                next_st_exprs.push((sn.clone(), *sty, coerce_wgsl_val(&sv, sty_got, *sty)));
             }
             w.push_str(&ap_em.buf);
-            for (sn, s_str) in next_st_exprs {
-                let _ = writeln!(w, "{p_ind}st_{sn} = {s_str};");
+            for (si, (_sn, sty, s_str)) in next_st_exprs.iter().enumerate() {
+                let _ = writeln!(w, "{p_ind}let _ermn_nst_{si}: {} = {s_str};", wgsl_scalar_ty(*sty));
+            }
+            for (si, (sn, _sty, _)) in next_st_exprs.iter().enumerate() {
+                let _ = writeln!(w, "{p_ind}st_{sn} = _ermn_nst_{si};");
             }
         }
         let _ = writeln!(w, "    }}");
@@ -1760,11 +1932,15 @@ pub fn emit_webgpu_wgsl_stencil2d_kernel(
     let mut cm_writes = Vec::with_capacity(st.commits.len());
     for (dst_col, dty, ce) in &st.commits {
         let (cv, cty) = cm_em.emit_expr(ce, &env)?;
-        cm_writes.push((dst_col.clone(), coerce_wgsl_val(&cv, cty, *dty)));
+        cm_writes.push((dst_col.clone(), *dty, coerce_wgsl_val(&cv, cty, *dty)));
     }
     w.push_str(&cm_em.buf);
-    for (dst_col, c_str) in cm_writes {
-        let _ = writeln!(w, "    col_{dst_col}[gid] = {c_str};");
+    for (dst_col, dty, c_str) in cm_writes {
+        let _ = writeln!(
+            w,
+            "    col_{dst_col}[gid] = {};",
+            wgsl_to_storage(&c_str, dty)
+        );
     }
     let _ = writeln!(w, "  }}");
     let _ = writeln!(w, "}}");

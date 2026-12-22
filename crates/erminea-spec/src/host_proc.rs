@@ -67,7 +67,9 @@ fn eval_const_int_sexp(s: &Sexp, prior_consts: &[HostConstDef], cname: &str) -> 
     let head = list[0].as_atom()?;
     let args = &list[1..];
     match head {
-        "neg" if args.len() == 1 => Ok(-eval_const_int_sexp(&args[0], prior_consts, cname)?),
+        "neg" if args.len() == 1 => eval_const_int_sexp(&args[0], prior_consts, cname)?
+            .checked_neg()
+            .ok_or_else(|| format!("integer overflow in unary `-` of const `{cname}`")),
         "~" | "bit_not" if args.len() == 1 => Ok(!eval_const_int_sexp(&args[0], prior_consts, cname)?),
         "+" | "-" | "*" | "/" | "%" | "&" | "bit_and" | "|" | "bit_or" | "^" | "bit_xor"
         | "<<" | "shl" | ">>" | "shr" | "min" | "max"
@@ -76,20 +78,28 @@ fn eval_const_int_sexp(s: &Sexp, prior_consts: &[HostConstDef], cname: &str) -> 
             let a = eval_const_int_sexp(&args[0], prior_consts, cname)?;
             let b = eval_const_int_sexp(&args[1], prior_consts, cname)?;
             match head {
-                "+" => Ok(a + b),
-                "-" => Ok(a - b),
-                "*" => Ok(a * b),
+                "+" => a
+                    .checked_add(b)
+                    .ok_or_else(|| format!("integer overflow in `+` of const `{cname}`")),
+                "-" => a
+                    .checked_sub(b)
+                    .ok_or_else(|| format!("integer overflow in `-` of const `{cname}`")),
+                "*" => a
+                    .checked_mul(b)
+                    .ok_or_else(|| format!("integer overflow in `*` of const `{cname}`")),
                 "/" => {
                     if b == 0 {
                         return Err(format!("division by zero in const `{cname}`"));
                     }
-                    Ok(a / b)
+                    a.checked_div(b)
+                        .ok_or_else(|| format!("integer overflow in `/` of const `{cname}`"))
                 }
                 "%" => {
                     if b == 0 {
                         return Err(format!("modulo by zero in const `{cname}`"));
                     }
-                    Ok(a % b)
+                    a.checked_rem(b)
+                        .ok_or_else(|| format!("integer overflow in `%` of const `{cname}`"))
                 }
                 "&" | "bit_and" => Ok(a & b),
                 "|" | "bit_or" => Ok(a | b),
@@ -98,7 +108,8 @@ fn eval_const_int_sexp(s: &Sexp, prior_consts: &[HostConstDef], cname: &str) -> 
                     if !(0..64).contains(&b) {
                         return Err(format!("shift count `{b}` out of range in const `{cname}`"));
                     }
-                    Ok(a << (b as u32))
+                    a.checked_shl(b as u32)
+                        .ok_or_else(|| format!("integer overflow in `<<` of const `{cname}`"))
                 }
                 ">>" | "shr" => {
                     if !(0..64).contains(&b) {
@@ -115,6 +126,111 @@ fn eval_const_int_sexp(s: &Sexp, prior_consts: &[HostConstDef], cname: &str) -> 
     }
 }
 
+pub(crate) fn is_reserved_proc_ident(name: &str) -> bool {
+    matches!(name, "true" | "false" | "result" | "table_cap") || name.starts_with("__match_val_")
+}
+
+pub(crate) fn validate_c_ident(name: &str, ctx: &str) -> Result<(), String> {
+    let mut chars = name.bytes();
+    let Some(first) = chars.next() else {
+        return Err(format!("empty identifier in {ctx}"));
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_')
+        || !chars.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(format!(
+            "invalid C11 identifier `{name}` in {ctx} (expected `[A-Za-z_][A-Za-z0-9_]*`)"
+        ));
+    }
+    if name.starts_with("_ermn_") || name.starts_with("_priv_") {
+        return Err(format!(
+            "identifier `{name}` in {ctx} uses reserved Erminea prefix `_ermn_`/`_priv_`"
+        ));
+    }
+    if matches!(
+        name,
+        "auto"
+            | "break"
+            | "case"
+            | "char"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extern"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "register"
+            | "restrict"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "struct"
+            | "switch"
+            | "typedef"
+            | "union"
+            | "unsigned"
+            | "void"
+            | "volatile"
+            | "while"
+            | "_Alignas"
+            | "_Alignof"
+            | "_Atomic"
+            | "_Bool"
+            | "_Complex"
+            | "_Generic"
+            | "_Imaginary"
+            | "_Noreturn"
+            | "_Static_assert"
+            | "_Thread_local"
+    ) {
+        return Err(format!(
+            "identifier `{name}` in {ctx} is a reserved ISO C11 keyword"
+        ));
+    }
+    Ok(())
+}
+
+fn check_binding_name(name: &str, scope: &TypeScope<'_>, kind: &str, proc_name: &str) -> Result<(), String> {
+    validate_c_ident(name, &format!("{kind} in proc `{proc_name}`"))?;
+    if is_reserved_proc_ident(name) {
+        return Err(format!(
+            "`{kind} {name}` uses reserved identifier `{name}` in `{proc_name}`"
+        ));
+    }
+    if scope.outs.contains_key(name) {
+        return Err(format!(
+            "`{kind} {name}` shadows `(out ...)` parameter `{name}` in `{proc_name}`"
+        ));
+    }
+    if scope.vars.contains_key(name) {
+        return Err(format!(
+            "`{kind} {name}` shadows existing variable or parameter `{name}` in `{proc_name}`"
+        ));
+    }
+    if scope.slices.contains_key(name) {
+        return Err(format!(
+            "`{kind} {name}` shadows slice parameter `{name}` in `{proc_name}`"
+        ));
+    }
+    if scope.find_const(name).is_some() {
+        return Err(format!(
+            "`{kind} {name}` shadows const `{name}` in `{proc_name}`"
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse_host_const(
     list: &[Sexp],
     table: Option<&HostTableDef>,
@@ -124,7 +240,8 @@ pub fn parse_host_const(
         return Err("expected `(const <NAME> <scalar_ty> <val_expr>)`".to_string());
     }
     let name = list[1].as_atom()?.to_string();
-    if matches!(name.as_str(), "true" | "false" | "result" | "table_cap") {
+    validate_c_ident(&name, "const")?;
+    if is_reserved_proc_ident(&name) {
         return Err(format!("const name `{name}` is reserved"));
     }
     if prior_consts.iter().any(|c| c.name == name) {
@@ -623,10 +740,10 @@ impl HostProcDef {
                     | ProcStmt::SetOut { .. }
                     | ProcStmt::CopySlice { .. }
                     | ProcStmt::FillSlice { .. }
-                    | ProcStmt::Call { .. } => {
-                        if in_for {
-                            *has_carried_or_scatter = true;
-                        }
+                    | ProcStmt::Call { .. }
+                        if in_for =>
+                    {
+                        *has_carried_or_scatter = true;
                     }
                     _ => {}
                 }
@@ -645,6 +762,7 @@ pub fn parse_foreign_table(list: &[Sexp]) -> Result<HostForeignTableDef, String>
         return Err("expected `(foreign_table <Name> (cap <N>) (field <f> <ty>)+)`".to_string());
     }
     let name = list[1].as_atom()?.to_string();
+    validate_c_ident(&name, "foreign_table")?;
     let cap_l = list[2].as_list()?;
     if cap_l.len() != 2 || cap_l[0].as_atom()? != "cap" {
         return Err(format!("expected `(cap <N>)` in foreign_table `{name}`"));
@@ -653,17 +771,22 @@ pub fn parse_foreign_table(list: &[Sexp]) -> Result<HostForeignTableDef, String>
         .as_atom()?
         .parse()
         .map_err(|e| format!("bad cap in foreign_table `{name}`: {e}"))?;
-    if cap == 0 {
-        return Err(format!("foreign_table `{name}` cap must be >= 1"));
+    if cap == 0 || cap > u32::MAX as usize {
+        return Err(format!("foreign_table `{name}` cap must be in 1..={}", u32::MAX));
     }
     let mut fields = Vec::new();
     for f in &list[3..] {
         let fl = f.as_list()?;
-        if fl.len() < 3 || fl[0].as_atom()? != "field" {
+        if fl.len() != 3 || fl[0].as_atom()? != "field" {
             return Err(format!("expected `(field <name> <scalar_ty>)` in `{name}`"));
         }
+        let fname = fl[1].as_atom()?.to_string();
+        validate_c_ident(&fname, &format!("field of foreign_table `{name}`"))?;
+        if fields.iter().any(|ef: &HostForeignFieldDef| ef.name == fname) {
+            return Err(format!("duplicate field `{fname}` in foreign_table `{name}`"));
+        }
         fields.push(HostForeignFieldDef {
-            name: fl[1].as_atom()?.to_string(),
+            name: fname,
             ty: HostScalarTy::parse(fl[2].as_atom()?)?,
         });
     }
@@ -736,6 +859,7 @@ pub fn parse_host_proc(
     prior_procs: &[HostProcDef],
 ) -> Result<HostProcDef, String> {
     let name = list.get(1).ok_or("expected proc name")?.as_atom()?.to_string();
+    validate_c_ident(&name, "proc")?;
     let mut ctx = None;
     let mut uses = Vec::new();
     let mut reads = Vec::new();
@@ -748,11 +872,20 @@ pub fn parse_host_proc(
     let mut raw_ens = None;
     let mut raw_stmts = Vec::new();
 
+    let mut seen_pnames = Vec::new();
     for cl in &list[2..] {
         let l = cl.as_list()?;
         let head = l.first().ok_or("empty proc clause")?.as_atom()?;
         match head {
-            "ctx" => ctx = Some(l.get(1).ok_or("expected ctx")?.as_atom()?.to_string()),
+            "ctx" => {
+                if l.len() != 2 {
+                    return Err(format!("`(ctx <name>)` expects 1 argument in proc `{name}`"));
+                }
+                if ctx.is_some() {
+                    return Err(format!("duplicate `(ctx ...)` clause in proc `{name}`"));
+                }
+                ctx = Some(l[1].as_atom()?.to_string());
+            }
             "use" => {
                 for s in &l[1..] {
                     let cap = HostCapability::parse(s.as_atom()?)?;
@@ -763,12 +896,20 @@ pub fn parse_host_proc(
             }
             "read" => {
                 for f in &l[1..] {
-                    reads.push(f.as_atom()?.to_string());
+                    let fnm = f.as_atom()?.to_string();
+                    if reads.contains(&fnm) {
+                        return Err(format!("duplicate column `{fnm}` in `(read ...)` of proc `{name}`"));
+                    }
+                    reads.push(fnm);
                 }
             }
             "write" => {
                 for f in &l[1..] {
-                    writes.push(f.as_atom()?.to_string());
+                    let fnm = f.as_atom()?.to_string();
+                    if writes.contains(&fnm) {
+                        return Err(format!("duplicate column `{fnm}` in `(write ...)` of proc `{name}`"));
+                    }
+                    writes.push(fnm);
                 }
             }
             "fk_read" => {
@@ -781,7 +922,11 @@ pub fn parse_host_proc(
                     }
                     let ft_nm = sl[0].as_atom()?.to_string();
                     for fld in &sl[1..] {
-                        fk_reads.push((ft_nm.clone(), fld.as_atom()?.to_string()));
+                        let pair = (ft_nm.clone(), fld.as_atom()?.to_string());
+                        if fk_reads.contains(&pair) {
+                            return Err(format!("duplicate foreign field `{}.{}` in `(fk_read ...)` of proc `{name}`", pair.0, pair.1));
+                        }
+                        fk_reads.push(pair);
                     }
                 }
             }
@@ -795,18 +940,25 @@ pub fn parse_host_proc(
                     }
                     let ft_nm = sl[0].as_atom()?.to_string();
                     for fld in &sl[1..] {
-                        fk_writes.push((ft_nm.clone(), fld.as_atom()?.to_string()));
+                        let pair = (ft_nm.clone(), fld.as_atom()?.to_string());
+                        if fk_writes.contains(&pair) {
+                            return Err(format!("duplicate foreign field `{}.{}` in `(fk_write ...)` of proc `{name}`", pair.0, pair.1));
+                        }
+                        fk_writes.push(pair);
                     }
                 }
             }
             "params" => {
-                let mut seen_pnames = Vec::new();
                 for p in &l[1..] {
                     let pl = p.as_list()?;
                     if pl.len() != 2 {
                         return Err(format!("expected `(<param> <ty>)` in `{name}`"));
                     }
                     let pname = pl[0].as_atom()?.to_string();
+                    validate_c_ident(&pname, &format!("parameter of proc `{name}`"))?;
+                    if is_reserved_proc_ident(&pname) {
+                        return Err(format!("parameter `{pname}` in proc `{name}` is reserved"));
+                    }
                     if seen_pnames.contains(&pname) {
                         return Err(format!("duplicate parameter `{pname}` in proc `{name}`"));
                     }
@@ -851,7 +1003,13 @@ pub fn parse_host_proc(
                 }
             }
             "returns" => {
-                let r_atom = l.get(1).ok_or("expected return type")?.as_atom()?;
+                if l.len() != 2 {
+                    return Err(format!("`(returns <type>)` expects 1 argument in proc `{name}`"));
+                }
+                if ret_ty.is_some() {
+                    return Err(format!("duplicate `(returns ...)` clause in proc `{name}`"));
+                }
+                let r_atom = l[1].as_atom()?;
                 ret_ty = Some(if r_atom == "void" {
                     ProcRetTy::Void
                 } else {
@@ -859,10 +1017,22 @@ pub fn parse_host_proc(
                 });
             }
             "requires" => {
-                raw_req = Some(l.get(1).ok_or("expected requires expr")?);
+                if l.len() != 2 {
+                    return Err(format!("`(requires <expr>)` expects 1 expression in proc `{name}`"));
+                }
+                if raw_req.is_some() {
+                    return Err(format!("duplicate `(requires ...)` clause in proc `{name}`"));
+                }
+                raw_req = Some(&l[1]);
             }
             "ensures" => {
-                raw_ens = Some(l.get(1).ok_or("expected ensures expr")?);
+                if l.len() != 2 {
+                    return Err(format!("`(ensures <expr>)` expects 1 expression in proc `{name}`"));
+                }
+                if raw_ens.is_some() {
+                    return Err(format!("duplicate `(ensures ...)` clause in proc `{name}`"));
+                }
+                raw_ens = Some(&l[1]);
             }
             "let" | "var" | "set_var" | "set_out" | "set_col" | "set_fk" | "set_slice"
             | "copy_slice" | "fill_slice" | "call" | "when" | "if_stmt" | "cond" | "match"
@@ -886,6 +1056,14 @@ pub fn parse_host_proc(
         if writes.contains(r) {
             return Err(format!(
                 "RestrictAliasingViolation: proc `{name}` lists `{r}` in both `(read ...)` and `(write ...)`"
+            ));
+        }
+    }
+    for fk_r in &fk_reads {
+        if fk_writes.contains(fk_r) {
+            return Err(format!(
+                "RestrictAliasingViolation: proc `{name}` lists `{}.{}` in both `(fk_read ...)` and `(fk_write ...)`",
+                fk_r.0, fk_r.1
             ));
         }
     }
@@ -1280,16 +1458,7 @@ fn parse_stmt_block(
                     return Err(format!("expected `(let <name> <ty> <expr>)` in `{proc_name}`"));
                 }
                 let vname = l[1].as_atom()?.to_string();
-                if scope.outs.contains_key(&vname) {
-                    return Err(format!(
-                        "`let {vname}` shadows `(out ...)` parameter `{vname}` in `{proc_name}`"
-                    ));
-                }
-                if scope.find_const(&vname).is_some() {
-                    return Err(format!(
-                        "`let {vname}` shadows const `{vname}` in `{proc_name}`"
-                    ));
-                }
+                check_binding_name(&vname, scope, "let", proc_name)?;
                 let vty = HostScalarTy::parse(l[2].as_atom()?)?;
                 if let Some(call_st) = try_parse_mutating_call_rhs(
                     &l[3],
@@ -1325,16 +1494,7 @@ fn parse_stmt_block(
                     return Err(format!("expected `(var <name> <ty> <expr>)` in `{proc_name}`"));
                 }
                 let vname = l[1].as_atom()?.to_string();
-                if scope.outs.contains_key(&vname) {
-                    return Err(format!(
-                        "`var {vname}` shadows `(out ...)` parameter `{vname}` in `{proc_name}`"
-                    ));
-                }
-                if scope.find_const(&vname).is_some() {
-                    return Err(format!(
-                        "`var {vname}` shadows const `{vname}` in `{proc_name}`"
-                    ));
-                }
+                check_binding_name(&vname, scope, "var", proc_name)?;
                 let vty = HostScalarTy::parse(l[2].as_atom()?)?;
                 if let Some(call_st) = try_parse_mutating_call_rhs(
                     &l[3],
@@ -1885,11 +2045,7 @@ fn parse_stmt_block(
                     ));
                 }
                 let ivar = l[1].as_atom()?.to_string();
-                if scope.find_const(&ivar).is_some() {
-                    return Err(format!(
-                        "`for` variable `{ivar}` shadows const `{ivar}` in `{proc_name}`"
-                    ));
-                }
+                check_binding_name(&ivar, scope, "for", proc_name)?;
                 let start = parse_proc_expr(&l[2], scope, Some(HostScalarTy::U32))?;
                 let end = parse_proc_expr(&l[3], scope, Some(HostScalarTy::U32))?;
                 if start.expect_scalar()? != HostScalarTy::U32
@@ -1909,20 +2065,23 @@ fn parse_stmt_block(
                     let il = item.as_list()?;
                     match il.first().ok_or("empty form in for")?.as_atom()? {
                         "max_iters" => {
-                            let k: u32 = il
-                                .get(1)
-                                .ok_or("expected `(max_iters K)`")?
+                            if il.len() != 2 {
+                                return Err(format!("`(max_iters K)` expects 1 integer in proc `{proc_name}`"));
+                            }
+                            if max_iters.is_some() {
+                                return Err(format!("duplicate `(max_iters ...)` in for loop of proc `{proc_name}`"));
+                            }
+                            let k: u32 = il[1]
                                 .as_atom()?
                                 .parse()
                                 .map_err(|e| format!("bad max_iters: {e}"))?;
                             max_iters = Some(k);
                         }
                         "invariant" => {
-                            let inv = parse_proc_expr(
-                                il.get(1).ok_or("expected invariant expr")?,
-                                &loop_scope,
-                                None,
-                            )?;
+                            if il.len() != 2 {
+                                return Err(format!("`(invariant <expr>)` expects 1 expression in proc `{proc_name}`"));
+                            }
+                            let inv = parse_proc_expr(&il[1], &loop_scope, None)?;
                             inv.expect_bool()?;
                             invariants.push(inv);
                         }
@@ -2006,10 +2165,13 @@ fn parse_proc_expr(
                 HostConstVal::Float(fv) => ProcExpr::FloatLit(fv),
             });
         }
-        if atom.contains('.') {
+        if parse_int_lit_i128(atom).is_none() && crate::ast::looks_like_numeric_float(atom) {
             let fv: f32 = atom
                 .parse()
                 .map_err(|e| format!("bad f32 literal `{atom}`: {e}"))?;
+            if !fv.is_finite() {
+                return Err(s.err(format!("non-finite f32 literal `{atom}`")));
+            }
             return Ok(ProcExpr::FloatLit(fv));
         }
         if let Some(iv) = parse_int_lit_i128(atom) {
@@ -2017,6 +2179,7 @@ fn parse_proc_expr(
                 Some(t) if t != HostScalarTy::F32 => t,
                 _ => HostScalarTy::U32,
             };
+            check_const_int_range(iv, ty, "literal").map_err(|e| s.err(e))?;
             return Ok(ProcExpr::IntLit(iv, ty));
         }
         return Err(s.err(format!("unknown identifier `{atom}` in proc expression")));
@@ -2206,12 +2369,8 @@ fn parse_proc_expr(
                     return Err(b.err("`(let ((x e1) ...) body)` binding expects 2 items"));
                 }
                 let vname = pair[0].as_atom()?.to_string();
-                if let_scope.outs.contains_key(&vname) {
-                    return Err(pair[0].err(format!("`let {vname}` shadows `(out ...)` parameter")));
-                }
-                if let_scope.find_const(&vname).is_some() {
-                    return Err(pair[0].err(format!("`let {vname}` shadows const `{vname}`")));
-                }
+                check_binding_name(&vname, &let_scope, "let", "expr")
+                    .map_err(|e| pair[0].err(e))?;
                 let ve = parse_proc_expr(&pair[1], &let_scope, None)?;
                 let vty = ve.expect_scalar().map_err(|e| pair[1].err(e))?;
                 let_scope.vars.insert(vname.clone(), (vty, false));
@@ -2386,14 +2545,24 @@ fn parse_proc_expr(
                 "or" => ProcLogicOp::Or,
                 _ => ProcLogicOp::Implies,
             };
-            let mut acc = parse_proc_expr(&args[0], scope, None)?;
-            acc.expect_bool()?;
-            for nxt in &args[1..] {
-                let r = parse_proc_expr(nxt, scope, None)?;
-                r.expect_bool()?;
-                acc = ProcExpr::Logic(lop, Box::new(acc), Box::new(r));
+            let mut parsed = Vec::with_capacity(args.len());
+            for a in args {
+                let expr = parse_proc_expr(a, scope, None)?;
+                expr.expect_bool()?;
+                parsed.push(expr);
             }
-            Ok(acc)
+            if lop == ProcLogicOp::Implies {
+                Ok(parsed
+                    .into_iter()
+                    .rev()
+                    .reduce(|acc, lhs| ProcExpr::Logic(lop, Box::new(lhs), Box::new(acc)))
+                    .unwrap())
+            } else {
+                Ok(parsed
+                    .into_iter()
+                    .reduce(|acc, rhs| ProcExpr::Logic(lop, Box::new(acc), Box::new(rhs)))
+                    .unwrap())
+            }
         }
         "if" | "select" => {
             if args.len() != 3 {
@@ -2467,12 +2636,22 @@ fn parse_byte_pattern_sexp(s: &Sexp, op_name: &str) -> Result<Vec<u8>, String> {
             }
             let mut raw = Vec::with_capacity(hex_s.len() / 2);
             let hb = hex_s.as_bytes();
+            let hex_nibble = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
             let mut k = 0usize;
             while k < hb.len() {
-                let pair = std::str::from_utf8(&hb[k..k + 2]).unwrap();
-                let b = u8::from_str_radix(pair, 16)
-                    .map_err(|e| format!("invalid `bytes_hex` in `{op_name}`: {e}"))?;
-                raw.push(b);
+                let (Some(hi), Some(lo)) = (hex_nibble(hb[k]), hex_nibble(hb[k + 1])) else {
+                    return Err(format!(
+                        "invalid `bytes_hex` in `{op_name}`: non-hex byte at offset {k}"
+                    ));
+                };
+                raw.push((hi << 4) | lo);
                 k += 2;
             }
             raw
@@ -2509,6 +2688,13 @@ fn parse_typed_scalar_pair(
         let rhs = parse_proc_expr(b, scope, hint)?;
         let rty = rhs.expect_scalar()?;
         let lhs = parse_proc_expr(a, scope, Some(rty))?;
+        let lty = lhs.expect_scalar()?;
+        if lty != rty {
+            return Err(format!(
+                "scalar type mismatch between operands: {:?} vs {:?} (use explicit `to_*` cast)",
+                lty, rty
+            ));
+        }
         return Ok((lhs, rhs, rty));
     }
     let lhs = parse_proc_expr(a, scope, hint)?;

@@ -161,7 +161,6 @@ pub struct HostColumnGroup {
 pub enum HostLayoutMode {
     Aos,
     Soa,
-    AoSoA8Interleaved,
     Groups(Vec<HostColumnGroup>),
 }
 
@@ -171,7 +170,6 @@ impl HostLayoutMode {
             return match atom {
                 "aos" => Ok(Self::Aos),
                 "soa" => Ok(Self::Soa),
-                "aosoa8_interleaved" => Ok(Self::AoSoA8Interleaved),
                 _ => Err(format!("unknown host layout mode `{atom}`")),
             };
         }
@@ -189,6 +187,10 @@ impl HostLayoutMode {
                 return Err("expected `(<group_name> <field1> ...)` in `(groups ...)`".to_string());
             }
             let gname = gl[0].as_atom()?.to_string();
+            crate::host_proc::validate_c_ident(&gname, "group")?;
+            if groups.iter().any(|g: &HostColumnGroup| g.name == gname) {
+                return Err(format!("duplicate group `{gname}` in `(groups ...)`"));
+            }
             let mut fields = Vec::with_capacity(gl.len() - 1);
             for f in &gl[1..] {
                 fields.push(f.as_atom()?.to_string());
@@ -205,7 +207,6 @@ impl HostLayoutMode {
         match self {
             Self::Aos => "aos",
             Self::Soa => "soa",
-            Self::AoSoA8Interleaved => "aosoa8_interleaved",
             Self::Groups(_) => "groups",
         }
     }
@@ -214,7 +215,6 @@ impl HostLayoutMode {
         match self {
             Self::Aos => "aos (1 unified struct)".to_string(),
             Self::Soa => "soa (all columns flat)".to_string(),
-            Self::AoSoA8Interleaved => "aosoa8_interleaved".to_string(),
             Self::Groups(gs) => {
                 let parts: Vec<String> = gs
                     .iter()
@@ -326,7 +326,7 @@ impl HostScheduleDef {
             return out;
         }
         let layout_str = match &self.mode {
-            HostLayoutMode::Aos | HostLayoutMode::Soa | HostLayoutMode::AoSoA8Interleaved => {
+            HostLayoutMode::Aos | HostLayoutMode::Soa => {
                 format!(
                     "  (layout {} (mode {}))",
                     self.table_name,
@@ -509,14 +509,21 @@ fn parse_host_kernel_bridge(list: &[Sexp]) -> Result<HostKernelBridgeDef, String
         ));
     }
     let header = list[1].as_atom()?.to_string();
-    if header.trim().is_empty() {
-        return Err(list[1].err("`kernel_bridge` bundle header path must not be empty"));
+    if header.trim().is_empty()
+        || header.contains('"')
+        || header.contains('<')
+        || header.contains('>')
+        || header.contains('\n')
+        || header.contains('\r')
+    {
+        return Err(list[1].err("`kernel_bridge` bundle header path is empty or contains invalid characters"));
     }
     let kform = list[2].expect_tagged_list("kernel")?;
     if kform.len() != 2 {
         return Err(list[2].err("expected `(kernel <kname> (<col1> <col2> ...))` in `kernel_bridge`"));
     }
     let kernel_name = kform[0].as_atom()?.to_string();
+    crate::host_proc::validate_c_ident(&kernel_name, "kernel_bridge kernel")?;
     let col_list = kform[1].as_list()?;
     let mut cols = Vec::with_capacity(col_list.len());
     for c in col_list {
@@ -583,6 +590,7 @@ fn load_host_spec_from_root(
         return Err(root.err("expected `(host_spec <name> ...)`"));
     }
     let name = items[1].as_atom()?.to_string();
+    crate::host_proc::validate_c_ident(&name, "host_spec")?;
     let mut spliced = Vec::new();
     collect_spliced_decls_tracked(
         &items[2..],
@@ -597,11 +605,11 @@ fn load_host_spec_from_root(
     let mut consts: Vec<HostConstDef> = Vec::new();
     for (origin, _, form) in &spliced {
         let wrap = |err: String| wrap_origin(origin, root_label, err);
-        let list = form.as_list().map_err(&wrap)?;
+        let list = form.as_list().map_err(wrap)?;
         let head_node = list.first().ok_or_else(|| wrap(form.err("empty form")))?;
-        let head = head_node.as_atom().map_err(&wrap)?;
+        let head = head_node.as_atom().map_err(wrap)?;
         if head == "enum" || head == "bitflags" {
-            let dom = parse_domain_decl(head, &list[1..], head_node.span()).map_err(&wrap)?;
+            let dom = parse_domain_decl(head, &list[1..], head_node.span()).map_err(wrap)?;
             if domains.iter().any(|d| d.name() == dom.name()) {
                 return Err(wrap(head_node.err(format!("duplicate domain `{}`", dom.name()))));
             }
@@ -633,19 +641,22 @@ fn load_host_spec_from_root(
 
     for (origin, origin_canon, form) in &spliced {
         let wrap = |err: String| wrap_origin(origin, root_label, err);
-        let list = form.as_list().map_err(&wrap)?;
+        let list = form.as_list().map_err(wrap)?;
         let head_node = list.first().ok_or_else(|| wrap(form.err("empty form")))?;
-        let head = head_node.as_atom().map_err(&wrap)?;
+        let head = head_node.as_atom().map_err(wrap)?;
         match head {
             "enum" | "bitflags" => {}
-            "table" => tables.push(parse_host_table(list, &domains).map_err(&wrap)?),
-            "foreign_table" => foreign_tables.push(parse_foreign_table(list).map_err(&wrap)?),
+            "table" => tables.push(parse_host_table(list, &domains).map_err(wrap)?),
+            "foreign_table" => foreign_tables.push(parse_foreign_table(list).map_err(wrap)?),
             "const" => {
-                let cdef = parse_host_const(list, tables.first(), &consts).map_err(&wrap)?;
+                let cdef = parse_host_const(list, tables.first(), &consts).map_err(wrap)?;
                 consts.push(cdef);
             }
-            "context" => contexts.push(parse_host_context(list).map_err(&wrap)?),
+            "context" => contexts.push(parse_host_context(list).map_err(wrap)?),
             "protocol" => {
+                if protocol.is_some() {
+                    return Err(wrap(form.err("duplicate `(protocol ...)` in host_spec")));
+                }
                 if list.len() < 3 {
                     return Err(wrap("invalid `(protocol ...)`".to_string()));
                 }
@@ -669,7 +680,7 @@ fn load_host_spec_from_root(
                 raw_single_owner = Some((origin.clone(), origin_canon.clone(), list.to_vec()));
             }
             "kernel_bridge" => {
-                kernel_bridges.push(parse_host_kernel_bridge(list).map_err(&wrap)?);
+                kernel_bridges.push(parse_host_kernel_bridge(list).map_err(wrap)?);
             }
             other => {
                 return Err(wrap(
@@ -692,7 +703,9 @@ fn load_host_spec_from_root(
         (first, tables)
     };
     for c in &consts {
-        if table.find_field(&c.name).is_some() {
+        if table.find_field(&c.name).is_some()
+            || extra_tables.iter().any(|t| t.find_field(&c.name).is_some())
+        {
             return Err(format!("const `{}` collides with table column `{}`", c.name, c.name));
         }
     }
@@ -707,14 +720,20 @@ fn load_host_spec_from_root(
                 base_dir,
                 active_stack,
             )?;
-            let raw_target = so_spliced.iter().find_map(|(_, item)| {
-                let il = item.as_list().ok()?;
-                if il.first()?.as_atom().ok()? == "target" {
-                    il.get(1)?.as_atom().ok().map(str::to_string)
-                } else {
-                    None
+            let mut raw_target: Option<String> = None;
+            for (_, item) in &so_spliced {
+                if let Ok(il) = item.as_list() {
+                    if il.first().and_then(|n| n.as_atom().ok()) == Some("target") {
+                        if il.len() != 2 {
+                            return Err(wrap(item.err("expected `(target <Table|none>)`")));
+                        }
+                        if raw_target.is_some() {
+                            return Err(wrap(item.err("duplicate `(target ...)` in `(single_owner ...)`")));
+                        }
+                        raw_target = Some(il[1].as_atom().map_err(wrap)?.to_string());
+                    }
                 }
-            });
+            }
             let (allow_stateless, target_tbl) = match raw_target.as_deref() {
                 Some("none") => (true, &empty_tbl),
                 Some(target_name) => {
@@ -795,6 +814,7 @@ fn load_host_schedule_from_root(
         ));
     }
     let name = items[1].as_atom()?.to_string();
+    crate::host_proc::validate_c_ident(&name, "host_schedule")?;
     let mut spliced = Vec::new();
     collect_spliced_decls(&items[2..], root_label, base_dir, active_stack, &mut spliced)?;
 
@@ -814,16 +834,16 @@ fn load_host_schedule_from_root(
                 e
             }
         };
-        let lay = lay_node.as_list().map_err(&wrap_lay)?;
+        let lay = lay_node.as_list().map_err(wrap_lay)?;
         if lay.len() != 3 {
             return Err(wrap_lay(lay_node.err("expected `(layout <Table> (mode <mode>))`")));
         }
-        let tname = lay[1].as_atom().map_err(&wrap_lay)?.to_string();
-        let mode_list = lay[2].as_list().map_err(&wrap_lay)?;
-        if mode_list.len() != 2 || mode_list[0].as_atom().map_err(&wrap_lay)? != "mode" {
+        let tname = lay[1].as_atom().map_err(wrap_lay)?.to_string();
+        let mode_list = lay[2].as_list().map_err(wrap_lay)?;
+        if mode_list.len() != 2 || mode_list[0].as_atom().map_err(wrap_lay)? != "mode" {
             return Err(wrap_lay(lay[2].err("expected `(mode <mode>)`")));
         }
-        let parsed_mode = HostLayoutMode::parse_sexp(&mode_list[1]).map_err(&wrap_lay)?;
+        let parsed_mode = HostLayoutMode::parse_sexp(&mode_list[1]).map_err(wrap_lay)?;
         (tname, parsed_mode, 1usize)
     } else {
         (String::new(), HostLayoutMode::Aos, 0usize)
@@ -838,40 +858,49 @@ fn load_host_schedule_from_root(
                 e
             }
         };
-        let pl = extra.as_list().map_err(&wrap)?;
-        if pl.len() < 2 || pl[0].as_atom().map_err(&wrap)? != "proc_schedule" {
+        let pl = extra.as_list().map_err(wrap)?;
+        if pl.len() < 2 || pl[0].as_atom().map_err(wrap)? != "proc_schedule" {
             return Err(wrap(extra.err(
                 "expected `(proc_schedule <proc_name> (unroll K)? (vectorize auto|force|off)?)`",
             )));
         }
-        let proc_name = pl[1].as_atom().map_err(&wrap)?.to_string();
+        let proc_name = pl[1].as_atom().map_err(wrap)?.to_string();
         let mut unroll = 0u32;
         let mut vectorize = ProcVectorizeMode::Auto;
+        let mut saw_unroll = false;
+        let mut saw_vec = false;
         for opt in &pl[2..] {
-            let ol = opt.as_list().map_err(&wrap)?;
+            let ol = opt.as_list().map_err(wrap)?;
             let otag = ol
                 .first()
                 .ok_or_else(|| wrap(opt.err("empty proc_schedule clause")))?
                 .as_atom()
-                .map_err(&wrap)?;
+                .map_err(wrap)?;
             match otag {
                 "unroll" => {
-                    unroll = ol
-                        .get(1)
-                        .ok_or_else(|| wrap(opt.err("expected `(unroll K)`")))?
+                    if ol.len() != 2 {
+                        return Err(wrap(opt.err(format!("`(unroll K)` expects 1 argument in `{proc_name}`"))));
+                    }
+                    if saw_unroll {
+                        return Err(wrap(opt.err(format!("duplicate `(unroll ...)` in `{proc_name}`"))));
+                    }
+                    saw_unroll = true;
+                    unroll = ol[1]
                         .as_atom()
-                        .map_err(&wrap)?
+                        .map_err(wrap)?
                         .parse()
                         .map_err(|e| wrap(opt.err(format!("bad unroll count in `{proc_name}`: {e}"))))?;
                 }
                 "vectorize" => {
-                    vectorize = ProcVectorizeMode::parse(
-                        ol.get(1)
-                            .ok_or_else(|| wrap(opt.err("expected `(vectorize auto|force|off)`")))?
-                            .as_atom()
-                            .map_err(&wrap)?,
-                    )
-                    .map_err(|e| wrap(opt.err(e)))?;
+                    if ol.len() != 2 {
+                        return Err(wrap(opt.err(format!("`(vectorize auto|force|off)` expects 1 argument in `{proc_name}`"))));
+                    }
+                    if saw_vec {
+                        return Err(wrap(opt.err(format!("duplicate `(vectorize ...)` in `{proc_name}`"))));
+                    }
+                    saw_vec = true;
+                    vectorize = ProcVectorizeMode::parse(ol[1].as_atom().map_err(wrap)?)
+                        .map_err(|e| wrap(opt.err(e)))?;
                 }
                 other => {
                     return Err(wrap(opt.err(format!(
@@ -917,6 +946,7 @@ fn parse_host_table(list: &[Sexp], domains: &[ColDomain]) -> Result<HostTableDef
         return Err(list[0].err("invalid `(table ...)`"));
     }
     let name = list[1].as_atom()?.to_string();
+    crate::host_proc::validate_c_ident(&name, "table")?;
     let cap_form = list[2].as_list()?;
     if cap_form.len() != 2 || cap_form[0].as_atom()? != "cap" {
         return Err(list[2].err("expected `(cap <N|dynamic>)`"));
@@ -928,8 +958,8 @@ fn parse_host_table(list: &[Sexp], domains: &[ColDomain]) -> Result<HostTableDef
         let n: usize = cap_atom
             .parse()
             .map_err(|e| cap_form[1].err(format!("bad cap: {e}")))?;
-        if n == 0 {
-            return Err(cap_form[1].err("fixed `(cap N)` must be >= 1"));
+        if n == 0 || n > u32::MAX as usize {
+            return Err(cap_form[1].err(format!("fixed `(cap N)` must be in 1..={}", u32::MAX)));
         }
         (n, false)
     };
@@ -941,6 +971,10 @@ fn parse_host_table(list: &[Sexp], domains: &[ColDomain]) -> Result<HostTableDef
             return Err(f.err("expected `(field <name> <ty> ...)`"));
         }
         let fname = fl[1].as_atom()?.to_string();
+        crate::host_proc::validate_c_ident(&fname, &format!("field of table `{name}`"))?;
+        if fields.iter().any(|ef: &HostFieldDef| ef.name == fname) {
+            return Err(fl[1].err(format!("duplicate field `{fname}` in table `{name}`")));
+        }
         let ty = if let Ok(atom) = fl[2].as_atom() {
             HostFieldTy::Scalar(HostScalarTy::parse(atom).map_err(|e| fl[2].err(e))?)
         } else {
@@ -953,11 +987,14 @@ fn parse_host_table(list: &[Sexp], domains: &[ColDomain]) -> Result<HostTableDef
                 .as_atom()?
                 .parse()
                 .map_err(|e| arr[2].err(format!("bad array len: {e}")))?;
+            if len == 0 || len > u32::MAX as usize {
+                return Err(arr[2].err(format!("array length must be in 1..={}", u32::MAX)));
+            }
             HostFieldTy::Array { elem, len }
         };
 
         let mut align = None;
-        let mut class = "hot".to_string();
+        let mut class: Option<String> = None;
         let mut fk_target = None;
         let mut domain: Option<ColDomain> = None;
         for attr in &fl[3..] {
@@ -965,33 +1002,58 @@ fn parse_host_table(list: &[Sexp], domains: &[ColDomain]) -> Result<HostTableDef
             let atag = al.first().ok_or_else(|| attr.err("empty attr"))?.as_atom()?;
             match atag {
                 "align" => {
-                    let a: usize = al
-                        .get(1)
-                        .ok_or_else(|| attr.err("expected `(align N)`"))?
+                    if al.len() != 2 {
+                        return Err(attr.err("expected `(align N)`"));
+                    }
+                    if align.is_some() {
+                        return Err(attr.err(format!("duplicate `(align ...)` on field `{fname}`")));
+                    }
+                    let a: usize = al[1]
                         .as_atom()?
                         .parse()
                         .map_err(|e| attr.err(format!("bad align: {e}")))?;
+                    let min_align = match ty {
+                        HostFieldTy::Scalar(s) => (s.bit_width() / 8) as usize,
+                        HostFieldTy::Array { elem, .. } => (elem.bit_width() / 8) as usize,
+                    };
+                    if a == 0 || !a.is_power_of_two() || a < min_align || a > 4096 {
+                        return Err(attr.err(format!(
+                            "`(align {a})` on field `{fname}` must be a power of two in {min_align}..=4096"
+                        )));
+                    }
                     align = Some(a);
                 }
                 "class" => {
-                    class = al
-                        .get(1)
-                        .ok_or_else(|| attr.err("expected `(class hot|cold)`"))?
-                        .as_atom()?
-                        .to_string();
+                    if al.len() != 2 {
+                        return Err(attr.err("expected `(class hot|cold)`"));
+                    }
+                    if class.is_some() {
+                        return Err(attr.err(format!("duplicate `(class ...)` on field `{fname}`")));
+                    }
+                    let cls = al[1].as_atom()?;
+                    if cls != "hot" && cls != "cold" {
+                        return Err(attr.err(format!("invalid `(class {cls})`: expected `hot` or `cold`")));
+                    }
+                    class = Some(cls.to_string());
                 }
                 "fk" => {
-                    fk_target = Some(
-                        al.get(1)
-                            .ok_or_else(|| attr.err("expected `(fk <ForeignTable>)`"))?
-                            .as_atom()?
-                            .to_string(),
-                    );
+                    if al.len() != 2 {
+                        return Err(attr.err("expected `(fk <ForeignTable>)`"));
+                    }
+                    if fk_target.is_some() {
+                        return Err(attr.err(format!("duplicate `(fk ...)` on field `{fname}`")));
+                    }
+                    fk_target = Some(al[1].as_atom()?.to_string());
                 }
                 "enum" | "bitflags" => {
                     if al.len() != 2 {
                         return Err(attr.err(format!(
                             "`({atag} <Name>)` expects 1 domain name on field `{fname}`"
+                        )));
+                    }
+                    if domain.is_some() {
+                        return Err(attr.err(format!(
+                            "duplicate domain attribute `({atag} ...)` on field `{fname}`"
                         )));
                     }
                     let scalar_ty = match ty {
@@ -1003,21 +1065,8 @@ fn parse_host_table(list: &[Sexp], domains: &[ColDomain]) -> Result<HostTableDef
                         }
                     };
                     let dom_name = al[1].as_atom()?;
-                    let found = domains
-                        .iter()
-                        .find(|d| d.name() == dom_name)
-                        .ok_or_else(|| {
-                            attr.err(format!(
-                                "unknown domain `{dom_name}` referenced on field `{fname}`"
-                            ))
-                        })?;
-                    let kind_ok = (atag == "enum" && matches!(found, ColDomain::Enum { .. }))
-                        || (atag == "bitflags" && matches!(found, ColDomain::Bitflags { .. }));
-                    if !kind_ok {
-                        return Err(attr.err(format!(
-                            "domain `{dom_name}` does not match attribute `({atag} ...)` on field `{fname}`"
-                        )));
-                    }
+                    let found = crate::scalar_parse::find_matching_domain(domains, dom_name, atag, &fname)
+                        .map_err(|e| attr.err(e))?;
                     let max_val: u64 = match found {
                         ColDomain::Enum { variants, .. } => variants.len().saturating_sub(1) as u64,
                         ColDomain::Bitflags { all_mask, .. } => *all_mask,
@@ -1046,7 +1095,7 @@ fn parse_host_table(list: &[Sexp], domains: &[ColDomain]) -> Result<HostTableDef
             name: fname,
             ty,
             align,
-            class,
+            class: class.unwrap_or_else(|| "hot".to_string()),
             fk_target,
             domain,
         });
@@ -1065,6 +1114,7 @@ fn parse_host_context(list: &[Sexp]) -> Result<HostContextDef, String> {
         return Err("expected `(context <name> ...)`".to_string());
     }
     let name = list[1].as_atom()?.to_string();
+    crate::host_proc::validate_c_ident(&name, "context")?;
     let mut forbid = Vec::new();
     for clause in &list[2..] {
         let cl = clause.as_list()?;
@@ -1101,19 +1151,21 @@ fn parse_host_single_owner(
 
     for (item_origin, item) in clauses {
         let wrap = |err: String| wrap_origin(item_origin, root_label, err);
-        let il = item.as_list().map_err(&wrap)?;
+        let il = item.as_list().map_err(wrap)?;
         match il
             .first()
             .ok_or_else(|| wrap("empty single_owner clause".to_string()))?
             .as_atom()
-            .map_err(&wrap)?
+            .map_err(wrap)?
         {
             "target" => {
-                let t_atom = il
-                    .get(1)
-                    .ok_or_else(|| wrap("expected `(target <Table|none>)`".to_string()))?
-                    .as_atom()
-                    .map_err(&wrap)?;
+                if il.len() != 2 {
+                    return Err(wrap("expected `(target <Table|none>)`".to_string()));
+                }
+                if target_table.is_some() {
+                    return Err(wrap("duplicate `(target ...)` in `(single_owner ...)`".to_string()));
+                }
+                let t_atom = il[1].as_atom().map_err(wrap)?;
                 target_table = Some(if t_atom == "none" {
                     String::new()
                 } else {
@@ -1121,13 +1173,13 @@ fn parse_host_single_owner(
                 });
             }
             "const" => {
-                let cdef = parse_host_const(il, tbl_opt, consts).map_err(&wrap)?;
+                let cdef = parse_host_const(il, tbl_opt, consts).map_err(wrap)?;
                 consts.push(cdef);
             }
-            "pass" => passes.push(parse_host_pass(il).map_err(&wrap)?),
+            "pass" => passes.push(parse_host_pass(il).map_err(wrap)?),
             "proc" => {
                 let pr =
-                    parse_host_proc(il, table, foreign_tables, consts, &procs).map_err(&wrap)?;
+                    parse_host_proc(il, table, foreign_tables, consts, &procs).map_err(wrap)?;
                 procs.push(pr);
             }
             other => {
@@ -1163,6 +1215,7 @@ fn parse_host_single_owner(
 
 fn parse_host_pass(list: &[Sexp]) -> Result<HostPassDef, String> {
     let name = list.get(1).ok_or("expected pass name")?.as_atom()?.to_string();
+    crate::host_proc::validate_c_ident(&name, "pass")?;
     let mut ctx = None;
     let mut uses = Vec::new();
     let mut reads = Vec::new();
@@ -1171,7 +1224,15 @@ fn parse_host_pass(list: &[Sexp]) -> Result<HostPassDef, String> {
     for cl in &list[2..] {
         let l = cl.as_list()?;
         match l.first().ok_or("empty pass clause")?.as_atom()? {
-            "ctx" => ctx = Some(l.get(1).ok_or("expected ctx")?.as_atom()?.to_string()),
+            "ctx" => {
+                if l.len() != 2 {
+                    return Err(format!("`(ctx <name>)` expects 1 argument in pass `{name}`"));
+                }
+                if ctx.is_some() {
+                    return Err(format!("duplicate `(ctx ...)` clause in pass `{name}`"));
+                }
+                ctx = Some(l[1].as_atom()?.to_string());
+            }
             "use" => {
                 for cap_s in &l[1..] {
                     let cap = HostCapability::parse(cap_s.as_atom()?)?;
@@ -1182,12 +1243,20 @@ fn parse_host_pass(list: &[Sexp]) -> Result<HostPassDef, String> {
             }
             "read" => {
                 for f in &l[1..] {
-                    reads.push(f.as_atom()?.to_string());
+                    let fnm = f.as_atom()?.to_string();
+                    if reads.contains(&fnm) {
+                        return Err(format!("duplicate column `{fnm}` in `(read ...)` of pass `{name}`"));
+                    }
+                    reads.push(fnm);
                 }
             }
             "write" => {
                 for f in &l[1..] {
-                    writes.push(f.as_atom()?.to_string());
+                    let fnm = f.as_atom()?.to_string();
+                    if writes.contains(&fnm) {
+                        return Err(format!("duplicate column `{fnm}` in `(write ...)` of pass `{name}`"));
+                    }
+                    writes.push(fnm);
                 }
             }
             other => return Err(format!("unknown pass clause `{other}` in `{name}`")),
@@ -1219,9 +1288,10 @@ fn parse_host_protocol(
         return Err("invalid `(protocol ...)`".to_string());
     }
     let name = header[1].as_atom()?.to_string();
+    crate::host_proc::validate_c_ident(&name, "protocol")?;
     let mut target_table = None;
-    let mut proof_slots = 2usize;
-    let mut max_epoch = 2u8;
+    let mut proof_slots: Option<usize> = None;
+    let mut max_epoch: Option<u8> = None;
     let mut states = Vec::new();
     let mut init_name = None;
     let mut epoch_bump = None;
@@ -1230,70 +1300,92 @@ fn parse_host_protocol(
 
     for (item_origin, item) in clauses {
         let wrap = |err: String| wrap_origin(item_origin, root_label, err);
-        let il = item.as_list().map_err(&wrap)?;
+        let il = item.as_list().map_err(wrap)?;
         let head = il
             .first()
             .ok_or_else(|| wrap("empty protocol form".to_string()))?
             .as_atom()
-            .map_err(&wrap)?;
+            .map_err(wrap)?;
         match head {
             "target" => {
-                target_table = Some(
-                    il.get(1)
-                        .ok_or_else(|| wrap("expected target".to_string()))?
-                        .as_atom()
-                        .map_err(&wrap)?
-                        .to_string(),
-                )
+                if il.len() != 2 {
+                    return Err(wrap("expected `(target <Table>)`".to_string()));
+                }
+                if target_table.is_some() {
+                    return Err(wrap("duplicate `(target ...)` in protocol".to_string()));
+                }
+                target_table = Some(il[1].as_atom().map_err(wrap)?.to_string());
             }
             "proof_slots" => {
-                proof_slots = il
-                    .get(1)
-                    .ok_or_else(|| wrap("expected proof_slots".to_string()))?
+                if il.len() != 2 {
+                    return Err(wrap("expected `(proof_slots N)`".to_string()));
+                }
+                if proof_slots.is_some() {
+                    return Err(wrap("duplicate `(proof_slots ...)` in protocol".to_string()));
+                }
+                let ps: usize = il[1]
                     .as_atom()
-                    .map_err(&wrap)?
+                    .map_err(wrap)?
                     .parse()
                     .map_err(|e| wrap(format!("bad proof_slots: {e}")))?;
+                if ps == 0 || ps > 4096 {
+                    return Err(wrap("`proof_slots` must be in 1..=4096".to_string()));
+                }
+                proof_slots = Some(ps);
             }
             "max_epoch" => {
-                max_epoch = il
-                    .get(1)
-                    .ok_or_else(|| wrap("expected max_epoch".to_string()))?
+                if il.len() != 2 {
+                    return Err(wrap("expected `(max_epoch N)`".to_string()));
+                }
+                if max_epoch.is_some() {
+                    return Err(wrap("duplicate `(max_epoch ...)` in protocol".to_string()));
+                }
+                let ep: u8 = il[1]
                     .as_atom()
-                    .map_err(&wrap)?
+                    .map_err(wrap)?
                     .parse()
                     .map_err(|e| wrap(format!("bad max_epoch: {e}")))?;
+                if ep == 0 {
+                    return Err(wrap("`max_epoch` must be in 1..=255".to_string()));
+                }
+                max_epoch = Some(ep);
             }
             "states" => {
                 for s in &il[1..] {
-                    states.push(s.as_atom().map_err(&wrap)?.to_string());
+                    let snm = s.as_atom().map_err(wrap)?.to_string();
+                    crate::host_proc::validate_c_ident(&snm, "protocol state").map_err(wrap)?;
+                    if states.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&snm)) {
+                        return Err(wrap(format!("duplicate or case-colliding protocol state `{snm}`")));
+                    }
+                    states.push(snm);
+                }
+                if states.len() > 255 {
+                    return Err(wrap("protocol cannot declare more than 255 states (bv8 limit)".to_string()));
                 }
             }
             "init" => {
-                init_name = Some(
-                    il.get(1)
-                        .ok_or_else(|| wrap("expected init".to_string()))?
-                        .as_atom()
-                        .map_err(&wrap)?
-                        .to_string(),
-                )
+                if il.len() != 2 {
+                    return Err(wrap("expected `(init <State>)`".to_string()));
+                }
+                if init_name.is_some() {
+                    return Err(wrap("duplicate `(init ...)` in protocol".to_string()));
+                }
+                init_name = Some(il[1].as_atom().map_err(wrap)?.to_string());
             }
             "epoch_bump" => {
-                let bname = il
-                    .get(1)
-                    .ok_or_else(|| wrap("expected epoch_bump name".to_string()))?
-                    .as_atom()
-                    .map_err(&wrap)?
-                    .to_string();
-                let ctx_l = il
-                    .get(2)
-                    .ok_or_else(|| wrap("expected `(ctx <name>)`".to_string()))?
-                    .as_list()
-                    .map_err(&wrap)?;
-                if ctx_l.len() != 2 || ctx_l[0].as_atom().map_err(&wrap)? != "ctx" {
+                if il.len() != 3 {
+                    return Err(wrap("expected `(epoch_bump <name> (ctx <ctx_name>))`".to_string()));
+                }
+                if epoch_bump.is_some() {
+                    return Err(wrap("duplicate `(epoch_bump ...)` in protocol".to_string()));
+                }
+                let bname = il[1].as_atom().map_err(wrap)?.to_string();
+                crate::host_proc::validate_c_ident(&bname, "epoch_bump").map_err(wrap)?;
+                let ctx_l = il[2].as_list().map_err(wrap)?;
+                if ctx_l.len() != 2 || ctx_l[0].as_atom().map_err(wrap)? != "ctx" {
                     return Err(wrap("expected `(ctx <name>)` in epoch_bump".to_string()));
                 }
-                epoch_bump = Some((bname, ctx_l[1].as_atom().map_err(&wrap)?.to_string()));
+                epoch_bump = Some((bname, ctx_l[1].as_atom().map_err(wrap)?.to_string()));
             }
             "step" | "lease" => raw_steps.push((item_origin.as_str(), il)),
             "invariant" => raw_invariants.push((item_origin.as_str(), il)),
@@ -1313,8 +1405,8 @@ fn parse_host_protocol(
     let mut proto = HostProtocolDef {
         name,
         target_table: target_table.ok_or("protocol missing `(target <Table>)`")?,
-        proof_slots,
-        max_epoch,
+        proof_slots: proof_slots.unwrap_or(2),
+        max_epoch: max_epoch.unwrap_or(2),
         states,
         init_state,
         epoch_bump,
@@ -1339,6 +1431,7 @@ fn parse_host_protocol(
 fn parse_host_step(list: &[Sexp], proto: &HostProtocolDef) -> Result<HostStepDef, String> {
     let is_lease = list[0].as_atom()? == "lease";
     let name = list.get(1).ok_or("expected step name")?.as_atom()?.to_string();
+    crate::host_proc::validate_c_ident(&name, if is_lease { "lease" } else { "step" })?;
     let mut ctx = None;
     let mut uses = Vec::new();
     if is_lease {
@@ -1346,8 +1439,8 @@ fn parse_host_step(list: &[Sexp], proto: &HostProtocolDef) -> Result<HostStepDef
     }
     let mut from_state = None;
     let mut to_state = None;
-    let mut capture_epoch = false;
-    let mut require_epoch_match = false;
+    let mut capture_epoch: Option<bool> = None;
+    let mut require_epoch_match: Option<bool> = None;
     let mut stale_to = None;
     let mut reads = Vec::new();
     let mut writes = Vec::new();
@@ -1357,7 +1450,15 @@ fn parse_host_step(list: &[Sexp], proto: &HostProtocolDef) -> Result<HostStepDef
     for cl in &list[2..] {
         let l = cl.as_list()?;
         match l.first().ok_or("empty step clause")?.as_atom()? {
-            "ctx" => ctx = Some(l.get(1).ok_or("expected ctx")?.as_atom()?.to_string()),
+            "ctx" => {
+                if l.len() != 2 {
+                    return Err(format!("`(ctx <name>)` expects 1 argument in `{name}`"));
+                }
+                if ctx.is_some() {
+                    return Err(format!("duplicate `(ctx ...)` clause in `{name}`"));
+                }
+                ctx = Some(l[1].as_atom()?.to_string());
+            }
             "use" => {
                 for cap_s in &l[1..] {
                     let cap = HostCapability::parse(cap_s.as_atom()?)?;
@@ -1366,34 +1467,117 @@ fn parse_host_step(list: &[Sexp], proto: &HostProtocolDef) -> Result<HostStepDef
                     }
                 }
             }
-            "from" => from_state = Some(proto.state_idx(l.get(1).ok_or("from")?.as_atom()?)?),
-            "to" => to_state = Some(proto.state_idx(l.get(1).ok_or("to")?.as_atom()?)?),
+            "from" => {
+                if l.len() != 2 {
+                    return Err(format!("`(from <state>)` expects 1 argument in `{name}`"));
+                }
+                if from_state.is_some() {
+                    return Err(format!("duplicate `(from ...)` clause in `{name}`"));
+                }
+                from_state = Some(proto.state_idx(l[1].as_atom()?)?);
+            }
+            "to" => {
+                if l.len() != 2 {
+                    return Err(format!("`(to <state>)` expects 1 argument in `{name}`"));
+                }
+                if to_state.is_some() {
+                    return Err(format!("duplicate `(to ...)` clause in `{name}`"));
+                }
+                to_state = Some(proto.state_idx(l[1].as_atom()?)?);
+            }
             "capture_epoch" => {
-                capture_epoch = l.get(1).ok_or("capture_epoch")?.as_atom()? == "true"
+                if l.len() != 2 {
+                    return Err(format!("`(capture_epoch <bool>)` expects 1 argument in `{name}`"));
+                }
+                if capture_epoch.is_some() {
+                    return Err(format!("duplicate `(capture_epoch ...)` clause in `{name}`"));
+                }
+                capture_epoch = Some(match l[1].as_atom()? {
+                    "true" => true,
+                    "false" => false,
+                    other => return Err(format!("expected `true` or `false` in `(capture_epoch ...)`, got `{other}`")),
+                });
             }
             "require_epoch_match" => {
-                require_epoch_match = l.get(1).ok_or("require_epoch_match")?.as_atom()? == "true"
+                if l.len() != 2 {
+                    return Err(format!("`(require_epoch_match <bool>)` expects 1 argument in `{name}`"));
+                }
+                if require_epoch_match.is_some() {
+                    return Err(format!("duplicate `(require_epoch_match ...)` clause in `{name}`"));
+                }
+                require_epoch_match = Some(match l[1].as_atom()? {
+                    "true" => true,
+                    "false" => false,
+                    other => return Err(format!("expected `true` or `false` in `(require_epoch_match ...)`, got `{other}`")),
+                });
             }
-            "stale_to" => stale_to = Some(proto.state_idx(l.get(1).ok_or("stale_to")?.as_atom()?)?),
+            "stale_to" => {
+                if l.len() != 2 {
+                    return Err(format!("`(stale_to <state>)` expects 1 argument in `{name}`"));
+                }
+                if stale_to.is_some() {
+                    return Err(format!("duplicate `(stale_to ...)` clause in `{name}`"));
+                }
+                stale_to = Some(proto.state_idx(l[1].as_atom()?)?);
+            }
             "read" => {
                 for f in &l[1..] {
-                    reads.push(f.as_atom()?.to_string());
+                    let fnm = f.as_atom()?.to_string();
+                    if reads.contains(&fnm) {
+                        return Err(format!("duplicate column `{fnm}` in `(read ...)` of `{name}`"));
+                    }
+                    reads.push(fnm);
                 }
             }
             "write" => {
                 for f in &l[1..] {
-                    writes.push(f.as_atom()?.to_string());
+                    let fnm = f.as_atom()?.to_string();
+                    if writes.contains(&fnm) {
+                        return Err(format!("duplicate column `{fnm}` in `(write ...)` of `{name}`"));
+                    }
+                    writes.push(fnm);
                 }
             }
             "pin" => {
+                if !is_lease {
+                    return Err(format!(
+                        "`(pin ...)` is only valid in `(lease ...)`, not `(step {name})`"
+                    ));
+                }
                 if l.len() != 3 {
                     return Err("expected `(pin <array_field> <len_field>)`".to_string());
                 }
+                if pin.is_some() {
+                    return Err(format!("duplicate `(pin ...)` clause in `{name}`"));
+                }
                 pin = Some((l[1].as_atom()?.to_string(), l[2].as_atom()?.to_string()));
             }
-            "c_abi" => c_abi = Some(l.get(1).ok_or("c_abi")?.as_atom()?.to_string()),
+            "c_abi" => {
+                if !is_lease {
+                    return Err(format!(
+                        "`(c_abi ...)` is only valid in `(lease ...)`, not `(step {name})`"
+                    ));
+                }
+                if l.len() != 2 {
+                    return Err(format!("`(c_abi <ident>)` expects 1 argument in `{name}`"));
+                }
+                if c_abi.is_some() {
+                    return Err(format!("duplicate `(c_abi ...)` clause in `{name}`"));
+                }
+                let sym = l[1].as_atom()?.to_string();
+                crate::host_proc::validate_c_ident(&sym, "lease c_abi")?;
+                c_abi = Some(sym);
+            }
             other => return Err(format!("unknown step clause `{other}` in `{name}`")),
         }
+    }
+
+    let capture_epoch = capture_epoch.unwrap_or(false);
+    let require_epoch_match = require_epoch_match.unwrap_or(false);
+    if stale_to.is_some() && !require_epoch_match {
+        return Err(format!(
+            "step `{name}` specifies `(stale_to ...)` without `(require_epoch_match true)`"
+        ));
     }
 
     let kind = if is_lease {
@@ -1427,15 +1611,30 @@ fn parse_host_invariant(list: &[Sexp], proto: &HostProtocolDef) -> Result<HostIn
         return Err("expected `(invariant <name> (<pred> ...))`".to_string());
     }
     let name = list[1].as_atom()?.to_string();
+    crate::host_proc::validate_c_ident(&name, "invariant")?;
     let body = list[2].as_list()?;
     let kind = match body.first().ok_or("empty invariant body")?.as_atom()? {
-        "forbid_state_epoch_mismatch" => HostInvariantKind::ForbidStateEpochMismatch {
-            state_idx: proto.state_idx(body.get(1).ok_or("expected state")?.as_atom()?)?,
-        },
-        "forbid_access_in_state" => HostInvariantKind::ForbidAccessInState {
-            state_idx: proto.state_idx(body.get(1).ok_or("expected state")?.as_atom()?)?,
-            field: body.get(2).ok_or("expected field")?.as_atom()?.to_string(),
-        },
+        "forbid_state_epoch_mismatch" => {
+            if body.len() != 2 {
+                return Err(format!(
+                    "`(forbid_state_epoch_mismatch <State>)` expects 1 argument in invariant `{name}`"
+                ));
+            }
+            HostInvariantKind::ForbidStateEpochMismatch {
+                state_idx: proto.state_idx(body[1].as_atom()?)?,
+            }
+        }
+        "forbid_access_in_state" => {
+            if body.len() != 3 {
+                return Err(format!(
+                    "`(forbid_access_in_state <State> <field>)` expects 2 arguments in invariant `{name}`"
+                ));
+            }
+            HostInvariantKind::ForbidAccessInState {
+                state_idx: proto.state_idx(body[1].as_atom()?)?,
+                field: body[2].as_atom()?.to_string(),
+            }
+        }
         other => return Err(format!("unknown host invariant predicate `{other}`")),
     };
     Ok(HostInvariantDef { name, kind })
@@ -1532,6 +1731,14 @@ pub fn validate_host_spec_and_schedule(
         }
     }
 
+    let mut seen_ctxs = Vec::new();
+    for c in &spec.contexts {
+        if seen_ctxs.contains(&c.name) {
+            return Err(format!("duplicate context `{}` in host_spec", c.name));
+        }
+        seen_ctxs.push(c.name.clone());
+    }
+
     let mut seen_tables = Vec::new();
     if spec.has_primary_table() {
         seen_tables.push(spec.table.name.clone());
@@ -1600,14 +1807,6 @@ pub fn validate_host_spec_and_schedule(
                     so.target_table
                 )
             })?;
-            if let Some(sc) = sched {
-                if sc.table_name == so.target_table && sc.mode == HostLayoutMode::AoSoA8Interleaved {
-                    return Err(format!(
-                        "single_owner schedule `{}` supports `aos`, `soa`, or `(groups ...)` modes",
-                        sc.name
-                    ));
-                }
-            }
             Some(so_tbl)
         } else {
             if !so.passes.is_empty() {
@@ -1620,7 +1819,12 @@ pub fn validate_host_spec_and_schedule(
         };
 
         if let Some(so_tbl) = so_tbl_opt {
+            let mut seen_passes = Vec::new();
             for pass in &so.passes {
+                if seen_passes.contains(&pass.name) {
+                    return Err(format!("duplicate pass `{}` in single_owner", pass.name));
+                }
+                seen_passes.push(pass.name.clone());
                 let ctx = spec
                     .contexts
                     .iter()
@@ -1735,7 +1939,56 @@ pub fn validate_host_spec_and_schedule(
         return Err("concurrent `(protocol ...)` table requires fixed `(cap N)`, not `(cap dynamic)`".to_string());
     }
 
+    if proto.proof_slots.saturating_mul(proto.steps.len()) >= u16::MAX as usize {
+        return Err(format!(
+            "protocol `{}` has too many (step * proof_slots) actions for bv16 SMT encoding",
+            proto.name
+        ));
+    }
+    if let Some((bname, bctx)) = &proto.epoch_bump {
+        if !spec.contexts.iter().any(|c| c.name == *bctx) {
+            return Err(format!(
+                "epoch_bump `{bname}` references unknown context `{bctx}`"
+            ));
+        }
+    }
+    let mut seen_invs = Vec::new();
+    for inv in &proto.invariants {
+        if seen_invs.contains(&inv.name) {
+            return Err(format!("duplicate invariant `{}` in protocol `{}`", inv.name, proto.name));
+        }
+        seen_invs.push(inv.name.clone());
+        if let HostInvariantKind::ForbidAccessInState { field, .. } = &inv.kind {
+            if proto_tbl.find_field(field).is_none() {
+                return Err(format!(
+                    "invariant `{}` references unknown field `{field}` on table `{}`",
+                    inv.name, proto_tbl.name
+                ));
+            }
+        }
+    }
+    let mut seen_steps = Vec::new();
+    let mut seen_lease_abis: Vec<(String, HostScalarTy)> = Vec::new();
+    let so_pass_names_same_tbl: Vec<&str> = spec
+        .single_owner
+        .as_ref()
+        .filter(|so| so.has_target_table() && so.target_table == proto.target_table)
+        .map(|so| so.passes.iter().map(|p| p.name.as_str()).collect())
+        .unwrap_or_default();
     for step in &proto.steps {
+        if seen_steps.contains(&step.name) {
+            return Err(format!("duplicate step/lease `{}` in protocol `{}`", step.name, proto.name));
+        }
+        if so_pass_names_same_tbl.contains(&step.name.as_str()) {
+            return Err(format!(
+                "protocol step `{}` collides with single_owner pass `{}` on table `{}` (conflicting C11 view typedef)",
+                step.name, step.name, proto.target_table
+            ));
+        }
+        if proto.epoch_bump.as_ref().is_some_and(|(bn, _)| bn == &step.name) {
+            return Err(format!("step/lease `{}` collides with epoch_bump `{}`", step.name, step.name));
+        }
+        seen_steps.push(step.name.clone());
         let ctx = spec
             .contexts
             .iter()
@@ -1758,14 +2011,16 @@ pub fn validate_host_spec_and_schedule(
         }
 
         if let HostTransitionKind::Lease {
-            pin_buf, pin_len, ..
+            pin_buf,
+            pin_len,
+            c_abi,
         } = &step.kind
         {
             let bf = proto_tbl
                 .find_field(pin_buf)
                 .ok_or_else(|| format!("lease `{}` pins unknown field `{pin_buf}`", step.name))?;
-            let elem_bytes = match bf.ty {
-                HostFieldTy::Array { elem, .. } => elem.byte_size(),
+            let elem_ty = match bf.ty {
+                HostFieldTy::Array { elem, .. } => elem,
                 HostFieldTy::Scalar(_) => {
                     return Err(format!(
                         "lease `{}` pinned field `{pin_buf}` must be an array",
@@ -1782,15 +2037,15 @@ pub fn validate_host_spec_and_schedule(
                     step.name
                 ));
             }
-
-            if let Some(sc) = sched {
-                if sc.table_name == proto.target_table && sc.mode == HostLayoutMode::AoSoA8Interleaved {
-                    let interleaved_stride = elem_bytes * 8;
+            if let Some((_, prev_elem)) = seen_lease_abis.iter().find(|(nm, _)| nm == c_abi) {
+                if *prev_elem != elem_ty {
                     return Err(format!(
-                        "LayoutPinContiguityViolation: lease `{}` pins `{}` as contiguous C ABI slice (stride={}B), but schedule `{}` (mode aosoa8_interleaved) interleaves elements across 8 slots (stride={}B)",
-                        step.name, pin_buf, elem_bytes, sc.name, interleaved_stride
+                        "lease `{}` reuses c_abi `{c_abi}` with element type {:?} (conflicts with earlier {:?})",
+                        step.name, elem_ty, prev_elem
                     ));
                 }
+            } else {
+                seen_lease_abis.push((c_abi.clone(), elem_ty));
             }
         }
     }
@@ -1807,7 +2062,6 @@ fn canonical_partition_key(table: &HostTableDef, mode: &HostLayoutMode) -> Vec<V
             .iter()
             .map(|f| vec![f.name.clone()])
             .collect(),
-        HostLayoutMode::AoSoA8Interleaved => vec![vec!["__aosoa8__".to_string()]],
         HostLayoutMode::Groups(gs) => gs.iter().map(|g| g.fields.clone()).collect(),
     };
     for p in &mut parts {
@@ -1827,14 +2081,24 @@ pub fn synthesize_candidate_host_schedules(spec: &HostSpecModule) -> Vec<HostSch
     {
         return vec![HostScheduleDef::default_for_spec(spec)];
     }
-    let tname = &spec.table.name;
+    let tbl = spec
+        .protocol
+        .as_ref()
+        .and_then(|p| spec.find_table(&p.target_table))
+        .or_else(|| {
+            spec.single_owner
+                .as_ref()
+                .and_then(|so| spec.find_table(&so.target_table))
+        })
+        .unwrap_or(&spec.table);
+    let tname = &tbl.name;
     let prefix = &spec.name;
     let mut out: Vec<HostScheduleDef> = Vec::new();
     let mut seen_keys: Vec<Vec<Vec<String>>> = Vec::new();
 
     let mut push_unique = |cand: HostScheduleDef| {
         if validate_host_spec_and_schedule(spec, Some(&cand)).is_ok() {
-            let key = canonical_partition_key(&spec.table, &cand.mode);
+            let key = canonical_partition_key(tbl, &cand.mode);
             if !seen_keys.contains(&key) {
                 seen_keys.push(key);
                 out.push(cand);
@@ -1857,7 +2121,7 @@ pub fn synthesize_candidate_host_schedules(spec: &HostSpecModule) -> Vec<HostSch
 
     let mut hot_fields = Vec::new();
     let mut cold_fields = Vec::new();
-    for f in &spec.table.fields {
+    for f in &tbl.fields {
         if f.class == "cold" {
             cold_fields.push(f.name.clone());
         } else {
@@ -1903,11 +2167,20 @@ pub fn synthesize_candidate_host_schedules(spec: &HostSpecModule) -> Vec<HostSch
     }
 
     let mut sig_clusters: BTreeMap<(u64, u64, bool), Vec<String>> = BTreeMap::new();
-    for f in &spec.table.fields {
+    for f in &tbl.fields {
         let mut rmask = 0u64;
         let mut wmask = 0u64;
         let is_arr = matches!(f.ty, HostFieldTy::Array { .. });
-        if let Some(so) = &spec.single_owner {
+        let so_targets_spec = spec
+            .single_owner
+            .as_ref()
+            .is_some_and(|so| so.target_table == *tname);
+        let proto_targets_spec = spec
+            .protocol
+            .as_ref()
+            .is_some_and(|proto| proto.target_table == *tname);
+        if so_targets_spec {
+            let so = spec.single_owner.as_ref().unwrap();
             let mut bit = 0usize;
             for p in &so.passes {
                 if bit >= 63 {
@@ -1933,13 +2206,26 @@ pub fn synthesize_candidate_host_schedules(spec: &HostSpecModule) -> Vec<HostSch
                 }
                 bit += 1;
             }
-        } else if let Some(proto) = &spec.protocol {
+        }
+        if proto_targets_spec {
+            let proto = spec.protocol.as_ref().unwrap();
             for (si, st) in proto.steps.iter().enumerate().take(63) {
                 if st.reads.contains(&f.name) {
                     rmask |= 1u64 << si;
                 }
                 if st.writes.contains(&f.name) {
                     wmask |= 1u64 << si;
+                }
+                if let HostTransitionKind::Lease {
+                    pin_buf, pin_len, ..
+                } = &st.kind
+                {
+                    if pin_buf == &f.name {
+                        wmask |= 1u64 << si;
+                    }
+                    if pin_len == &f.name {
+                        rmask |= 1u64 << si;
+                    }
                 }
             }
         }
@@ -1950,7 +2236,7 @@ pub fn synthesize_candidate_host_schedules(spec: &HostSpecModule) -> Vec<HostSch
     }
 
     let mut ordered_clusters: Vec<Vec<String>> = Vec::new();
-    for f in &spec.table.fields {
+    for f in &tbl.fields {
         if ordered_clusters.iter().any(|c| c.contains(&f.name)) {
             continue;
         }
@@ -1981,7 +2267,7 @@ pub fn synthesize_candidate_host_schedules(spec: &HostSpecModule) -> Vec<HostSch
         proc_schedules: Vec::new(),
     });
 
-    if let Some(so) = &spec.single_owner {
+    if let Some(so) = spec.single_owner.as_ref().filter(|so| so.target_table == *tname) {
         let primary_reads: Option<(&str, &[String])> = if let Some(fp) = so.passes.first() {
             Some((fp.name.as_str(), fp.reads.as_slice()))
         } else {
@@ -1990,7 +2276,7 @@ pub fn synthesize_candidate_host_schedules(spec: &HostSpecModule) -> Vec<HostSch
                 .map(|fpr| (fpr.name.as_str(), fpr.reads.as_slice()))
         };
         if let Some((pname, pr_reads)) = primary_reads {
-            if pr_reads.len() >= 2 && pr_reads.len() < spec.table.fields.len() {
+            if pr_reads.len() >= 2 && pr_reads.len() < tbl.fields.len() {
                 let rset: Vec<String> = pr_reads.to_vec();
                 let mut fused_groups = vec![HostColumnGroup {
                     name: format!("g_{pname}_reads"),
@@ -2339,5 +2625,128 @@ mod tests {
         "#;
         let err = load_host_spec_sexp(bad_cap).expect_err("table_cap in stateless must error");
         assert!(err.contains("table_cap"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_shadowing_duplicate_frames_c11_keywords_and_zero_proof_slots() {
+        let shadow = r#"
+        (host_spec shadow_demo
+          (context rt (forbid alloc))
+          (single_owner
+            (proc p (ctx rt) (params (x u32)) (returns u32)
+              (let x u32 1)
+              (return x))))
+        "#;
+        assert!(load_host_spec_sexp(shadow).is_err(), "let shadowing param must be rejected");
+
+        let dup_read = r#"
+        (host_spec dup_read_demo
+          (table T (cap 8) (field x u32))
+          (context rt (forbid alloc))
+          (single_owner (target T)
+            (proc p (ctx rt) (read x x) (params (i u32)) (returns u32)
+              (requires { i < 8 })
+              (return { x[i] }))))
+        "#;
+        assert!(load_host_spec_sexp(dup_read).is_err(), "duplicate read must be rejected");
+
+        let c_kw = r#"
+        (host_spec kw_demo
+          (context rt (forbid alloc))
+          (single_owner
+            (proc p (ctx rt) (params (struct u32)) (returns u32)
+              (return struct))))
+        "#;
+        assert!(load_host_spec_sexp(c_kw).is_err(), "C11 keyword param must be rejected");
+
+        let zero_slots = r#"
+        (host_spec zero_slots_demo
+          (table Ring (cap 4) (field data u32))
+          (context rt (forbid alloc))
+          (protocol P (target Ring)
+            (proof_slots 0)
+            (states Free Busy)
+            (init Free)
+            (step take (ctx rt) (from Free) (to Busy) (write data))))
+        "#;
+        assert!(load_host_spec_sexp(zero_slots).is_err(), "proof_slots 0 must be rejected");
+
+        let stale_without_guard = r#"
+        (host_spec stale_no_guard
+          (table Ring (cap 4) (field data u32))
+          (context rt (forbid alloc))
+          (protocol P (target Ring)
+            (proof_slots 1)
+            (states Free Busy Stale)
+            (init Free)
+            (step take (ctx rt) (from Free) (to Busy) (stale_to Stale) (write data))))
+        "#;
+        assert!(
+            load_host_spec_sexp(stale_without_guard).is_err(),
+            "stale_to without require_epoch_match true must be rejected"
+        );
+    }
+
+    #[test]
+    fn round4_host_proto_validation_and_multi_table_synthesis() {
+        let dup_target = r#"
+        (host_spec dup_tgt
+          (table A (cap 4) (field x u32))
+          (table B (cap 4) (field y u32))
+          (context rt (forbid alloc))
+          (single_owner (target A) (target B)
+            (proc p (ctx rt) (returns u32) (return 0))))
+        "#;
+        assert!(load_host_spec_sexp(dup_target).is_err());
+
+        let extra_inv_tok = r#"
+        (host_spec bad_inv
+          (table Ring (cap 4) (field a u32) (field b u32))
+          (context rt (forbid alloc))
+          (protocol P (target Ring)
+            (proof_slots 1)
+            (states Free InFlight)
+            (init Free)
+            (step go (ctx rt) (from Free) (to InFlight) (write a))
+            (invariant no_race (forbid_access_in_state InFlight a b))))
+        "#;
+        assert!(load_host_spec_sexp(extra_inv_tok).is_err());
+
+        let pin_on_step = r#"
+        (host_spec bad_pin
+          (table Ring (cap 4) (field a u32))
+          (context rt (forbid alloc))
+          (protocol P (target Ring)
+            (proof_slots 1)
+            (states Free Busy)
+            (init Free)
+            (step go (ctx rt) (from Free) (to Busy) (pin a) (write a))))
+        "#;
+        assert!(load_host_spec_sexp(pin_on_step).is_err());
+
+        let huge_cap = r#"
+        (host_spec huge_cap
+          (table Ring (cap 5000000000) (field a u32))
+          (context rt (forbid alloc))
+          (single_owner (target Ring)
+            (proc p (ctx rt) (returns u32) (return 0))))
+        "#;
+        assert!(load_host_spec_sexp(huge_cap).is_err());
+
+        let multi_tbl = r#"
+        (host_spec multi_synth
+          (table Primary (cap 4) (field p0 u32))
+          (table Secondary (cap 8) (field s0 u32 (class hot)) (field s1 u32 (class cold)))
+          (context rt (forbid alloc))
+          (single_owner (target Secondary)
+            (proc touch (ctx rt) (read s0) (write s1) (params (i u32)) (returns u32)
+              (requires { i < 8 })
+              (set_col s1 i { s0[i] })
+              (return 0))))
+        "#;
+        let hs = load_host_spec_sexp(multi_tbl).expect("parse multi_synth");
+        let cands = synthesize_candidate_host_schedules(&hs);
+        assert!(!cands.is_empty());
+        assert!(cands.iter().all(|c| c.table_name == "Secondary"));
     }
 }

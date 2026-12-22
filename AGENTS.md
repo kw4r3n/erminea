@@ -22,7 +22,7 @@ Erminea は、前身の形式検証付きシステム言語・コンパイラ群
   - `host_proc` で扱うバイト列・バッファ処理は、**外部ホストから借用した有界スライス（`slice` / `mut_slice`）＋ 非再帰 DAG 手続き呼び出し ＋ 定数展開または帰納的不変条件付き `for` ループ**までに厳格に限定する。
   - **動的ヒープ文字列・可変長コレクション型、一般再帰・相互再帰（ネスト構造は明示深さ上限ループで走査する）、関数ポインタ／クロージャ／コールバック**は決定可能性とゼロ確保境界を破壊するため一切導入しない。
 - **ホスト層コード生成は「ゼロ依存 C11 単一ヘッダ ABI」を正準ターゲットとし、バックエンド追加を凍結する**:
-  - ホスト仕様（`host_spec`）の正準出力はフリースタンディング互換の **C11 単一ヘッダ（`emit-host-c`）** に固定する。C11 ABI があれば C++ / Rust / Zig / Python / WebAssembly（`clang --target=wasm32`）等あらゆる環境へゼロコピー FFI 展開できるため、**新規ホスト言語バックエンドの追加は凍結**し、既存の `emit-host-rust` / `emit-host-wasm` は互換維持のみに留めて TCB の肥大化を防ぐ。
+  - ホスト仕様（`host_spec`）の正準出力はフリースタンディング互換の **C11 単一ヘッダ（`emit-host-c`）** に固定し、ブラウザ／Wasm 向けのみ **`emit-host-wasm`** を併設する。C11 ABI があれば C++ / Rust / Zig / Python / WebAssembly（`clang --target=wasm32`）等あらゆる環境へゼロコピー FFI 展開できるため、**新規ホスト言語バックエンドの追加は凍結**して TCB の肥大化を防ぐ。
 - **外部 crates.io 依存・proc-macro を持ち込まない（高速クリーンビルド維持）**:
   - Rust ワークスペースは **100% 純 `std`（外部クレート依存ゼロ）** を維持し、`serde_derive`（`syn`/`quote`）や巨大バインディング（`ash` 等）の導入によるコンパイル時間の肥大化を防ぐ。
 - **`libMLIR` / `libLLVM` の C++ API を直接リンクしない**:
@@ -39,9 +39,9 @@ Erminea は、前身の形式検証付きシステム言語・コンパイラ群
 ## 3. クレート責務と依存境界
 
 - `erminea-spec`: 外部クレート・外部ツールチェーン・サブプロセス完全非依存。`Spec` / `HostSpec` AST・S 式および `{ ... }` Pratt パーサ・無損失フォーマッタ（`fmt`）・純 `std` RFC 8259 JSON パーサ／シリアライザ・高速参照実行・BFS 状態空間モデル検査を担う。
-- `erminea-ir`: `erminea-spec` のみ参照可。物理レイアウト束縛・正準 C11 単一ヘッダ生成（`action_codegen` / `host_proto_c` / `host_proc_c`）・線形 Typestate 検査・CPU Vector / WebAssembly `simd128` / GPU Vulkan SPIR-V テキスト `.mlir` 生成・2 段 Workgroup 共有 SRAM 並列縮約 WebGPU WGSL 生成を担う（`host_rust` は既存互換維持のみ）。
+- `erminea-ir`: `erminea-spec` のみ参照可。物理レイアウト束縛・正準 C11 単一ヘッダ生成（`action_codegen` / `host_proto_c` / `host_proc_c` / `host_c_common`）・線形 Typestate 検査・CPU Vector / WebAssembly `simd128` / GPU Vulkan SPIR-V テキスト `.mlir` 生成・2 段 Workgroup 共有 SRAM 並列縮約 WebGPU WGSL 生成を担う。
 - `erminea-judge`: `erminea-spec` と `erminea-ir` を受け取り、`Bitwuzla`（SMT-LIB2 `QF_BV` / `QF_ABV` / `QF_ABVFP`）・仕様欠陥プローブ（`probe`）・純 `std` 実機 CPU (`dlopen` + `perf_event_open`) / GPU (`libvulkan.so.1` `DEVICE_LOCAL` VRAM) 差動ランナー・Roofline 計測・2 段階実機オートチューナ（`autotune` / `autotune-host`）を統合する。
-- `erminea-cli` & `host/c`: `.rmeta` パイプライン分割された CLI エントリポイント（`lib.rs` + 3 行 `main.rs`）、ゼロ依存 JSON-RPC 2.0 MCP サーバー（`mcp.rs`）、プロジェクト雛形生成（`init_proj.rs`）、マルチ環境ゼロコピー配布バンドル（`erminea emit-bundle` / `host/c/erminea_rt.h`）、およびコンパイラ TCB から分離された C11 境界補助ヘッダ（`host/c/erminea_glue.h`：`erminea_u8_slice` / `erminea_u32_slice_len` / `erminea_u32_mut_cap` と生成 `<spec>_req_<proc>` 事前条件述語の橋渡し）を担う。
+- `erminea-cli` & `host/c`: `.rmeta` パイプライン分割された CLI エントリポイント（`lib.rs` + 3 行 `main.rs`）、ゼロ依存 JSON-RPC 2.0 MCP サーバー（`mcp.rs`）、プロジェクト雛形生成（`init_proj.rs`）、およびマルチ環境ゼロコピー配布バンドル（`erminea emit-bundle` / `host/c/erminea_rt.h`）を担う。C11 境界の `size_t -> uint32_t` 補助（`erminea_u32_slice_len` / `erminea_u32_mut_cap`）と `<spec>_req_<proc>` 事前条件述語は単一ヘッダ完結のため `host_proc_c` が生成ヘッダ内へ直接埋め込む。
 
 ## 4. 境界外要求に対する設計パターン（コンパイラ TCB を太らせない定石）
 

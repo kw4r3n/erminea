@@ -18,13 +18,13 @@ pub use action_smt::{prove_spec_actions_smt, prove_spec_actions_smt_with_lock, A
 pub use host_proto_smt::{prove_host_protocol_smt, HostObligationResult, HostProofReport};
 pub use probe::{probe_host_spec_smt, probe_spec_module_smt, ProbeItemReport, ProbeReport};
 pub use autotune::{
-    autotune_spec, check_multi_row_equivalence, check_kernel_columns_and_reduce_equivalence, check_multi_row_equivalence_for_op,
+    autotune_spec, check_kernel_columns_and_reduce_equivalence, check_multi_row_equivalence_for_op,
+    factor_2d_grid_capacity, fold_gpu_output_words, init_gpu_output_words,
     sweep_capacities_spec, AutotuneReport, AutotuneTargetFilter, AutotuneWinnerSummary,
     CapacityScalingPoint, CapacityScalingReport, EvaluatedCandidate, SmtPrunedMode,
 };
 pub use cpu_runner::{
-    run_cpu_step_so, run_dynamic_cpu_kernel_so, run_dynamic_cpu_words_kernel_so, CpuPerfMetrics,
-    StridedMemRef1D,
+    run_dynamic_cpu_words_kernel_so, CpuPerfMetrics, StridedMemRef1D,
 };
 pub use gpu_runner::{
     probe_vulkan_device, GpuPerfMetrics, VulkanComputeRunner, VulkanDeviceProbe,
@@ -112,21 +112,6 @@ pub struct RooflineDiagnosis {
     pub hint: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct EquivalenceVerdict {
-    pub passed: bool,
-    pub smt_tile_status: String,
-    pub diff_cases_tested: usize,
-    pub max_observed_abs_err: f64,
-    pub counterexample: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct JudgeReport {
-    pub equivalence: EquivalenceVerdict,
-    pub roofline: Option<RooflineDiagnosis>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmtSolverProbe {
     pub bitwuzla_path: Option<String>,
@@ -177,19 +162,6 @@ erminea_spec::impl_struct_to_json!(RooflineDiagnosis {
     bandwidth_roof_pct,
     bottleneck,
     hint,
-});
-
-erminea_spec::impl_struct_to_json!(EquivalenceVerdict {
-    passed,
-    smt_tile_status,
-    diff_cases_tested,
-    max_observed_abs_err,
-    counterexample,
-});
-
-erminea_spec::impl_struct_to_json!(JudgeReport {
-    equivalence,
-    roofline,
 });
 
 erminea_spec::impl_struct_to_json!(SmtSolverProbe {
@@ -266,6 +238,29 @@ fn solver_candidates(env_key: &str, bin_name: &str) -> Vec<PathBuf> {
 }
 
 fn find_solver(env_key: &str, bin_name: &str) -> Option<(PathBuf, String)> {
+    type SolverCacheKey = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    type SolverCache = std::sync::Mutex<std::collections::HashMap<SolverCacheKey, Option<(PathBuf, String)>>>;
+    static SOLVER_CACHE: std::sync::OnceLock<SolverCache> = std::sync::OnceLock::new();
+    let key: SolverCacheKey = (
+        env_key.to_string(),
+        bin_name.to_string(),
+        env::var(env_key).ok(),
+        env::var("PATH").ok(),
+        env::var("HOME").ok(),
+        env::var("ERMINEA_CACHE_DIR").ok(),
+    );
+    let cache = SOLVER_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cached.clone();
+    }
+    let mut found = None;
     for cand in solver_candidates(env_key, bin_name) {
         if !cand.is_file() {
             continue;
@@ -279,11 +274,16 @@ fn find_solver(env_key: &str, bin_name: &str) -> Option<(PathBuf, String)> {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                return Some((cand, line));
+                found = Some((cand, line));
+                break;
             }
         }
     }
-    None
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, found.clone());
+    found
 }
 
 /// Probes `bitwuzla` (primary `QF_BVFP` solver) and `z3` (fallback).
@@ -319,50 +319,63 @@ enum CachedSmtTag {
 
 type SmtCacheMap = std::collections::HashMap<(u64, u64, usize), CachedSmtTag>;
 
-fn global_smt_cache() -> &'static std::sync::Mutex<SmtCacheMap> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<SmtCacheMap>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut map = SmtCacheMap::new();
-        let cache_file = resolve_erminea_cache_dir().join("smt_proof_cache.tsv");
-        if let Ok(txt) = fs::read_to_string(&cache_file) {
-            for line in txt.lines() {
-                let mut it = line.split_whitespace();
-                if let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) {
-                    if let (Ok(h1), Ok(h2), Ok(ln)) = (
-                        u64::from_str_radix(a, 16),
-                        u64::from_str_radix(b, 16),
-                        c.parse::<usize>(),
-                    ) {
-                        let tag = match it.next() {
-                            Some("S") => CachedSmtTag::Sat,
-                            _ => CachedSmtTag::Unsat,
-                        };
-                        map.insert((h1, h2, ln), tag);
-                    }
-                }
+fn load_smt_cache_from_dir(dir: &std::path::Path) -> SmtCacheMap {
+    let mut map = SmtCacheMap::new();
+    let cache_file = dir.join("smt_proof_cache.tsv");
+    if let Ok(txt) = fs::read_to_string(&cache_file) {
+        for line in txt.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(a), Some(b), Some(c), Some(tag_s), None) =
+                (it.next(), it.next(), it.next(), it.next(), it.next())
+            else {
+                continue;
+            };
+            if let (Ok(h1), Ok(h2), Ok(ln)) = (
+                u64::from_str_radix(a, 16),
+                u64::from_str_radix(b, 16),
+                c.parse::<usize>(),
+            ) {
+                let tag = match tag_s {
+                    "U" => CachedSmtTag::Unsat,
+                    "S" => CachedSmtTag::Sat,
+                    _ => continue,
+                };
+                map.insert((h1, h2, ln), tag);
             }
         }
-        std::sync::Mutex::new(map)
-    })
+    }
+    map
+}
+
+fn global_smt_caches(
+) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, SmtCacheMap>> {
+    static CACHES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, SmtCacheMap>>,
+    > = std::sync::OnceLock::new();
+    CACHES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 fn record_smt_cache_entry(key: (u64, u64, usize), tag: CachedSmtTag) {
-    let mut guard = global_smt_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.insert(key, tag) != Some(tag) {
-        let dir = resolve_erminea_cache_dir();
-        if fs::create_dir_all(&dir).is_ok() {
-            use std::io::Write as _;
-            let tag_ch = match tag {
-                CachedSmtTag::Unsat => 'U',
-                CachedSmtTag::Sat => 'S',
-            };
-            if let Ok(mut f) = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("smt_proof_cache.tsv"))
-            {
-                let _ = writeln!(f, "{:016x} {:016x} {} {}", key.0, key.1, key.2, tag_ch);
-            }
+    let dir = resolve_erminea_cache_dir();
+    let mut caches = global_smt_caches()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let map = caches
+        .entry(dir.clone())
+        .or_insert_with_key(|d| load_smt_cache_from_dir(d));
+    if map.insert(key, tag) != Some(tag) && fs::create_dir_all(&dir).is_ok() {
+        use std::io::Write as _;
+        let tag_ch = match tag {
+            CachedSmtTag::Unsat => 'U',
+            CachedSmtTag::Sat => 'S',
+        };
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("smt_proof_cache.tsv"))
+        {
+            let line = format!("{:016x} {:016x} {} {}\n", key.0, key.1, key.2, tag_ch);
+            let _ = f.write_all(line.as_bytes());
         }
     }
 }
@@ -374,6 +387,15 @@ fn query_requests_model(smt2_query: &str) -> bool {
 /// Checks satisfiability without needing a model, using the persistent 128-bit cache for both
 /// `unsat` (`U`) and `sat` (`S`) outcomes.
 pub fn check_smtlib2_satisfiable(smt2_query: &str) -> SmtProofOutcome {
+    run_smtlib2_impl(smt2_query, true)
+}
+
+/// Executes an SMT-LIB2 query with persistent 128-bit content-hash `unsat` caching and configurable budget.
+pub fn run_smtlib2_query(smt2_query: &str) -> SmtProofOutcome {
+    run_smtlib2_impl(smt2_query, !query_requests_model(smt2_query))
+}
+
+fn run_smtlib2_impl(smt2_query: &str, cache_sat: bool) -> SmtProofOutcome {
     let (solver_name, solver_bin, solver_ver, is_bw) =
         if let Some((p, ver)) = find_solver("ERMINEA_BITWUZLA", "bitwuzla") {
             ("bitwuzla".to_string(), p, ver, true)
@@ -386,25 +408,31 @@ pub fn check_smtlib2_satisfiable(smt2_query: &str) -> SmtProofOutcome {
     let cache_enabled = env::var("ERMINEA_NO_CACHE").ok().as_deref() != Some("1");
     let solver_tag = format!("{solver_name}:{solver_ver}");
     let cache_key = smt_content_hash_128(&solver_tag, smt2_query);
-    if cache_enabled && !query_requests_model(smt2_query) {
-        let hit = global_smt_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&cache_key)
-            .copied();
+    if cache_enabled {
+        let cache_dir = resolve_erminea_cache_dir();
+        let hit = {
+            let mut caches = global_smt_caches()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            caches
+                .entry(cache_dir)
+                .or_insert_with_key(|d| load_smt_cache_from_dir(d))
+                .get(&cache_key)
+                .copied()
+        };
         match hit {
             Some(CachedSmtTag::Unsat) => {
                 return SmtProofOutcome::UnsatProved {
                     solver: solver_name,
                 };
             }
-            Some(CachedSmtTag::Sat) => {
+            Some(CachedSmtTag::Sat) if cache_sat && !query_requests_model(smt2_query) => {
                 return SmtProofOutcome::SatCounterexample {
                     solver: solver_name,
                     model: String::new(),
                 };
             }
-            None => {}
+            _ => {}
         }
     }
 
@@ -414,44 +442,7 @@ pub fn check_smtlib2_satisfiable(smt2_query: &str) -> SmtProofOutcome {
         is_bw,
         cache_enabled,
         cache_key,
-        true,
-        smt2_query,
-    )
-}
-
-/// Executes an SMT-LIB2 query with persistent 128-bit content-hash `unsat` caching and configurable budget.
-pub fn run_smtlib2_query(smt2_query: &str) -> SmtProofOutcome {
-    let (solver_name, solver_bin, solver_ver, is_bw) =
-        if let Some((p, ver)) = find_solver("ERMINEA_BITWUZLA", "bitwuzla") {
-            ("bitwuzla".to_string(), p, ver, true)
-        } else if let Some((p, ver)) = find_solver("ERMINEA_Z3", "z3") {
-            ("z3".to_string(), p, ver, false)
-        } else {
-            return SmtProofOutcome::SolverUnavailable;
-        };
-
-    let cache_enabled = env::var("ERMINEA_NO_CACHE").ok().as_deref() != Some("1");
-    let solver_tag = format!("{solver_name}:{solver_ver}");
-    let cache_key = smt_content_hash_128(&solver_tag, smt2_query);
-    if cache_enabled
-        && global_smt_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&cache_key)
-            == Some(&CachedSmtTag::Unsat)
-    {
-        return SmtProofOutcome::UnsatProved {
-            solver: solver_name,
-        };
-    }
-
-    run_smtlib2_uncached(
-        solver_name,
-        solver_bin,
-        is_bw,
-        cache_enabled,
-        cache_key,
-        !query_requests_model(smt2_query),
+        cache_sat,
         smt2_query,
     )
 }
@@ -515,12 +506,14 @@ fn run_smtlib2_uncached(
     }
 
     let mut cmd = Command::new(&solver_bin);
+    let tmo = env::var("ERMINEA_SMT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(5000);
     if is_bw {
-        let tmo = env::var("ERMINEA_SMT_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(5000);
         cmd.arg(format!("--time-limit={tmo}"));
+    } else {
+        cmd.arg(format!("-t:{tmo}"));
     }
     let output = cmd.arg(tmp_path).output();
 
@@ -609,129 +602,45 @@ pub fn diagnose_roofline(
     }
 }
 
-/// Builds an SMT-LIB2 `QF_BVFP` query for `Bitwuzla` checking that two IEEE-754 `Float32`
-/// expressions agree within `max_abs_err` over `[lo, hi]`.
-pub fn build_smtlib2_f32_equiv_query(
-    var_name: &str,
-    lo: f32,
-    hi: f32,
-    spec_fp_expr: &str,
-    impl_fp_expr: &str,
-    max_abs_err: f32,
-) -> String {
-    let lo_bits = lo.to_bits();
-    let hi_bits = hi.to_bits();
-    let tol_bits = max_abs_err.to_bits();
-    format!(
-        r#"(set-option :produce-models true)
-(set-logic QF_BVFP)
-(declare-const {var_name} Float32)
-(define-fun fp_from_u32 ((b (_ BitVec 32))) Float32 ((_ to_fp 8 24) b))
-(assert (not (fp.isNaN {var_name})))
-(assert (fp.geq {var_name} (fp_from_u32 #x{lo_bits:08x})))
-(assert (fp.leq {var_name} (fp_from_u32 #x{hi_bits:08x})))
-(define-fun spec_val () Float32 {spec_fp_expr})
-(define-fun impl_val () Float32 {impl_fp_expr})
-(define-fun diff_val () Float32 (fp.abs (fp.sub RNE spec_val impl_val)))
-(assert (or (fp.isNaN impl_val) (fp.isInfinite impl_val) (fp.gt diff_val (fp_from_u32 #x{tol_bits:08x}))))
-(check-sat)
-(get-model)
-"#
-    )
-}
-
-/// Runs boundary-heavy differential verification between a pure `Spec` slice function and
-/// a candidate SIMD/tiled implementation.
-pub fn verify_slice_kernel_differential<FSpec, FImpl>(
-    policy: EquivalencePolicy,
-    spec_fn: FSpec,
-    impl_fn: FImpl,
-) -> EquivalenceVerdict
-where
-    FSpec: Fn(&[f32]) -> f32,
-    FImpl: Fn(&[f32]) -> f32,
-{
-    let probe_lengths = [
-        0usize, 1, 2, 3, 7, 8, 15, 16, 17, 19, 31, 32, 33, 63, 64, 65, 255, 256,
-    ];
-    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut max_err = 0.0f64;
-    let mut tested = 0usize;
-
-    for &len in &probe_lengths {
-        for trial in 0..8 {
-            let mut input = Vec::with_capacity(len);
-            for idx in 0..len {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let unit = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
-                let val = if trial == 0 {
-                    (idx as f32 + 1.0) * 0.125
-                } else {
-                    unit * 2.0 - 1.0
-                };
-                input.push(val);
-            }
-
-            let expected = spec_fn(&input);
-            let actual = impl_fn(&input);
-            tested += 1;
-
-            let err = ((expected as f64) - (actual as f64)).abs();
-            if err > max_err {
-                max_err = err;
-            }
-
-            let ok = match policy {
-                EquivalencePolicy::ExactBits => expected.to_bits() == actual.to_bits(),
-                EquivalencePolicy::MaxUlp {
-                    max_ulp,
-                    forbid_nan_inf,
-                } => {
-                    if forbid_nan_inf && (!actual.is_finite()) {
-                        false
-                    } else {
-                        let ulp_diff = expected.to_bits().abs_diff(actual.to_bits());
-                        (expected == 0.0 && actual == 0.0) || ulp_diff <= max_ulp
-                    }
-                }
-                EquivalencePolicy::MaxAbsErr {
-                    max_abs_err,
-                    forbid_nan_inf,
-                } => (!forbid_nan_inf || actual.is_finite()) && err <= max_abs_err,
-            };
-
-            if !ok {
-                return EquivalenceVerdict {
-                    passed: false,
-                    smt_tile_status: "skipped_after_diff_failure".to_string(),
-                    diff_cases_tested: tested,
-                    max_observed_abs_err: max_err,
-                    counterexample: Some(format!(
-                        "mismatch at len={len} (trial={trial}): spec={expected:?}, impl={actual:?}, abs_err={err:.3e}"
-                    )),
-                };
-            }
+pub fn f32_ulp_diff(a: f32, b: f32) -> Option<u32> {
+    if a.is_nan() && b.is_nan() {
+        return Some(0);
+    }
+    if a.is_nan() || b.is_nan() {
+        return None;
+    }
+    if a.is_infinite() || b.is_infinite() {
+        return if a == b { Some(0) } else { None };
+    }
+    if a == 0.0 && b == 0.0 {
+        return Some(0);
+    }
+    fn ordered(bits: u32) -> i32 {
+        if (bits & 0x8000_0000) != 0 {
+            (0x8000_0000u32.wrapping_sub(bits)) as i32
+        } else {
+            bits as i32
         }
     }
-
-    EquivalenceVerdict {
-        passed: true,
-        smt_tile_status: "ready".to_string(),
-        diff_cases_tested: tested,
-        max_observed_abs_err: max_err,
-        counterexample: None,
-    }
+    Some(ordered(a.to_bits()).abs_diff(ordered(b.to_bits())))
 }
+
+pub use autotune::max_slice_abs_diff;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn smtlib2_query_enables_produce_models_before_set_logic() {
-        let q = build_smtlib2_f32_equiv_query("x", 0.0, 1.0, "x", "x", 1e-5);
-        assert!(q.starts_with("(set-option :produce-models true)\n(set-logic QF_BVFP)"));
+    fn f32_ulp_diff_handles_signed_zero_infinities_and_crosses_zero_continuously() {
+        assert_eq!(f32_ulp_diff(-0.0, 0.0), Some(0));
+        let neg_min = -f32::from_bits(1);
+        let pos_min = f32::from_bits(1);
+        assert_eq!(f32_ulp_diff(neg_min, pos_min), Some(2));
+        assert_eq!(f32_ulp_diff(f32::NAN, 1.0), None);
+        assert_eq!(f32_ulp_diff(f32::MAX, f32::INFINITY), None);
+        assert_eq!(f32_ulp_diff(f32::NEG_INFINITY, f32::MIN), None);
+        assert_eq!(f32_ulp_diff(f32::INFINITY, f32::INFINITY), Some(0));
+        assert_eq!(f32_ulp_diff(f32::INFINITY, f32::NEG_INFINITY), None);
     }
 }

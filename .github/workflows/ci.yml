@@ -8,7 +8,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  BITWUZLA_VERSION: "0.8.2"
+  BITWUZLA_VERSION: "0.11.1"
 
 jobs:
   test:
@@ -47,11 +47,10 @@ jobs:
         if: steps.bitwuzla-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p ~/.local/bin /tmp/bw
-          curl -fsSL "https://github.com/bitwuzla/bitwuzla/releases/download/${BITWUZLA_VERSION}/bitwuzla-linux-x86_64-static.tar.xz" -o /tmp/bw/bw.tar.xz
-          tar -xf /tmp/bw/bw.tar.xz -C /tmp/bw
-          BW_BIN=$(find /tmp/bw -type f -name bitwuzla | head -n 1)
-          test -n "$BW_BIN"
-          install -m 0755 "$BW_BIN" ~/.local/bin/bitwuzla
+          curl -fsSL "https://github.com/bitwuzla/bitwuzla/releases/download/${BITWUZLA_VERSION}/Bitwuzla-Linux-x86_64-static.zip" -o /tmp/bw/bw.zip
+          echo "d826fd0ea337f30f988657b44ce3e4867fc81f093f54c8b92178093fad3b4cbb  /tmp/bw/bw.zip" | sha256sum -c -
+          unzip -q /tmp/bw/bw.zip -d /tmp/bw
+          install -m 0755 /tmp/bw/Bitwuzla-Linux-x86_64-static/bin/bitwuzla ~/.local/bin/bitwuzla
           rm -rf /tmp/bw
 
       - name: Add Bitwuzla to PATH and verify toolchain
@@ -60,5 +59,5 @@ jobs:
           ~/.local/bin/bitwuzla --version
           clang --version
 
-      - name: Run workspace test suite (including UBSan/TSan/rustc/wasm/mcp/probe/fmt)
+      - name: Run workspace test suite (including UBSan/TSan/wasm/mcp/probe/fmt)
         run: cargo test --workspace

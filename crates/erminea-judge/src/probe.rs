@@ -5,9 +5,7 @@
 //! 2. **Under-constrained postconditions** (two distinct return values satisfying `ensures`; advisory)
 //! 3. **Missing `ensures`, dead return paths, and tautological action guards** (advisory)
 
-use crate::action_smt::{
-    bv_hex, col_range_pred, range_pred_smt, smt_sort, SmtTranslateCtx,
-};
+use crate::action_smt::{emit_action_pre_decls, SmtTranslateCtx};
 use crate::host_proc_smt::build_proc_probe_vc;
 use crate::host_proto_smt::probe_protocol_steps_smt;
 use crate::{check_smtlib2_satisfiable, run_smtlib2_query, SmtProofOutcome};
@@ -178,6 +176,7 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
 
             // 3. Return-path reachability check.
             let mut dead_returns = 0usize;
+            let mut error_returns = 0usize;
             let total_returns = pvc.return_path_queries.len();
             for (rlabel, rq) in &pvc.return_path_queries {
                 match check_smtlib2_satisfiable(rq) {
@@ -195,11 +194,21 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
                     SmtProofOutcome::SolverUnavailable => {
                         return Err("SMT solver (bitwuzla/z3) unavailable".to_string());
                     }
-                    SmtProofOutcome::SatCounterexample { .. }
-                    | SmtProofOutcome::SolverError { .. } => {}
+                    SmtProofOutcome::SolverError { solver, detail } => {
+                        error_returns += 1;
+                        advisory_count += 1;
+                        items.push(ProbeItemReport {
+                            name: format!("{proc_name}::{rlabel}"),
+                            kind: "proc_return_path".to_string(),
+                            status: "probe_error".to_string(),
+                            witness: None,
+                            detail: format!("solver `{solver}` error checking `{rlabel}`: {detail}"),
+                        });
+                    }
+                    SmtProofOutcome::SatCounterexample { .. } => {}
                 }
             }
-            if total_returns > 0 && dead_returns == 0 {
+            if total_returns > 0 && dead_returns == 0 && error_returns == 0 {
                 items.push(ProbeItemReport {
                     name: proc_name,
                     kind: "proc_return_path".to_string(),
@@ -290,77 +299,38 @@ pub fn probe_spec_module_smt(spec: &SpecModule) -> Result<ProbeReport, String> {
         let mut pre_invs = Vec::with_capacity(invs.len());
         for inv in &invs {
             let mut ctx = SmtTranslateCtx::new(tbl, &spec.states, &[], true, &mut select_sites);
-            pre_invs.push(ctx.translate(&inv.expr, Some(ScalarType::Bool)).0);
+            let inv_s = ctx.translate(&inv.expr, Some(ScalarType::Bool)).0;
+            pre_invs.push(inv_s);
+            for (_, bexpr) in ctx.read_bounds {
+                pre_invs.push(bexpr);
+            }
         }
 
         let mut req_smts = Vec::with_capacity(act.requires.len());
         for req in &act.requires {
             let mut ctx =
                 SmtTranslateCtx::new(tbl, &spec.states, &act.params, true, &mut select_sites);
-            req_smts.push(ctx.translate(req, Some(ScalarType::Bool)).0);
+            let rs = ctx.translate(req, Some(ScalarType::Bool)).0;
+            for (_, bexpr) in ctx.read_bounds {
+                req_smts.push(bexpr);
+            }
+            req_smts.push(rs);
         }
         // Snapshot pre-state select sites strictly before any post-state expressions could be translated.
         let pre_select_sites = select_sites;
 
-        let cap_upper = match act.verify_tier {
-            ActionVerifyTier::Bounded(max_n) => bv_hex(max_n),
-            _ => "#x40000000".to_string(),
-        };
-
         let build_pre_query = |extra_assert: &str| -> String {
             let mut q = String::new();
-            let _ = writeln!(q, "(set-option :produce-models true)");
-            let _ = writeln!(q, "(set-logic QF_ABVFP)");
-            let _ = writeln!(
-                q,
-                "(define-fun fp_from_u32 ((b (_ BitVec 32))) Float32 ((_ to_fp 8 24) b))"
+            let get_vals = emit_action_pre_decls(
+                &mut q,
+                tbl,
+                &spec.states,
+                &act.params,
+                act.verify_tier,
+                &pre_select_sites,
+                &pre_invs,
+                true,
             );
-            let _ = writeln!(q, "(declare-const capacity (_ BitVec 32))");
-            let _ = writeln!(q, "(declare-const k (_ BitVec 32))");
-            let _ = writeln!(q, "(assert (bvugt capacity #x00000000))");
-            let _ = writeln!(q, "(assert (bvule capacity {cap_upper}))");
-            let _ = writeln!(q, "(assert (bvult k capacity))");
-
-            let mut get_vals = vec!["capacity".to_string(), "k".to_string()];
-            for p in &act.params {
-                let pname = format!("param_{}", p.name);
-                let _ = writeln!(q, "(declare-const {pname} {})", smt_sort(p.ty));
-                if let Some(rp) = range_pred_smt(&pname, p.ty, p.range, p.int_range) {
-                    let _ = writeln!(q, "(assert {rp})");
-                }
-                get_vals.push(pname);
-            }
-            for st in &spec.states {
-                let oname = format!("state_{}_old", st.name);
-                let _ = writeln!(q, "(declare-const {oname} {})", smt_sort(st.ty));
-                if let Some(rp) = range_pred_smt(&oname, st.ty, st.range, st.int_range) {
-                    let _ = writeln!(q, "(assert {rp})");
-                }
-                get_vals.push(oname);
-            }
-            for col in tbl.columns.iter().filter(|c| c.ty.is_hot_32bit()) {
-                let _ = writeln!(
-                    q,
-                    "(declare-const col_{}_old (Array (_ BitVec 32) {}))",
-                    col.name,
-                    smt_sort(col.ty)
-                );
-                let sel_k = format!("(select col_{}_old k)", col.name);
-                if let Some(rp) = col_range_pred(col, &sel_k) {
-                    let _ = writeln!(q, "(assert {rp})");
-                }
-            }
-            for (cname, idx_s) in &pre_select_sites {
-                if let Some(col) = tbl.find_column(cname) {
-                    let sel = format!("(select col_{cname}_old {idx_s})");
-                    if let Some(rp) = col_range_pred(col, &sel) {
-                        let _ = writeln!(q, "(assert {rp})");
-                    }
-                }
-            }
-            for pinv in &pre_invs {
-                let _ = writeln!(q, "(assert {pinv})");
-            }
             let _ = writeln!(q, "{extra_assert}");
             let _ = writeln!(q, "(check-sat)");
             let _ = writeln!(q, "(get-value ({}))", get_vals.join(" "));

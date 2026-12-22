@@ -78,13 +78,23 @@ fn coerce_smt_scalar(expr_smt: String, from: ScalarType, to: ScalarType) -> Stri
         (ScalarType::U32, ScalarType::I32) | (ScalarType::I32, ScalarType::U32) => expr_smt,
         (ScalarType::U32, ScalarType::F32) => format!("((_ to_fp_unsigned 8 24) RNE {expr_smt})"),
         (ScalarType::I32, ScalarType::F32) => format!("((_ to_fp 8 24) RNE {expr_smt})"),
-        (ScalarType::F32, ScalarType::U32) => format!("((_ fp.to_ubv 32) RTZ {expr_smt})"),
-        (ScalarType::F32, ScalarType::I32) => format!("((_ fp.to_sbv 32) RTZ {expr_smt})"),
+        (ScalarType::F32, ScalarType::U32) => format!(
+            "(ite (or (fp.isNaN {expr_smt}) (fp.leq {expr_smt} ((_ to_fp 8 24) #x00000000))) #x00000000 (ite (fp.geq {expr_smt} ((_ to_fp 8 24) #x4f800000)) #xffffffff ((_ fp.to_ubv 32) RTZ {expr_smt})))"
+        ),
+        (ScalarType::F32, ScalarType::I32) => format!(
+            "(ite (fp.isNaN {expr_smt}) #x00000000 (ite (fp.leq {expr_smt} ((_ to_fp 8 24) #xcf000000)) #x80000000 (ite (fp.geq {expr_smt} ((_ to_fp 8 24) #x4f000000)) #x7fffffff ((_ fp.to_sbv 32) RTZ {expr_smt}))))"
+        ),
         (ScalarType::Bool, ScalarType::U32 | ScalarType::I32) => {
             format!("(ite {expr_smt} #x00000001 #x00000000)")
         }
         (ScalarType::U32 | ScalarType::I32, ScalarType::Bool) => {
             format!("(not (= {expr_smt} #x00000000))")
+        }
+        (ScalarType::Bool, ScalarType::F32) => format!(
+            "(ite {expr_smt} ((_ to_fp 8 24) #x3f800000) ((_ to_fp 8 24) #x00000000))"
+        ),
+        (ScalarType::F32, ScalarType::Bool) => {
+            format!("(not (or (fp.isZero {expr_smt}) (fp.isNaN {expr_smt})))")
         }
         _ => expr_smt,
     }
@@ -96,6 +106,8 @@ pub(crate) struct SmtTranslateCtx<'a> {
     pub(crate) params: &'a [ActionParam],
     pub(crate) use_old: bool,
     pub(crate) select_sites: &'a mut Vec<(String, String)>,
+    pub(crate) read_bounds: Vec<(String, String)>,
+    pub(crate) guard: String,
     pub(crate) locals: Vec<(String, String, ScalarType, String)>,
     pub(crate) let_seq: usize,
 }
@@ -114,6 +126,8 @@ impl<'a> SmtTranslateCtx<'a> {
             params,
             use_old,
             select_sites,
+            read_bounds: Vec::new(),
+            guard: "true".to_string(),
             locals: Vec::new(),
             let_seq: 0,
         }
@@ -128,77 +142,49 @@ impl<'a> SmtTranslateCtx<'a> {
         expr: &ActionExpr,
         extra: &[(String, ScalarType)],
     ) -> Option<ScalarType> {
-        match expr {
-            ActionExpr::Var(v) => {
-                if let Some((_, ty)) = extra.iter().rev().find(|(n, _)| n == v) {
-                    Some(*ty)
-                } else if let Some((_, _, ty, _)) = self.locals.iter().rev().find(|(n, _, _, _)| n == v) {
-                    Some(*ty)
-                } else if v == "capacity" || v == "k" {
-                    Some(ScalarType::U32)
-                } else if let Some(p) = self.params.iter().find(|p| p.name == *v) {
-                    Some(p.ty)
-                } else {
-                    self.states.iter().find(|s| s.name == *v).map(|s| s.ty)
-                }
-            }
-            ActionExpr::LitBool(_)
-            | ActionExpr::Cmp(_, _, _)
-            | ActionExpr::Logic(_, _, _)
-            | ActionExpr::Implies(_, _)
-            | ActionExpr::Not(_) => Some(ScalarType::Bool),
-            ActionExpr::LitF32(_) | ActionExpr::ToF32(_) => Some(ScalarType::F32),
-            ActionExpr::ToI32(_) => Some(ScalarType::I32),
-            ActionExpr::ToU32(_) => Some(ScalarType::U32),
-            ActionExpr::LitInt(_) => None,
-            ActionExpr::At { col, .. } => self.table.find_column(col).map(|c| c.ty),
-            ActionExpr::Old(inner) => self.infer_ty_scoped(inner, extra),
-            ActionExpr::Neg(a) | ActionExpr::Abs(a) | ActionExpr::BitNot(a) => {
-                self.infer_ty_scoped(a, extra)
-            }
-            ActionExpr::Add(a, b)
-            | ActionExpr::Sub(a, b)
-            | ActionExpr::Mul(a, b)
-            | ActionExpr::Div(a, b)
-            | ActionExpr::Min(a, b)
-            | ActionExpr::Max(a, b)
-            | ActionExpr::BitOp(_, a, b) => self
-                .infer_ty_scoped(a, extra)
-                .or_else(|| self.infer_ty_scoped(b, extra)),
-            ActionExpr::Clamp(a, b, c) => self
-                .infer_ty_scoped(a, extra)
-                .or_else(|| self.infer_ty_scoped(b, extra))
-                .or_else(|| self.infer_ty_scoped(c, extra)),
-            ActionExpr::If(_, t, f) => self
-                .infer_ty_scoped(t, extra)
-                .or_else(|| self.infer_ty_scoped(f, extra)),
-            ActionExpr::Let(bindings, body) => {
-                let mut local_env = extra.to_vec();
-                for (name, ve) in bindings {
-                    let ty = self
-                        .infer_ty_scoped(ve, &local_env)
-                        .unwrap_or(ScalarType::U32);
-                    local_env.push((name.clone(), ty));
-                }
-                self.infer_ty_scoped(body, &local_env)
-            }
-        }
+        let mut combined: Vec<(String, ScalarType)> = self
+            .locals
+            .iter()
+            .map(|(n, _, ty, _)| (n.clone(), *ty))
+            .collect();
+        combined.extend_from_slice(extra);
+        erminea_spec::action::infer_action_expr_type_scoped(
+            expr,
+            self.table,
+            self.states,
+            self.params,
+            &combined,
+        )
     }
 
-    fn record_select(&mut self, col: &str, idx_smt: &str) {
-        let closed_idx = if idx_smt.contains("_act_let_") {
-            let mut s = idx_smt.to_string();
+    fn close_with_locals(&self, expr: &str) -> String {
+        if expr.contains("_act_let_") {
+            let mut s = expr.to_string();
             for (_, sym, _, vs) in self.locals.iter().rev() {
                 s = format!("(let (({sym} {vs})) {s})");
             }
             s
         } else {
-            idx_smt.to_string()
-        };
+            expr.to_string()
+        }
+    }
+
+    fn record_select(&mut self, col: &str, idx_smt: &str) {
+        let closed_idx = self.close_with_locals(idx_smt);
         let pair = (col.to_string(), closed_idx);
         if !self.select_sites.contains(&pair) {
             self.select_sites.push(pair);
         }
+    }
+
+    fn record_read_bound(&mut self, col: &str, idx_smt: &str) {
+        let obl = if self.guard == "true" {
+            format!("(bvult {idx_smt} capacity)")
+        } else {
+            format!("(=> {} (bvult {idx_smt} capacity))", self.guard)
+        };
+        let closed = self.close_with_locals(&obl);
+        self.read_bounds.push((format!("bounds:read_{col}"), closed));
     }
 
     pub(crate) fn translate(&mut self, expr: &ActionExpr, hint: Option<ScalarType>) -> (String, ScalarType) {
@@ -255,6 +241,7 @@ impl<'a> SmtTranslateCtx<'a> {
                 let (idx_s, idx_ty) = self.translate(idx, Some(ScalarType::U32));
                 let idx_u32 = coerce_smt_scalar(idx_s, idx_ty, ScalarType::U32);
                 self.record_select(col, &idx_u32);
+                self.record_read_bound(col, &idx_u32);
                 let arr_name = if self.use_old {
                     format!("col_{col}_old")
                 } else {
@@ -275,17 +262,38 @@ impl<'a> SmtTranslateCtx<'a> {
             }
             ActionExpr::Logic(LogicOp::And, a, b) => {
                 let (sa, _) = self.translate(a, Some(ScalarType::Bool));
+                let prev = self.guard.clone();
+                self.guard = if prev == "true" {
+                    sa.clone()
+                } else {
+                    format!("(and {prev} {sa})")
+                };
                 let (sb, _) = self.translate(b, Some(ScalarType::Bool));
+                self.guard = prev;
                 (format!("(and {sa} {sb})"), ScalarType::Bool)
             }
             ActionExpr::Logic(LogicOp::Or, a, b) => {
                 let (sa, _) = self.translate(a, Some(ScalarType::Bool));
+                let prev = self.guard.clone();
+                self.guard = if prev == "true" {
+                    format!("(not {sa})")
+                } else {
+                    format!("(and {prev} (not {sa}))")
+                };
                 let (sb, _) = self.translate(b, Some(ScalarType::Bool));
+                self.guard = prev;
                 (format!("(or {sa} {sb})"), ScalarType::Bool)
             }
             ActionExpr::Implies(a, b) => {
                 let (sa, _) = self.translate(a, Some(ScalarType::Bool));
+                let prev = self.guard.clone();
+                self.guard = if prev == "true" {
+                    sa.clone()
+                } else {
+                    format!("(and {prev} {sa})")
+                };
                 let (sb, _) = self.translate(b, Some(ScalarType::Bool));
+                self.guard = prev;
                 (format!("(=> {sa} {sb})"), ScalarType::Bool)
             }
             ActionExpr::If(c, t, f) => {
@@ -295,14 +303,30 @@ impl<'a> SmtTranslateCtx<'a> {
                     .or(hint)
                     .unwrap_or(ScalarType::U32);
                 let (sc, _) = self.translate(c, Some(ScalarType::Bool));
+                let prev = self.guard.clone();
+                self.guard = if prev == "true" {
+                    sc.clone()
+                } else {
+                    format!("(and {prev} {sc})")
+                };
                 let (st, tt) = self.translate(t, Some(ty));
+                self.guard = if prev == "true" {
+                    format!("(not {sc})")
+                } else {
+                    format!("(and {prev} (not {sc}))")
+                };
                 let (sf, tf) = self.translate(f, Some(ty));
+                self.guard = prev;
                 let ct = coerce_smt_scalar(st, tt, ty);
                 let cf = coerce_smt_scalar(sf, tf, ty);
                 (format!("(ite {sc} {ct} {cf})"), ty)
             }
             ActionExpr::ToF32(a) => {
-                let h = self.infer_ty(a).unwrap_or(ScalarType::U32);
+                let lit_hint = match a.as_ref() {
+                    ActionExpr::LitInt(v) if *v < 0 => Some(ScalarType::I32),
+                    _ => None,
+                };
+                let h = self.infer_ty(a).or(lit_hint).unwrap_or(ScalarType::U32);
                 let (sa, ta) = self.translate(a, Some(h));
                 (coerce_smt_scalar(sa, ta, ScalarType::F32), ScalarType::F32)
             }
@@ -403,6 +427,8 @@ impl<'a> SmtTranslateCtx<'a> {
                 let ca = coerce_smt_scalar(sa, ta, ty);
                 if ty == ScalarType::F32 {
                     (format!("(fp.abs {ca})"), ScalarType::F32)
+                } else if ty == ScalarType::U32 {
+                    (ca, ScalarType::U32)
                 } else {
                     (
                         format!("(ite (bvslt {ca} #x00000000) (bvneg {ca}) {ca})"),
@@ -511,15 +537,15 @@ pub(crate) fn range_pred_smt(
         ScalarType::I32 => int_range.map(|(lo, hi)| {
             format!(
                 "(and (bvsge {term} {}) (bvsle {term} {}))",
-                bv_hex((lo as i32) as u32),
-                bv_hex((hi as i32) as u32)
+                bv_hex((lo.clamp(i32::MIN as i64, i32::MAX as i64) as i32) as u32),
+                bv_hex((hi.clamp(i32::MIN as i64, i32::MAX as i64) as i32) as u32)
             )
         }),
         ScalarType::U32 => int_range.map(|(lo, hi)| {
             format!(
                 "(and (bvuge {term} {}) (bvule {term} {}))",
-                bv_hex(lo.max(0) as u32),
-                bv_hex(hi.max(0) as u32)
+                bv_hex(lo.clamp(0, u32::MAX as i64) as u32),
+                bv_hex(hi.clamp(0, u32::MAX as i64) as u32)
             )
         }),
         _ => None,
@@ -555,15 +581,28 @@ fn prove_init_invariants_for_table(spec: &SpecModule, tbl: &TableSpec) -> Option
         .iter()
         .filter(|i| i.table == tbl.name)
         .collect();
-    if invs.is_empty() {
+    let state_range_clauses: Vec<(String, String)> = spec
+        .states
+        .iter()
+        .filter_map(|st| {
+            range_pred_smt(&format!("state_{}_new", st.name), st.ty, st.range, st.int_range)
+                .map(|pred| (format!("init_range:state_{}", st.name), pred))
+        })
+        .collect();
+    if invs.is_empty() && state_range_clauses.is_empty() {
         return None;
     }
 
     let mut select_sites = Vec::new();
-    let mut inv_clauses: Vec<(String, String)> = Vec::with_capacity(invs.len());
+    let mut inv_clauses: Vec<(String, String)> =
+        Vec::with_capacity(state_range_clauses.len() + invs.len());
+    inv_clauses.extend(state_range_clauses);
     for inv in &invs {
         let mut ctx = SmtTranslateCtx::new(tbl, &spec.states, &[], false, &mut select_sites);
         let (s, _) = ctx.translate(&inv.expr, Some(ScalarType::Bool));
+        for (blbl, bexpr) in ctx.read_bounds {
+            inv_clauses.push((format!("{blbl}@init_{}", inv.name), bexpr));
+        }
         inv_clauses.push((format!("invariant:{}", inv.name), s));
     }
 
@@ -581,7 +620,7 @@ fn prove_init_invariants_for_table(spec: &SpecModule, tbl: &TableSpec) -> Option
         let _ = writeln!(q, "(assert (bvule capacity #x40000000))");
         let _ = writeln!(q, "(assert (bvult k capacity))");
 
-        for col in tbl.columns.iter().filter(|c| c.ty.is_hot_32bit()) {
+        for col in tbl.columns.iter().filter(|c| c.ty.is_hot_32bit() || c.ty == ScalarType::Bool) {
             let _ = writeln!(
                 q,
                 "(declare-const col_{}_new (Array (_ BitVec 32) {}))",
@@ -660,6 +699,78 @@ fn prove_init_invariants_for_table(spec: &SpecModule, tbl: &TableSpec) -> Option
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_action_pre_decls(
+    q: &mut String,
+    tbl: &TableSpec,
+    states: &[StateVarSpec],
+    params: &[ActionParam],
+    verify_tier: ActionVerifyTier,
+    pre_select_sites: &[(String, String)],
+    pre_invs: &[String],
+    include_produce_models: bool,
+) -> Vec<String> {
+    if include_produce_models {
+        let _ = writeln!(q, "(set-option :produce-models true)");
+    }
+    let _ = writeln!(q, "(set-logic QF_ABVFP)");
+    let _ = writeln!(
+        q,
+        "(define-fun fp_from_u32 ((b (_ BitVec 32))) Float32 ((_ to_fp 8 24) b))"
+    );
+    let _ = writeln!(q, "(declare-const capacity (_ BitVec 32))");
+    let _ = writeln!(q, "(declare-const k (_ BitVec 32))");
+    let _ = writeln!(q, "(assert (bvugt capacity #x00000000))");
+    let cap_upper = match verify_tier {
+        ActionVerifyTier::Bounded(max_n) => bv_hex(max_n),
+        _ => "#x40000000".to_string(),
+    };
+    let _ = writeln!(q, "(assert (bvule capacity {cap_upper}))");
+    let _ = writeln!(q, "(assert (bvult k capacity))");
+
+    let mut get_vals = vec!["capacity".to_string(), "k".to_string()];
+    for p in params {
+        let pname = format!("param_{}", p.name);
+        let _ = writeln!(q, "(declare-const {pname} {})", smt_sort(p.ty));
+        if let Some(rp) = range_pred_smt(&pname, p.ty, p.range, p.int_range) {
+            let _ = writeln!(q, "(assert {rp})");
+        }
+        get_vals.push(pname);
+    }
+    for st in states {
+        let oname = format!("state_{}_old", st.name);
+        let _ = writeln!(q, "(declare-const {oname} {})", smt_sort(st.ty));
+        if let Some(rp) = range_pred_smt(&oname, st.ty, st.range, st.int_range) {
+            let _ = writeln!(q, "(assert {rp})");
+        }
+        get_vals.push(oname);
+    }
+    for col in tbl.columns.iter().filter(|c| c.ty.is_hot_32bit() || c.ty == ScalarType::Bool) {
+        let _ = writeln!(
+            q,
+            "(declare-const col_{}_old (Array (_ BitVec 32) {}))",
+            col.name,
+            smt_sort(col.ty)
+        );
+        let sel_k = format!("(select col_{}_old k)", col.name);
+        if let Some(rp) = col_range_pred(col, &sel_k) {
+            let _ = writeln!(q, "(assert {rp})");
+        }
+    }
+    for (cname, idx_s) in pre_select_sites {
+        if let Some(col) = tbl.find_column(cname) {
+            let sel = format!("(select col_{cname}_old {idx_s})");
+            if let Some(rp) = col_range_pred(col, &sel) {
+                let _ = writeln!(q, "(assert {rp})");
+            }
+        }
+    }
+    for pinv in pre_invs {
+        let _ = writeln!(q, "(assert {pinv})");
+    }
+    get_vals
+}
+
 fn prove_single_action(
     spec: &SpecModule,
     act: &ActionSpec,
@@ -702,15 +813,33 @@ fn prove_single_action(
 
     let mut select_sites: Vec<(String, String)> = Vec::new();
     let mut pre_invs = Vec::with_capacity(invs.len());
+    let mut pre_read_bounds: Vec<(String, String)> = Vec::new();
     for inv in &invs {
         let mut ctx = SmtTranslateCtx::new(tbl, &spec.states, &[], true, &mut select_sites);
         pre_invs.push(ctx.translate(&inv.expr, Some(ScalarType::Bool)).0);
+        for (blbl, bexpr) in ctx.read_bounds {
+            pre_read_bounds.push((format!("{blbl}@pre_inv_{}", inv.name), bexpr));
+        }
     }
 
-    let mut req_smts = Vec::with_capacity(act.requires.len());
-    for req in &act.requires {
+    let mut req_smts: Vec<String> = Vec::with_capacity(act.requires.len());
+    let mut req_read_bounds: Vec<(String, String)> = Vec::new();
+    for (ri, req) in act.requires.iter().enumerate() {
         let mut ctx = SmtTranslateCtx::new(tbl, &spec.states, &act.params, true, &mut select_sites);
-        req_smts.push(ctx.translate(req, Some(ScalarType::Bool)).0);
+        let rs = ctx.translate(req, Some(ScalarType::Bool)).0;
+        let prior_req = match req_smts.len() {
+            0 => None,
+            1 => Some(req_smts[0].clone()),
+            _ => Some(format!("(and {})", req_smts.join(" "))),
+        };
+        for (blbl, bexpr) in ctx.read_bounds {
+            let gated = match &prior_req {
+                Some(pr) => format!("(=> {pr} {bexpr})"),
+                None => bexpr,
+            };
+            req_read_bounds.push((format!("{blbl}@requires#{ri}"), gated));
+        }
+        req_smts.push(rs);
     }
     let pre_select_sites = select_sites.clone();
 
@@ -725,6 +854,9 @@ fn prove_single_action(
         ctx.record_select(&cm.col, &idx_s);
         let (val_raw, val_ty) = ctx.translate(&cm.value, Some(cs.ty));
         let val_s = coerce_smt_scalar(val_raw, val_ty, cs.ty);
+        for (blbl, bexpr) in ctx.read_bounds {
+            post_checks.push((format!("{blbl}@set_col_{}_{mi}", cm.col), bexpr));
+        }
 
         post_checks.push((
             format!("bounds:set_col_{}_{mi}", cm.col),
@@ -749,6 +881,9 @@ fn prove_single_action(
         let mut ctx = SmtTranslateCtx::new(tbl, &spec.states, &act.params, true, &mut select_sites);
         let (val_raw, val_ty) = ctx.translate(&sm.value, Some(st.ty));
         let val_s = coerce_smt_scalar(val_raw, val_ty, st.ty);
+        for (blbl, bexpr) in ctx.read_bounds {
+            post_checks.push((format!("{blbl}@set_state_{}", st.name), bexpr));
+        }
         if let Some(rp) = range_pred_smt(&val_s, st.ty, st.range, st.int_range) {
             post_checks.push((format!("range:state_{}", st.name), rp));
         }
@@ -758,12 +893,18 @@ fn prove_single_action(
     for inv in &invs {
         let mut ctx = SmtTranslateCtx::new(tbl, &spec.states, &[], false, &mut select_sites);
         let (s, _) = ctx.translate(&inv.expr, Some(ScalarType::Bool));
+        for (blbl, bexpr) in ctx.read_bounds {
+            post_checks.push((format!("{blbl}@post_inv_{}", inv.name), bexpr));
+        }
         post_checks.push((format!("invariant:{}", inv.name), s));
     }
 
     for (ei, ens) in act.ensures.iter().enumerate() {
         let mut ctx = SmtTranslateCtx::new(tbl, &spec.states, &act.params, false, &mut select_sites);
         let (s, _) = ctx.translate(ens, Some(ScalarType::Bool));
+        for (blbl, bexpr) in ctx.read_bounds {
+            post_checks.push((format!("{blbl}@ensures#{ei}"), bexpr));
+        }
         post_checks.push((format!("ensures:#{ei}"), s));
     }
 
@@ -772,130 +913,106 @@ fn prove_single_action(
     }
 
     let mut vac_q = String::new();
-    let _ = writeln!(vac_q, "(set-logic QF_ABVFP)");
-    let _ = writeln!(
-        vac_q,
-        "(define-fun fp_from_u32 ((b (_ BitVec 32))) Float32 ((_ to_fp 8 24) b))"
+    let _ = emit_action_pre_decls(
+        &mut vac_q,
+        tbl,
+        &spec.states,
+        &act.params,
+        act.verify_tier,
+        &pre_select_sites,
+        &pre_invs,
+        false,
     );
-    let _ = writeln!(vac_q, "(declare-const capacity (_ BitVec 32))");
-    let _ = writeln!(vac_q, "(declare-const k (_ BitVec 32))");
-    let _ = writeln!(vac_q, "(assert (bvugt capacity #x00000000))");
-    let cap_upper = match act.verify_tier {
-        ActionVerifyTier::Bounded(max_n) => bv_hex(max_n),
-        _ => "#x40000000".to_string(),
-    };
-    let _ = writeln!(vac_q, "(assert (bvule capacity {cap_upper}))");
-    let _ = writeln!(vac_q, "(assert (bvult k capacity))");
-    for p in &act.params {
-        let pname = format!("param_{}", p.name);
-        let _ = writeln!(vac_q, "(declare-const {pname} {})", smt_sort(p.ty));
-        if let Some(rp) = range_pred_smt(&pname, p.ty, p.range, p.int_range) {
-            let _ = writeln!(vac_q, "(assert {rp})");
-        }
-    }
-    for st in &spec.states {
-        let oname = format!("state_{}_old", st.name);
-        let _ = writeln!(vac_q, "(declare-const {oname} {})", smt_sort(st.ty));
-        if let Some(rp) = range_pred_smt(&oname, st.ty, st.range, st.int_range) {
-            let _ = writeln!(vac_q, "(assert {rp})");
-        }
-    }
-    for col in tbl.columns.iter().filter(|c| c.ty.is_hot_32bit()) {
-        let _ = writeln!(
-            vac_q,
-            "(declare-const col_{}_old (Array (_ BitVec 32) {}))",
-            col.name,
-            smt_sort(col.ty)
-        );
-        let sel_k = format!("(select col_{}_old k)", col.name);
-        if let Some(rp) = col_range_pred(col, &sel_k) {
-            let _ = writeln!(vac_q, "(assert {rp})");
-        }
-    }
-    for (cname, idx_s) in &pre_select_sites {
-        if let Some(col) = tbl.find_column(cname) {
-            let sel = format!("(select col_{cname}_old {idx_s})");
-            if let Some(rp) = col_range_pred(col, &sel) {
-                let _ = writeln!(vac_q, "(assert {rp})");
+    let pre_bound_checks: Vec<(String, String)> = pre_read_bounds
+        .into_iter()
+        .chain(req_read_bounds)
+        .collect();
+    if !pre_bound_checks.is_empty() {
+        let build_pre_bound_q = |expr_s: &str| -> String {
+            let mut q = String::new();
+            let _ = writeln!(q, "(set-option :produce-models true)");
+            q.push_str(&vac_q);
+            let _ = writeln!(q, "(assert (not {expr_s}))");
+            let _ = writeln!(q, "(check-sat)");
+            let _ = writeln!(q, "(get-value (capacity k))");
+            q
+        };
+        let all_pre = if pre_bound_checks.len() == 1 {
+            pre_bound_checks[0].1.clone()
+        } else {
+            format!(
+                "(and {})",
+                pre_bound_checks
+                    .iter()
+                    .map(|(_, e)| e.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        let pre_outcome = run_smtlib2_query(&build_pre_bound_q(&all_pre));
+        if !matches!(pre_outcome, SmtProofOutcome::UnsatProved { .. }) {
+            let mut blamed = None;
+            let mut blamed_outcome = pre_outcome;
+            for (lbl, expr_s) in &pre_bound_checks {
+                let sub = run_smtlib2_query(&build_pre_bound_q(expr_s));
+                if !matches!(sub, SmtProofOutcome::UnsatProved { .. }) {
+                    blamed = Some(lbl.clone());
+                    blamed_outcome = sub;
+                    break;
+                }
             }
+            return ActionObligationResult {
+                name: format!("action::{}", act.name),
+                passed: false,
+                violated_clause: blamed,
+                outcome: blamed_outcome,
+            };
         }
-    }
-    for pinv in &pre_invs {
-        let _ = writeln!(vac_q, "(assert {pinv})");
     }
     for r in &req_smts {
         let _ = writeln!(vac_q, "(assert {r})");
     }
     let _ = writeln!(vac_q, "(check-sat)");
-    if matches!(
-        check_smtlib2_satisfiable(&vac_q),
-        SmtProofOutcome::UnsatProved { .. }
-    ) {
-        return ActionObligationResult {
-            name: format!("action::{}", act.name),
-            passed: false,
-            violated_clause: Some("vacuous_precondition".to_string()),
-            outcome: SmtProofOutcome::SolverError {
-                solver: "erminea-vacuity".to_string(),
-                detail: "VACUOUS_PRECONDITION: invariants + requires are unsatisfiable".to_string(),
-            },
-        };
+    match check_smtlib2_satisfiable(&vac_q) {
+        SmtProofOutcome::SatCounterexample { .. } => {}
+        SmtProofOutcome::UnsatProved { .. } => {
+            return ActionObligationResult {
+                name: format!("action::{}", act.name),
+                passed: false,
+                violated_clause: Some("vacuous_precondition".to_string()),
+                outcome: SmtProofOutcome::SolverError {
+                    solver: "erminea-vacuity".to_string(),
+                    detail: "VACUOUS_PRECONDITION: invariants + requires are unsatisfiable"
+                        .to_string(),
+                },
+            };
+        }
+        other @ (SmtProofOutcome::SolverUnavailable
+        | SmtProofOutcome::SolverError { .. }) => {
+            return ActionObligationResult {
+                name: format!("action::{}", act.name),
+                passed: false,
+                violated_clause: Some("vacuity_check_failed".to_string()),
+                outcome: other,
+            };
+        }
     }
 
     let build_query = |target_post_expr: &str| -> String {
         let mut q = String::new();
-        let _ = writeln!(q, "(set-option :produce-models true)");
-        let _ = writeln!(q, "(set-logic QF_ABVFP)");
-        let _ = writeln!(
-            q,
-            "(define-fun fp_from_u32 ((b (_ BitVec 32))) Float32 ((_ to_fp 8 24) b))"
+        let mut get_vals = emit_action_pre_decls(
+            &mut q,
+            tbl,
+            &spec.states,
+            &act.params,
+            act.verify_tier,
+            &[],
+            &[],
+            true,
         );
-        let _ = writeln!(q, "(declare-const capacity (_ BitVec 32))");
-        let _ = writeln!(q, "(declare-const k (_ BitVec 32))");
-        let _ = writeln!(q, "(assert (bvugt capacity #x00000000))");
-        let cap_upper = match act.verify_tier {
-            ActionVerifyTier::Bounded(max_n) => bv_hex(max_n),
-            _ => "#x40000000".to_string(),
-        };
-        let _ = writeln!(q, "(assert (bvule capacity {cap_upper}))");
-        let _ = writeln!(q, "(assert (bvult k capacity))");
-
-        let mut get_vals: Vec<String> = vec!["capacity".to_string(), "k".to_string()];
-
-        for p in &act.params {
-            let pname = format!("param_{}", p.name);
-            let _ = writeln!(q, "(declare-const {pname} {})", smt_sort(p.ty));
-            if let Some(rp) = range_pred_smt(&pname, p.ty, p.range, p.int_range) {
-                let _ = writeln!(q, "(assert {rp})");
-            }
-            get_vals.push(pname);
-        }
-
-        for st in &spec.states {
-            let oname = format!("state_{}_old", st.name);
-            let _ = writeln!(q, "(declare-const {oname} {})", smt_sort(st.ty));
-            if let Some(rp) = range_pred_smt(&oname, st.ty, st.range, st.int_range) {
-                let _ = writeln!(q, "(assert {rp})");
-            }
-            get_vals.push(oname);
-        }
-
-        for col in tbl.columns.iter().filter(|c| c.ty.is_hot_32bit()) {
-            let _ = writeln!(
-                q,
-                "(declare-const col_{}_old (Array (_ BitVec 32) {}))",
-                col.name,
-                smt_sort(col.ty)
-            );
-            // Always ensure witness row `k` is recorded for clean pre-state framing
-            let sel_k = format!("(select col_{}_old k)", col.name);
-            if let Some(rp) = col_range_pred(col, &sel_k) {
-                let _ = writeln!(q, "(assert {rp})");
-            }
-        }
 
         // Define post-state columns and state registers BEFORE asserting post-index select ranges
-        for col in tbl.columns.iter().filter(|c| c.ty.is_hot_32bit()) {
+        for col in tbl.columns.iter().filter(|c| c.ty.is_hot_32bit() || c.ty == ScalarType::Bool) {
             let mut expr_arr = format!("col_{}_old", col.name);
             for (mcol, idx_s, val_s) in &col_mut_smts {
                 if mcol == &col.name {
@@ -1009,6 +1126,63 @@ pub fn prove_spec_actions_smt_with_lock(
 ) -> ActionSmtReport {
     let mut obligations = Vec::new();
     let mut all_proved = true;
+
+    if spec.tables.is_empty() {
+        let state_range_checks: Vec<(String, String)> = spec
+            .states
+            .iter()
+            .filter_map(|st| {
+                range_pred_smt(&action_val_to_smt(st.init), st.ty, st.range, st.int_range)
+                    .map(|pred| (format!("init_range:state_{}", st.name), pred))
+            })
+            .collect();
+        if !state_range_checks.is_empty() {
+            let fp_def =
+                "(set-logic QF_BVFP)\n(define-fun fp_from_u32 ((b (_ BitVec 32))) Float32 ((_ to_fp 8 24) b))\n";
+            let all_sr = if state_range_checks.len() == 1 {
+                state_range_checks[0].1.clone()
+            } else {
+                format!(
+                    "(and {})",
+                    state_range_checks
+                        .iter()
+                        .map(|(_, e)| e.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            };
+            let rq = format!("{fp_def}(assert (not {all_sr}))\n(check-sat)\n");
+            let sr_outcome = check_smtlib2_satisfiable(&rq);
+            if !matches!(sr_outcome, SmtProofOutcome::UnsatProved { .. }) {
+                let mut blamed = None;
+                let mut blamed_outcome = sr_outcome;
+                for (lbl, expr_s) in &state_range_checks {
+                    let sub = check_smtlib2_satisfiable(&format!(
+                        "{fp_def}(assert (not {expr_s}))\n(check-sat)\n"
+                    ));
+                    if !matches!(sub, SmtProofOutcome::UnsatProved { .. }) {
+                        blamed = Some(lbl.clone());
+                        blamed_outcome = sub;
+                        break;
+                    }
+                }
+                all_proved = false;
+                obligations.push(ActionObligationResult {
+                    name: "init_state_ranges".to_string(),
+                    passed: false,
+                    violated_clause: blamed,
+                    outcome: blamed_outcome,
+                });
+            } else {
+                obligations.push(ActionObligationResult {
+                    name: "init_state_ranges".to_string(),
+                    passed: true,
+                    violated_clause: None,
+                    outcome: sr_outcome,
+                });
+            }
+        }
+    }
 
     for tbl in &spec.tables {
         if let Some(res) = prove_init_invariants_for_table(spec, tbl) {
@@ -1132,5 +1306,72 @@ mod tests {
             del_ob.violated_clause.as_deref(),
             Some("invariant:active_selection_always_visible")
         );
+    }
+
+    #[test]
+    fn enforces_guarded_action_read_bounds_and_rejects_out_of_range_state_init() {
+        let unguarded_src = r#"
+        (spec unguarded_read_demo
+          (table T (key id u32) (capacity 16) (col vals u32))
+          (action bad_read (table T)
+            (params (idx u32))
+            (requires (> (at vals (+ idx 1)) 0))
+            (set_col vals 0 1)))
+        "#;
+        let bad = parse_spec_sexp(unguarded_src).expect("parse unguarded read");
+        assert!(!prove_spec_actions_smt(&bad).all_proved, "unguarded OOB read must fail");
+
+        let guarded_src = r#"
+        (spec guarded_read_demo
+          (table T (key id u32) (capacity 16) (col vals u32))
+          (action ok_read (table T)
+            (params (idx u32))
+            (requires (and (< idx 15) (< 15 capacity) (> (at vals (+ idx 1)) 0)))
+            (set_col vals 0 1)))
+        "#;
+        let ok = parse_spec_sexp(guarded_src).expect("parse guarded read");
+        let rep = prove_spec_actions_smt(&ok);
+        assert!(rep.all_proved, "guarded read must prove: {rep:?}");
+
+        let bad_init = r#"
+        (spec bad_state_init
+          (table T (key id u32) (capacity 16) (col vals u32))
+          (state mode u32 (init 99) (range 0 3)))
+        "#;
+        assert!(
+            parse_spec_sexp(bad_init).is_err(),
+            "out-of-range state init must be rejected"
+        );
+    }
+
+    #[test]
+    fn bool_column_action_and_invariant_prove_in_smt() {
+        let src = r#"
+        (spec bool_col_demo
+          (table T (key id u32) (capacity 8)
+            (col flag bool))
+          (state armed u32 (init 0) (range 0 1))
+          (state target_id u32 (init 0))
+          (invariant armed_implies_flag (table T)
+            (=> (= armed 1)
+                (and (< target_id capacity)
+                     (at flag target_id))))
+          (action arm_row (table T)
+            (params (idx u32))
+            (requires (< idx capacity))
+            (set_col flag idx true)
+            (set_state armed 1)
+            (set_state target_id idx)
+            (ensures (and (at flag idx) (= armed 1))))
+          (action disarm_row (table T)
+            (params (idx u32))
+            (requires (< idx capacity))
+            (set_col flag idx false)
+            (set_state armed (if (= target_id idx) 0 armed))
+            (ensures (not (at flag idx)))))
+        "#;
+        let spec = parse_spec_sexp(src).expect("parse bool col spec");
+        let rep = prove_spec_actions_smt(&spec);
+        assert!(rep.all_proved, "bool column action/invariant should prove: {rep:?}");
     }
 }

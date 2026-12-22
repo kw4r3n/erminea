@@ -79,7 +79,14 @@ impl ColBuffer {
             (Self::F32(a), Self::F32(b)) => a
                 .iter()
                 .zip(b)
-                .map(|(&x, &y)| ((x as f64) - (y as f64)).abs())
+                .map(|(&x, &y)| {
+                    let diff = ((x as f64) - (y as f64)).abs();
+                    if x.to_bits() != y.to_bits() && (x.is_nan() || y.is_nan() || diff.is_nan()) {
+                        f64::INFINITY
+                    } else {
+                        diff
+                    }
+                })
                 .fold(0.0f64, f64::max),
             (Self::I32(a), Self::I32(b)) => a
                 .iter()
@@ -182,101 +189,17 @@ pub fn synthesize_typed_columns(table: &TableSpec) -> HashMap<String, ColBuffer>
                 }
                 map.insert(col.name.clone(), ColBuffer::U32(vals));
             }
+            ScalarType::Bool => {
+                let mut vals = Vec::with_capacity(cap);
+                for row in 0..cap {
+                    vals.push(((row.wrapping_mul(prime_stride) + col_idx) & 1) as u32);
+                }
+                map.insert(col.name.clone(), ColBuffer::U32(vals));
+            }
             _ => {}
         }
     }
     map
-}
-
-/// Legacy convenience wrapper returning `f32`-only columns.
-pub fn synthesize_initial_columns(table: &TableSpec) -> HashMap<String, Vec<f32>> {
-    synthesize_typed_columns(table)
-        .into_iter()
-        .filter_map(|(k, v)| match v {
-            ColBuffer::F32(vec) => Some((k, vec)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Evaluates a single `f32` `Spec` `Expr` on a legacy `HashMap<String, f32>` row.
-pub fn eval_spec_expr(expr: &Expr, row: &HashMap<String, f32>) -> Result<f32, String> {
-    match expr {
-        Expr::Col(name) => row
-            .get(name)
-            .copied()
-            .ok_or_else(|| format!("missing column `{name}` in Spec interpreter row")),
-        Expr::LitF32(v) => Ok(*v),
-        Expr::LitInt(v) => Ok(*v as f32),
-        Expr::Add(a, b) => Ok(eval_spec_expr(a, row)? + eval_spec_expr(b, row)?),
-        Expr::Sub(a, b) => Ok(eval_spec_expr(a, row)? - eval_spec_expr(b, row)?),
-        Expr::Mul(a, b) => Ok(eval_spec_expr(a, row)? * eval_spec_expr(b, row)?),
-        Expr::Div(a, b) => Ok(eval_spec_expr(a, row)? / eval_spec_expr(b, row)?),
-        Expr::Neg(a) => Ok(-eval_spec_expr(a, row)?),
-        Expr::Abs(a) => Ok(eval_spec_expr(a, row)?.abs()),
-        Expr::Min(a, b) => {
-            let av = eval_spec_expr(a, row)?;
-            let bv = eval_spec_expr(b, row)?;
-            Ok(if av < bv { av } else { bv })
-        }
-        Expr::Max(a, b) => {
-            let av = eval_spec_expr(a, row)?;
-            let bv = eval_spec_expr(b, row)?;
-            Ok(if av > bv { av } else { bv })
-        }
-        Expr::Clamp(x, lo, hi) => {
-            let xv = eval_spec_expr(x, row)?;
-            let lov = eval_spec_expr(lo, row)?;
-            let hiv = eval_spec_expr(hi, row)?;
-            let mn = if xv > lov { xv } else { lov };
-            Ok(if mn < hiv { mn } else { hiv })
-        }
-        Expr::Fma(a, b, c) => Ok(
-            eval_spec_expr(a, row)?.mul_add(eval_spec_expr(b, row)?, eval_spec_expr(c, row)?),
-        ),
-        Expr::Sin2Pi(a) => {
-            let x = eval_spec_expr(a, row)? as f64;
-            Ok((std::f64::consts::TAU * x).sin() as f32)
-        }
-        Expr::ExpNeg(a) => {
-            let x = eval_spec_expr(a, row)?.clamp(0.0, 87.0) as f64;
-            Ok((-x).exp() as f32)
-        }
-        Expr::Sqrt(a) => {
-            let x = eval_spec_expr(a, row)?.max(0.0);
-            Ok(x.sqrt())
-        }
-        Expr::Log2(a) => {
-            let x = eval_spec_expr(a, row)?.max(LOG2_MIN_NORM) as f64;
-            Ok(x.log2() as f32)
-        }
-        Expr::Exp2(a) => {
-            let x = eval_spec_expr(a, row)?.clamp(-126.0, 126.0) as f64;
-            Ok(x.exp2() as f32)
-        }
-        Expr::Let(bindings, body) => {
-            let mut local = row.clone();
-            for (k, ve) in bindings {
-                let v = eval_spec_expr(ve, &local)?;
-                local.insert(k.clone(), v);
-            }
-            eval_spec_expr(body, &local)
-        }
-        Expr::FractUnit(a) => {
-            let x = eval_spec_expr(a, row)?;
-            Ok(if x >= 1.0 { x - 1.0 } else { x })
-        }
-        Expr::SelectGe(a, b, t, f) => {
-            if eval_spec_expr(a, row)? >= eval_spec_expr(b, row)? {
-                eval_spec_expr(t, row)
-            } else {
-                eval_spec_expr(f, row)
-            }
-        }
-        other => Err(format!(
-            "typed expression `{other:?}` requires `run_spec_kernel_typed`"
-        )),
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -331,7 +254,7 @@ impl Val {
 
 /// Hardware degree-5 constrained minimax polynomial coefficients for `2^(-f)` on `f in [0, 1]`.
 /// Certified supremum error `|P5(f) - 2^(-f)| <= 2.75e-7` with exact endpoints `P5(0)=1.0, P5(1)=0.5`.
-pub const EXP_NEG_LOG2E: f32 = 1.442_695_04_f32;
+pub const EXP_NEG_LOG2E: f32 = std::f32::consts::LOG2_E;
 pub const EXP_NEG_P5_COEFFS: [f32; 6] = [
     f32::from_bits(0x3f80_0000), //  1.000000000e+00
     f32::from_bits(0xbf31_71b7), // -6.931414008e-01
@@ -450,17 +373,22 @@ pub fn eval_lookup_index(coord: i32, dim: i32, mode: LookupMode) -> usize {
             (if r < 0 { r + dim } else { r }) as usize
         }
         LookupMode::Reflect101 => {
-            let mut c = if coord < 0 { -coord } else { coord };
-            if c >= dim {
-                c = 2 * dim - 2 - c;
+            let dim64 = dim as i64;
+            let mut c = coord as i64;
+            if c < 0 {
+                c = -c;
             }
-            c.clamp(0, dim - 1) as usize
+            if c >= dim64 {
+                c = 2 * dim64 - 2 - c;
+            }
+            c.clamp(0, dim64 - 1) as usize
         }
     }
 }
 
 enum SlotExpr {
     Col(usize),
+    ColBool(usize),
     Param(Val),
     Local(usize),
     Nb(usize),
@@ -527,6 +455,24 @@ struct CompileCtx {
     next_local: usize,
 }
 
+fn normalize_exec_scalar(ty: ScalarType) -> ScalarType {
+    match ty {
+        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 => ScalarType::U32,
+        ScalarType::I16 | ScalarType::I32 => ScalarType::I32,
+        ScalarType::F32 => ScalarType::F32,
+        ScalarType::Bool => ScalarType::Bool,
+        other => other,
+    }
+}
+
+fn join_scalar_hints(a: Option<ScalarType>, b: Option<ScalarType>) -> Option<ScalarType> {
+    match (a.map(normalize_exec_scalar), b.map(normalize_exec_scalar)) {
+        (Some(ScalarType::F32), _) | (_, Some(ScalarType::F32)) => Some(ScalarType::F32),
+        (Some(ta), _) => Some(ta),
+        (None, tb) => tb,
+    }
+}
+
 fn infer_hint_ctx(
     expr: &Expr,
     col_tys: &HashMap<String, ScalarType>,
@@ -539,13 +485,16 @@ fn infer_hint_ctx(
             .map(|(_, ty)| *ty)
             .or_else(|| ctx.param_vals.get(c).map(|(ty, _)| *ty))
             .or_else(|| col_tys.get(c).copied())
-            .or_else(|| if c == &ctx.key_name { Some(ScalarType::U32) } else { None }),
-        Expr::Nb(c) => col_tys.get(c).copied(),
-        Expr::Lookup { col, .. } | Expr::Lookup2d { col, .. } => col_tys.get(col).copied(),
+            .or_else(|| if c == &ctx.key_name { Some(ScalarType::U32) } else { None })
+            .map(normalize_exec_scalar),
+        Expr::Nb(c) => col_tys.get(c).copied().map(normalize_exec_scalar),
+        Expr::Lookup { col, .. } | Expr::Lookup2d { col, .. } => {
+            col_tys.get(col).copied().map(normalize_exec_scalar)
+        }
         Expr::Let(bs, body) => {
             let mut sub = ctx.clone();
             for (var, ve) in bs {
-                let ty = infer_hint_ctx(ve, col_tys, &sub).unwrap_or(ScalarType::F32);
+                let ty = infer_hint_ctx(ve, col_tys, &sub).unwrap_or(ScalarType::I32);
                 let id = sub.next_local;
                 sub.next_local += 1;
                 sub.locals.insert(var.clone(), (id, ty));
@@ -573,21 +522,47 @@ fn infer_hint_ctx(
         | Expr::Mul(a, b)
         | Expr::Div(a, b)
         | Expr::Min(a, b)
-        | Expr::Max(a, b)
-        | Expr::BitOp(_, a, b) => {
-            infer_hint_ctx(a, col_tys, ctx).or_else(|| infer_hint_ctx(b, col_tys, ctx))
-        }
-        Expr::Clamp(a, b, c) => infer_hint_ctx(a, col_tys, ctx)
+        | Expr::Max(a, b) => join_scalar_hints(
+            infer_hint_ctx(a, col_tys, ctx),
+            infer_hint_ctx(b, col_tys, ctx),
+        ),
+        Expr::BitOp(_, a, b) => infer_hint_ctx(a, col_tys, ctx)
             .or_else(|| infer_hint_ctx(b, col_tys, ctx))
-            .or_else(|| infer_hint_ctx(c, col_tys, ctx)),
-        Expr::If(_, t, f) | Expr::SelectGe(_, _, t, f) => {
-            infer_hint_ctx(t, col_tys, ctx).or_else(|| infer_hint_ctx(f, col_tys, ctx))
-        }
+            .map(normalize_exec_scalar),
+        Expr::Clamp(a, b, c) => join_scalar_hints(
+            join_scalar_hints(
+                infer_hint_ctx(a, col_tys, ctx),
+                infer_hint_ctx(b, col_tys, ctx),
+            ),
+            infer_hint_ctx(c, col_tys, ctx),
+        ),
+        Expr::If(_, t, f) | Expr::SelectGe(_, _, t, f) => join_scalar_hints(
+            infer_hint_ctx(t, col_tys, ctx),
+            infer_hint_ctx(f, col_tys, ctx),
+        ),
         Expr::Where(_, v) => infer_hint_ctx(v, col_tys, ctx).or(Some(ScalarType::F32)),
     }
 }
 
 impl SlotExpr {
+    fn coerce_to(self, target: ScalarType) -> Self {
+        match normalize_exec_scalar(target) {
+            ScalarType::F32 => match self {
+                Self::LitF32(_) | Self::ToF32(_) => self,
+                other => Self::ToF32(Box::new(other)),
+            },
+            ScalarType::U32 => match self {
+                Self::LitU32(_) | Self::ToU32(_) | Self::RowId => self,
+                other => Self::ToU32(Box::new(other)),
+            },
+            ScalarType::I32 => match self {
+                Self::LitI32(_) | Self::ToI32(_) => self,
+                other => Self::ToI32(Box::new(other)),
+            },
+            _ => self,
+        }
+    }
+
     fn compile_ctx(
         expr: &Expr,
         col_index: &HashMap<String, usize>,
@@ -604,7 +579,11 @@ impl SlotExpr {
                 } else if let Some(&(_, pval)) = ctx.param_vals.get(name) {
                     Ok(Self::Param(pval))
                 } else if let Some(&slot) = col_index.get(name) {
-                    Ok(Self::Col(slot))
+                    if col_tys.get(name) == Some(&ScalarType::Bool) {
+                        Ok(Self::ColBool(slot))
+                    } else {
+                        Ok(Self::Col(slot))
+                    }
                 } else if name == &ctx.key_name {
                     Ok(Self::RowId)
                 } else {
@@ -621,12 +600,12 @@ impl SlotExpr {
                 let saved_locals = ctx.locals.clone();
                 let mut compiled_bs = Vec::with_capacity(bindings.len());
                 for (var, ve) in bindings {
-                    let vty = infer_hint_ctx(ve, col_tys, ctx).or(hint);
-                    let ce = Self::compile_ctx(ve, col_index, col_tys, ctx, vty, reduce_identity)?;
+                    let vty = infer_hint_ctx(ve, col_tys, ctx).unwrap_or(ScalarType::I32);
+                    let ce =
+                        Self::compile_ctx(ve, col_index, col_tys, ctx, Some(vty), reduce_identity)?;
                     let id = ctx.next_local;
                     ctx.next_local += 1;
-                    ctx.locals
-                        .insert(var.clone(), (id, vty.unwrap_or(ScalarType::F32)));
+                    ctx.locals.insert(var.clone(), (id, vty));
                     compiled_bs.push((id, ce));
                 }
                 let cb = Self::compile_ctx(body, col_index, col_tys, ctx, hint, reduce_identity)?;
@@ -643,84 +622,127 @@ impl SlotExpr {
                 _ => Ok(Self::LitI32(*iv as i32)),
             },
             Expr::Add(a, b) => {
-                let h = infer_hint_ctx(a, col_tys, ctx)
-                    .or_else(|| infer_hint_ctx(b, col_tys, ctx))
-                    .or(hint);
+                let h = normalize_exec_scalar(
+                    join_scalar_hints(
+                        infer_hint_ctx(a, col_tys, ctx),
+                        infer_hint_ctx(b, col_tys, ctx),
+                    )
+                    .or(hint)
+                    .unwrap_or(ScalarType::I32),
+                );
                 Ok(Self::Add(
-                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, h, reduce_identity)?),
-                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, h, reduce_identity)?),
+                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
+                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
                 ))
             }
             Expr::Sub(a, b) => {
-                let h = infer_hint_ctx(a, col_tys, ctx)
-                    .or_else(|| infer_hint_ctx(b, col_tys, ctx))
-                    .or(hint);
+                let h = normalize_exec_scalar(
+                    join_scalar_hints(
+                        infer_hint_ctx(a, col_tys, ctx),
+                        infer_hint_ctx(b, col_tys, ctx),
+                    )
+                    .or(hint)
+                    .unwrap_or(ScalarType::I32),
+                );
                 Ok(Self::Sub(
-                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, h, reduce_identity)?),
-                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, h, reduce_identity)?),
+                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
+                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
                 ))
             }
             Expr::Mul(a, b) => {
-                let h = infer_hint_ctx(a, col_tys, ctx)
-                    .or_else(|| infer_hint_ctx(b, col_tys, ctx))
-                    .or(hint);
+                let h = normalize_exec_scalar(
+                    join_scalar_hints(
+                        infer_hint_ctx(a, col_tys, ctx),
+                        infer_hint_ctx(b, col_tys, ctx),
+                    )
+                    .or(hint)
+                    .unwrap_or(ScalarType::I32),
+                );
                 Ok(Self::Mul(
-                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, h, reduce_identity)?),
-                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, h, reduce_identity)?),
+                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
+                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
                 ))
             }
             Expr::Div(a, b) => {
-                let h = infer_hint_ctx(a, col_tys, ctx)
-                    .or_else(|| infer_hint_ctx(b, col_tys, ctx))
-                    .or(hint);
+                let h = normalize_exec_scalar(
+                    join_scalar_hints(
+                        infer_hint_ctx(a, col_tys, ctx),
+                        infer_hint_ctx(b, col_tys, ctx),
+                    )
+                    .or(hint)
+                    .unwrap_or(ScalarType::I32),
+                );
                 Ok(Self::Div(
-                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, h, reduce_identity)?),
-                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, h, reduce_identity)?),
+                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
+                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
                 ))
             }
-            Expr::Neg(a) => Ok(Self::Neg(Box::new(Self::compile_ctx(
-                a,
-                col_index,
-                col_tys,
-                ctx,
-                hint,
-                reduce_identity,
-            )?))),
-            Expr::Abs(a) => Ok(Self::Abs(Box::new(Self::compile_ctx(
-                a,
-                col_index,
-                col_tys,
-                ctx,
-                hint,
-                reduce_identity,
-            )?))),
+            Expr::Neg(a) => {
+                let h = normalize_exec_scalar(
+                    infer_hint_ctx(a, col_tys, ctx)
+                        .or(hint)
+                        .unwrap_or(ScalarType::I32),
+                );
+                Ok(Self::Neg(Box::new(
+                    Self::compile_ctx(a, col_index, col_tys, ctx, Some(h), reduce_identity)?
+                        .coerce_to(h),
+                )))
+            }
+            Expr::Abs(a) => {
+                let h = normalize_exec_scalar(
+                    infer_hint_ctx(a, col_tys, ctx)
+                        .or(hint)
+                        .unwrap_or(ScalarType::I32),
+                );
+                Ok(Self::Abs(Box::new(
+                    Self::compile_ctx(a, col_index, col_tys, ctx, Some(h), reduce_identity)?
+                        .coerce_to(h),
+                )))
+            }
             Expr::Min(a, b) => {
-                let h = infer_hint_ctx(a, col_tys, ctx)
-                    .or_else(|| infer_hint_ctx(b, col_tys, ctx))
-                    .or(hint);
+                let h = normalize_exec_scalar(
+                    join_scalar_hints(
+                        infer_hint_ctx(a, col_tys, ctx),
+                        infer_hint_ctx(b, col_tys, ctx),
+                    )
+                    .or(hint)
+                    .unwrap_or(ScalarType::I32),
+                );
                 Ok(Self::Min(
-                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, h, reduce_identity)?),
-                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, h, reduce_identity)?),
+                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
+                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
                 ))
             }
             Expr::Max(a, b) => {
-                let h = infer_hint_ctx(a, col_tys, ctx)
-                    .or_else(|| infer_hint_ctx(b, col_tys, ctx))
-                    .or(hint);
+                let h = normalize_exec_scalar(
+                    join_scalar_hints(
+                        infer_hint_ctx(a, col_tys, ctx),
+                        infer_hint_ctx(b, col_tys, ctx),
+                    )
+                    .or(hint)
+                    .unwrap_or(ScalarType::I32),
+                );
                 Ok(Self::Max(
-                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, h, reduce_identity)?),
-                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, h, reduce_identity)?),
+                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
+                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
                 ))
             }
             Expr::Clamp(x, lo, hi) => {
-                let h = infer_hint_ctx(x, col_tys, ctx)
-                    .or_else(|| infer_hint_ctx(lo, col_tys, ctx))
-                    .or_else(|| infer_hint_ctx(hi, col_tys, ctx))
-                    .or(hint);
+                let h = normalize_exec_scalar(
+                    join_scalar_hints(
+                        join_scalar_hints(
+                            infer_hint_ctx(x, col_tys, ctx),
+                            infer_hint_ctx(lo, col_tys, ctx),
+                        ),
+                        infer_hint_ctx(hi, col_tys, ctx),
+                    )
+                    .or(hint)
+                    .unwrap_or(ScalarType::I32),
+                );
                 Ok(Self::Clamp(
-                    Box::new(Self::compile_ctx(x, col_index, col_tys, ctx, h, reduce_identity)?),
-                    Box::new(Self::compile_ctx(lo, col_index, col_tys, ctx, h, reduce_identity)?),
-                    Box::new(Self::compile_ctx(hi, col_index, col_tys, ctx, h, reduce_identity)?),
+                    Box::new(Self::compile_ctx(x, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
+                    Box::new(Self::compile_ctx(lo, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
+                    Box::new(Self::compile_ctx(hi, col_index, col_tys, ctx, Some(h), reduce_identity)?.coerce_to(h)),
                 ))
             }
             Expr::Fma(a, b, c) => Ok(Self::Fma(
@@ -850,52 +872,82 @@ impl SlotExpr {
                 reduce_identity,
             )?))),
             Expr::SelectGe(a, b, t, f) => {
-                let ch = infer_hint_ctx(a, col_tys, ctx).or_else(|| infer_hint_ctx(b, col_tys, ctx));
-                let vh = infer_hint_ctx(t, col_tys, ctx)
-                    .or_else(|| infer_hint_ctx(f, col_tys, ctx))
-                    .or(hint);
+                let ch = normalize_exec_scalar(
+                    join_scalar_hints(
+                        infer_hint_ctx(a, col_tys, ctx),
+                        infer_hint_ctx(b, col_tys, ctx),
+                    )
+                    .unwrap_or(ScalarType::I32),
+                );
+                let vh = normalize_exec_scalar(
+                    join_scalar_hints(
+                        infer_hint_ctx(t, col_tys, ctx),
+                        infer_hint_ctx(f, col_tys, ctx),
+                    )
+                    .or(hint)
+                    .unwrap_or(ScalarType::I32),
+                );
                 let cmp = Self::Cmp(
                     RelOp::Ge,
-                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, ch, reduce_identity)?),
-                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, ch, reduce_identity)?),
+                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, Some(ch), reduce_identity)?),
+                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, Some(ch), reduce_identity)?),
                 );
                 Ok(Self::If(
                     Box::new(cmp),
-                    Box::new(Self::compile_ctx(t, col_index, col_tys, ctx, vh, reduce_identity)?),
-                    Box::new(Self::compile_ctx(f, col_index, col_tys, ctx, vh, reduce_identity)?),
+                    Box::new(Self::compile_ctx(t, col_index, col_tys, ctx, Some(vh), reduce_identity)?.coerce_to(vh)),
+                    Box::new(Self::compile_ctx(f, col_index, col_tys, ctx, Some(vh), reduce_identity)?.coerce_to(vh)),
                 ))
             }
             Expr::BitOp(op, a, b) => {
-                let h = infer_hint_ctx(a, col_tys, ctx)
-                    .or_else(|| infer_hint_ctx(b, col_tys, ctx))
-                    .or(hint)
-                    .unwrap_or(ScalarType::U32);
+                let raw_h = normalize_exec_scalar(
+                    infer_hint_ctx(a, col_tys, ctx)
+                        .or_else(|| infer_hint_ctx(b, col_tys, ctx))
+                        .or(hint)
+                        .unwrap_or(ScalarType::U32),
+                );
+                let int_ty = if raw_h == ScalarType::I32 {
+                    ScalarType::I32
+                } else {
+                    ScalarType::U32
+                };
                 Ok(Self::BitOp(
                     *op,
-                    Box::new(Self::compile_ctx(
-                        a,
-                        col_index,
-                        col_tys,
-                        ctx,
-                        Some(h),
-                        reduce_identity,
-                    )?),
-                    Box::new(Self::compile_ctx(
-                        b,
-                        col_index,
-                        col_tys,
-                        ctx,
-                        Some(h),
-                        reduce_identity,
-                    )?),
+                    Box::new(
+                        Self::compile_ctx(
+                            a,
+                            col_index,
+                            col_tys,
+                            ctx,
+                            Some(int_ty),
+                            reduce_identity,
+                        )?
+                        .coerce_to(int_ty),
+                    ),
+                    Box::new(
+                        Self::compile_ctx(
+                            b,
+                            col_index,
+                            col_tys,
+                            ctx,
+                            Some(int_ty),
+                            reduce_identity,
+                        )?
+                        .coerce_to(int_ty),
+                    ),
                 ))
             }
             Expr::Cmp(op, a, b) => {
-                let h = infer_hint_ctx(a, col_tys, ctx).or_else(|| infer_hint_ctx(b, col_tys, ctx));
+                let h = normalize_exec_scalar(
+                    join_scalar_hints(
+                        infer_hint_ctx(a, col_tys, ctx),
+                        infer_hint_ctx(b, col_tys, ctx),
+                    )
+                    .unwrap_or(ScalarType::I32),
+                );
                 Ok(Self::Cmp(
                     *op,
-                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, h, reduce_identity)?),
-                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, h, reduce_identity)?),
+                    Box::new(Self::compile_ctx(a, col_index, col_tys, ctx, Some(h), reduce_identity)?),
+                    Box::new(Self::compile_ctx(b, col_index, col_tys, ctx, Some(h), reduce_identity)?),
                 ))
             }
             Expr::Logic(op, a, b) => Ok(Self::Logic(
@@ -926,9 +978,14 @@ impl SlotExpr {
                 reduce_identity,
             )?))),
             Expr::If(c, t, f) => {
-                let vh = infer_hint_ctx(t, col_tys, ctx)
-                    .or_else(|| infer_hint_ctx(f, col_tys, ctx))
-                    .or(hint);
+                let vh = normalize_exec_scalar(
+                    join_scalar_hints(
+                        infer_hint_ctx(t, col_tys, ctx),
+                        infer_hint_ctx(f, col_tys, ctx),
+                    )
+                    .or(hint)
+                    .unwrap_or(ScalarType::I32),
+                );
                 Ok(Self::If(
                     Box::new(Self::compile_ctx(
                         c,
@@ -938,8 +995,8 @@ impl SlotExpr {
                         Some(ScalarType::Bool),
                         reduce_identity,
                     )?),
-                    Box::new(Self::compile_ctx(t, col_index, col_tys, ctx, vh, reduce_identity)?),
-                    Box::new(Self::compile_ctx(f, col_index, col_tys, ctx, vh, reduce_identity)?),
+                    Box::new(Self::compile_ctx(t, col_index, col_tys, ctx, Some(vh), reduce_identity)?.coerce_to(vh)),
+                    Box::new(Self::compile_ctx(f, col_index, col_tys, ctx, Some(vh), reduce_identity)?.coerce_to(vh)),
                 ))
             }
             Expr::Where(c, v) => {
@@ -1061,6 +1118,11 @@ impl SlotExpr {
                 ColBuffer::I32(v) => Val::I32(v[row]),
                 ColBuffer::U32(v) => Val::U32(v[row]),
             },
+            Self::ColBool(slot) => match &cols[*slot] {
+                ColBuffer::U32(v) => Val::Bool(v[row] != 0),
+                ColBuffer::I32(v) => Val::Bool(v[row] != 0),
+                ColBuffer::F32(v) => Val::Bool(v[row] != 0.0),
+            },
             Self::Param(v) => *v,
             Self::RowId => Val::U32(row as u32),
             Self::Local(id) => locals[*id],
@@ -1106,10 +1168,11 @@ impl SlotExpr {
             Self::Neg(a) => match a.eval_ext(cols, row, locals, nbs) {
                 Val::F32(x) => Val::F32(-x),
                 Val::I32(x) => Val::I32(x.wrapping_neg()),
+                Val::U32(x) => Val::U32(x.wrapping_neg()),
                 other => Val::F32(-other.as_f32()),
             },
             Self::Abs(a) => match a.eval_ext(cols, row, locals, nbs) {
-                Val::F32(x) => Val::F32(if x < 0.0 { -x } else { x }),
+                Val::F32(x) => Val::F32(x.abs()),
                 Val::I32(x) => Val::I32(if x < 0 { x.wrapping_neg() } else { x }),
                 other => other,
             },
@@ -1260,7 +1323,19 @@ impl SlotExpr {
                     };
                     Val::U32(r)
                 }
-                _ => Val::U32(0),
+                (la, rb) => {
+                    let x = la.as_u32();
+                    let y = rb.as_u32();
+                    let sh = y & 31;
+                    let r = match op {
+                        BinIntOp::BitAnd => x & y,
+                        BinIntOp::BitOr => x | y,
+                        BinIntOp::BitXor => x ^ y,
+                        BinIntOp::Shl => x.wrapping_shl(sh),
+                        BinIntOp::Shr => x.wrapping_shr(sh),
+                    };
+                    Val::U32(r)
+                }
             },
             Self::Cmp(op, a, b) => {
                 let res = match (a.eval_ext(cols, row, locals, nbs), b.eval_ext(cols, row, locals, nbs)) {
@@ -1386,13 +1461,11 @@ impl SlotExpr {
     }
 }
 
-/// Executes `steps` synchronous steps of `kernel` over typed `ColBuffer`s (`f32`, `i32`, `u32`).
-
 fn param_val_from_bits(p: &ParamSpec, raw_bits: u32) -> Val {
     match p.ty {
         ScalarType::F32 => Val::F32(f32::from_bits(raw_bits)),
-        ScalarType::I32 => Val::I32(raw_bits as i32),
-        ScalarType::U32 => Val::U32(raw_bits),
+        ScalarType::I32 | ScalarType::I16 => Val::I32(raw_bits as i32),
+        ScalarType::Bool => Val::Bool(raw_bits != 0),
         _ => Val::U32(raw_bits),
     }
 }
@@ -1401,6 +1474,7 @@ fn mask_narrow_u32(val: u32, declared_ty: ScalarType) -> u32 {
     match declared_ty {
         ScalarType::U8 => val & 0xFF,
         ScalarType::U16 => val & 0xFFFF,
+        ScalarType::Bool => u32::from(val != 0),
         _ => val,
     }
 }
@@ -1433,14 +1507,15 @@ fn eval_border_coord(coord: i32, dim: i32, border: StencilBorder) -> Option<usiz
     match border {
         StencilBorder::Clamp => Some(coord.clamp(0, dim - 1) as usize),
         StencilBorder::Reflect101 => {
-            let mut c = coord;
+            let dim64 = dim as i64;
+            let mut c = coord as i64;
             if c < 0 {
                 c = -c;
             }
-            if c >= dim {
-                c = 2 * dim - 2 - c;
+            if c >= dim64 {
+                c = 2 * dim64 - 2 - c;
             }
-            Some(c.clamp(0, dim - 1) as usize)
+            Some(c.clamp(0, dim64 - 1) as usize)
         }
         StencilBorder::Zero => {
             if coord >= 0 && coord < dim {
@@ -1553,7 +1628,7 @@ impl CompiledStencil2d {
 
         let mut step_lets = Vec::with_capacity(st.step_lets.len());
         for (ln, le) in &st.step_lets {
-            let lty = infer_hint_ctx(le, col_tys, &ctx).unwrap_or(ScalarType::F32);
+            let lty = infer_hint_ctx(le, col_tys, &ctx).unwrap_or(ScalarType::I32);
             let ce = SlotExpr::compile_ctx(le, col_index, col_tys, &mut ctx, Some(lty), ReduceOp::Add)?;
             let id = ctx.next_local;
             ctx.next_local += 1;
@@ -1588,6 +1663,12 @@ impl CompiledStencil2d {
                 ReduceOp::Add,
             )?;
             after_pass.push((*st_id, *st_ty, ce));
+        }
+
+        if st.passes > 1 {
+            for av in &st.accs {
+                ctx.locals.remove(&av.name);
+            }
         }
 
         let mut commits = Vec::with_capacity(st.commits.len());
@@ -1646,7 +1727,9 @@ impl CompiledStencil2d {
                 let b = match ty {
                     ScalarType::F32 => ColBuffer::F32(vec![0.0; cap]),
                     ScalarType::I32 | ScalarType::I16 => ColBuffer::I32(vec![0; cap]),
-                    ScalarType::U32 | ScalarType::U16 | ScalarType::U8 => ColBuffer::U32(vec![0; cap]),
+                    ScalarType::U32 | ScalarType::U16 | ScalarType::U8 | ScalarType::Bool => {
+                    ColBuffer::U32(vec![0; cap])
+                }
                     other => unreachable!("unsupported stencil output type {other:?}"),
                 };
                 (*slot, b)
@@ -1697,10 +1780,13 @@ impl CompiledStencil2d {
                             match (nx_opt, ny_opt) {
                                 (Some(nx), Some(ny)) => {
                                     let nb_row = ny * w_usize + nx;
-                                    for (ni, &(c_slot, _)) in self.nb_col_slots.iter().enumerate() {
+                                    for (ni, &(c_slot, c_ty)) in self.nb_col_slots.iter().enumerate() {
                                         nbs[ni] = match &slot_vecs[c_slot] {
                                             ColBuffer::F32(v) => Val::F32(v[nb_row]),
                                             ColBuffer::I32(v) => Val::I32(v[nb_row]),
+                                            ColBuffer::U32(v) if c_ty == ScalarType::Bool => {
+                                                Val::Bool(v[nb_row] != 0)
+                                            }
                                             ColBuffer::U32(v) => Val::U32(v[nb_row]),
                                         };
                                     }
@@ -1709,7 +1795,8 @@ impl CompiledStencil2d {
                                     for (ni, &(_, c_ty)) in self.nb_col_slots.iter().enumerate() {
                                         nbs[ni] = match c_ty {
                                             ScalarType::F32 => Val::F32(0.0),
-                                            ScalarType::I32 => Val::I32(0),
+                                            ScalarType::I32 | ScalarType::I16 => Val::I32(0),
+                                            ScalarType::Bool => Val::Bool(false),
                                             _ => Val::U32(0),
                                         };
                                     }
@@ -1879,8 +1966,13 @@ fn run_spec_kernel_inner(
             .find_column(c)
             .map(|cs| cs.ty)
             .unwrap_or_else(|| buf.scalar_type());
+        let logical_ty = if decl_ty == ScalarType::Bool && buf.scalar_type() == ScalarType::U32 {
+            ScalarType::Bool
+        } else {
+            buf.scalar_type()
+        };
         col_index.insert(c.clone(), idx);
-        col_tys.insert(c.clone(), buf.scalar_type());
+        col_tys.insert(c.clone(), logical_ty);
         declared_col_tys.insert(c.clone(), decl_ty);
         slot_vecs.push(buf.clone());
     }
@@ -1986,7 +2078,9 @@ fn run_spec_kernel_inner(
             let buf = match decl_ty {
                 ScalarType::F32 => ColBuffer::F32(vec![0.0; cap]),
                 ScalarType::I32 | ScalarType::I16 => ColBuffer::I32(vec![0; cap]),
-                ScalarType::U32 | ScalarType::U16 | ScalarType::U8 => ColBuffer::U32(vec![0; cap]),
+                ScalarType::U32 | ScalarType::U16 | ScalarType::U8 | ScalarType::Bool => {
+                    ColBuffer::U32(vec![0; cap])
+                }
                 other => unreachable!("unsupported hot column type {other:?}"),
             };
             (*slot, buf)
@@ -2016,6 +2110,9 @@ fn run_spec_kernel_inner(
                     (ColBuffer::I32(dst), Val::I32(v)) => dst[r] = mask_narrow_i32(v, *decl_ty),
                     (ColBuffer::I32(dst), Val::U32(v)) => dst[r] = mask_narrow_i32(v as i32, *decl_ty),
                     (ColBuffer::I32(dst), val) => dst[r] = mask_narrow_i32(val.as_f32() as i32, *decl_ty),
+                    (ColBuffer::U32(dst), val) if *decl_ty == ScalarType::Bool => {
+                        dst[r] = u32::from(val.as_bool())
+                    }
                     (ColBuffer::U32(dst), Val::U32(v)) => dst[r] = mask_narrow_u32(v, *decl_ty),
                     (ColBuffer::U32(dst), Val::I32(v)) => dst[r] = mask_narrow_u32(v as u32, *decl_ty),
                     (ColBuffer::U32(dst), val) => dst[r] = mask_narrow_u32(val.as_f32() as u32, *decl_ty),
@@ -2027,31 +2124,32 @@ fn run_spec_kernel_inner(
             std::mem::swap(&mut slot_vecs[*slot], buf);
         }
 
-        // Phase B: synchronous post-update prefix scans (`exclusive` / `inclusive`)
-        // and deterministic stream compactions (`0..matched` active indices + `0xFFFFFFFF` / `-1` tail).
+        // Phase B: evaluate `compact` predicates against post-update, pre-scan state
+        // (matching CPU MLIR, SPIR-V, and WGSL), then commit scan and compact outputs.
+        let mut pending_scans: Vec<(usize, ColBuffer)> = Vec::with_capacity(compiled_scans.len());
         for &(slot, target_ty, decl_ty, mode, op, ref s_expr) in &compiled_scans {
-            match target_ty {
+            let buf = match target_ty {
                 ScalarType::F32 => {
                     let mut out_v = vec![0.0f32; cap];
-                    let mut acc = op.identity_f32() as f64;
+                    let mut acc = op.identity_f32();
                     for (r, dst) in out_v.iter_mut().enumerate() {
-                        let x = s_expr.eval(&slot_vecs, r).as_f32() as f64;
+                        let x = s_expr.eval(&slot_vecs, r).as_f32();
                         match mode {
                             ScanMode::Exclusive => {
-                                *dst = acc as f32;
-                                acc = op.combine_f64(acc, x);
+                                *dst = acc;
+                                acc = op.combine_f32(acc, x);
                             }
                             ScanMode::Inclusive => {
-                                acc = op.combine_f64(acc, x);
-                                *dst = acc as f32;
+                                acc = op.combine_f32(acc, x);
+                                *dst = acc;
                             }
                         }
                     }
-                    slot_vecs[slot] = ColBuffer::F32(out_v);
+                    ColBuffer::F32(out_v)
                 }
                 ScalarType::I32 => {
                     let mut out_v = vec![0i32; cap];
-                    let mut acc = op.identity_i32();
+                    let mut acc = op.identity_i32_for(decl_ty);
                     for (r, dst) in out_v.iter_mut().enumerate() {
                         let x = s_expr.eval(&slot_vecs, r).as_i32();
                         match mode {
@@ -2065,11 +2163,11 @@ fn run_spec_kernel_inner(
                             }
                         }
                     }
-                    slot_vecs[slot] = ColBuffer::I32(out_v);
+                    ColBuffer::I32(out_v)
                 }
                 ScalarType::U32 => {
                     let mut out_v = vec![0u32; cap];
-                    let mut acc = op.identity_u32();
+                    let mut acc = op.identity_u32_for(decl_ty);
                     for (r, dst) in out_v.iter_mut().enumerate() {
                         let x = s_expr.eval(&slot_vecs, r).as_u32();
                         match mode {
@@ -2083,14 +2181,16 @@ fn run_spec_kernel_inner(
                             }
                         }
                     }
-                    slot_vecs[slot] = ColBuffer::U32(out_v);
+                    ColBuffer::U32(out_v)
                 }
                 other => unreachable!("unsupported scan destination type {other:?}"),
-            }
+            };
+            pending_scans.push((slot, buf));
         }
 
+        let mut pending_compacts: Vec<(usize, ColBuffer)> = Vec::with_capacity(compiled_compacts.len());
         for &(slot, target_ty, ref pred_expr) in &compiled_compacts {
-            match target_ty {
+            let buf = match target_ty {
                 ScalarType::U32 => {
                     let mut out_v = vec![u32::MAX; cap];
                     let mut write_idx = 0usize;
@@ -2100,7 +2200,7 @@ fn run_spec_kernel_inner(
                             write_idx += 1;
                         }
                     }
-                    slot_vecs[slot] = ColBuffer::U32(out_v);
+                    ColBuffer::U32(out_v)
                 }
                 ScalarType::I32 => {
                     let mut out_v = vec![-1i32; cap];
@@ -2111,10 +2211,17 @@ fn run_spec_kernel_inner(
                             write_idx += 1;
                         }
                     }
-                    slot_vecs[slot] = ColBuffer::I32(out_v);
+                    ColBuffer::I32(out_v)
                 }
                 other => unreachable!("unsupported compact destination type {other:?}"),
-            }
+            };
+            pending_compacts.push((slot, buf));
+        }
+        for (slot, buf) in pending_scans {
+            slot_vecs[slot] = buf;
+        }
+        for (slot, buf) in pending_compacts {
+            slot_vecs[slot] = buf;
         }
 
         if let Some((gw, gh)) = grid_dims {
@@ -2139,26 +2246,6 @@ fn run_spec_kernel_inner(
     }
 
     Ok(outputs)
-}
-
-/// Backwards-compatible `f32`-only wrapper around `run_spec_kernel_typed`.
-pub fn run_spec_kernel_steps(
-    table: &TableSpec,
-    kernel: &KernelSpec,
-    columns: &mut HashMap<String, Vec<f32>>,
-    steps: usize,
-) -> Result<Vec<f32>, String> {
-    let mut typed: HashMap<String, ColBuffer> = columns
-        .iter()
-        .map(|(k, v)| (k.clone(), ColBuffer::F32(v.clone())))
-        .collect();
-    let outs = run_spec_kernel_typed(table, kernel, &mut typed, steps)?;
-    for (k, buf) in typed {
-        if let ColBuffer::F32(v) = buf {
-            columns.insert(k, v);
-        }
-    }
-    Ok(outs)
 }
 
 #[cfg(test)]
@@ -2430,30 +2517,6 @@ mod tests {
         assert_eq!(eval_lookup_index(5, 1, LookupMode::Reflect101), 0);
 
         // 4) End-to-end Spec interpreter execution with hygienic `(def ...)` + 1D/2D lookups + math
-        let src = r#"
-        (spec dsp_interp
-          (def (sq u) (* u u))
-          (def (rms2 a b) (sqrt (* 0.5 (+ (sq a) (sq b)))))
-          (def (gain_from_oct oct) (exp2 oct))
-
-          (table Buf (key id u32) (capacity 4)
-            (grid gw gh)
-            (param gw i32 2 (range 1 16))
-            (param gh i32 2 (range 1 16))
-            (col ring f32)
-            (col oct_lut f32)
-            (col out_v f32))
-
-          (kernel step_dsp (table Buf)
-            (update out_v
-              (let ((u 10.0)
-                    (prev (lookup ring (- (to_i32 id) 1) wrap))
-                    (oct (lookup_2d oct_lut (& (to_i32 id) 1) -1 reflect101)))
-                (+ u (* (gain_from_oct oct) (+ (rms2 prev prev) (log2 4.0)))))))
-            (reduce add out_v))
-        "#;
-        // Fix `kernel` parens above cleanly:
-        let _ = src;
         let clean_src = r#"
         (spec dsp_interp
           (def (sq u) (* u u))
@@ -2549,5 +2612,120 @@ mod tests {
         )
         .unwrap();
         assert_eq!(multi, vec![18.0, 1.0, 9.0, 18.0, 1.0, 9.0]);
+    }
+
+    #[test]
+    fn kernel_updates_bool_col_and_i16_exclusive_min_scan_uses_i16_max_identity() {
+        let src = r#"
+        (spec bool_and_i16_scan
+          (table T (key id u32) (capacity 4)
+            (col flag bool)
+            (col x i16)
+            (col dst_i16 i16))
+          (kernel k_main (table T)
+            (update flag (not flag))
+            (scan exclusive min dst_i16 x)))
+        "#;
+        let spec = parse_spec_sexp(src).expect("parse bool_and_i16_scan");
+        let mut cols = HashMap::new();
+        cols.insert("flag".to_string(), ColBuffer::U32(vec![0, 1, 0, 1]));
+        cols.insert("x".to_string(), ColBuffer::I32(vec![10, 4, 20, -2]));
+        cols.insert("dst_i16".to_string(), ColBuffer::I32(vec![0; 4]));
+
+        let _ = run_spec_kernel_typed_with_params(&spec.tables[0], &spec.kernels[0], &mut cols, None, 1)
+            .expect("run bool_and_i16_scan");
+        assert_eq!(cols["flag"], ColBuffer::U32(vec![1, 0, 1, 0]));
+        assert_eq!(cols["dst_i16"], ColBuffer::I32(vec![32767, 10, 4, 4]));
+    }
+
+    #[test]
+    fn round3_let_i32_literal_preserves_full_precision_under_f32_body_hint() {
+        let src = r#"
+        (spec let_i32_prec
+          (table T (key id u32) (capacity 1) (col out_f f32))
+          (kernel k (table T)
+            (equivalence (exact_bits true))
+            (update out_f (let ((n 2147483647)) (to_f32 (- n 2147483640))))))
+        "#;
+        let spec = parse_spec_sexp(src).expect("parse let_i32_prec");
+        let mut cols = HashMap::new();
+        cols.insert("out_f".to_string(), ColBuffer::F32(vec![0.0]));
+        run_spec_kernel_typed_with_params(&spec.tables[0], &spec.kernels[0], &mut cols, None, 1)
+            .expect("run let_i32_prec");
+        assert_eq!(cols["out_f"], ColBuffer::F32(vec![7.0]));
+    }
+
+    #[test]
+    fn round4_stencil_let_i32_truncates_and_bool_col_normalizes() {
+        let stencil_src = r#"
+        (spec stencil_i32_let
+          (table G (key id u32) (capacity 1)
+            (grid w h)
+            (param w i32 1 (range 1 1))
+            (param h i32 1 (range 1 1))
+            (col src i32 (range 0 10))
+            (col out i32 (range 0 10)))
+          (kernel k (table G)
+            (stencil_2d
+              (axis x)
+              (radius 0 0)
+              (border clamp)
+              (acc (a i32 0))
+              (step
+                (let q (/ 7 2))
+                (next (a (+ a q))))
+              (commit (update out a)))))
+        "#;
+        let spec = parse_spec_sexp(stencil_src).expect("parse stencil_i32_let");
+        let mut cols = HashMap::new();
+        cols.insert("src".to_string(), ColBuffer::I32(vec![1]));
+        cols.insert("out".to_string(), ColBuffer::I32(vec![0]));
+        run_spec_kernel_typed_with_params(&spec.tables[0], &spec.kernels[0], &mut cols, None, 1)
+            .expect("run stencil_i32_let");
+        assert_eq!(cols["out"], ColBuffer::I32(vec![3]));
+
+        let bool_src = r#"
+        (spec bool_norm
+          (table T (key id u32) (capacity 2) (col flag bool) (col out bool))
+          (kernel k (table T) (update out flag)))
+        "#;
+        let bspec = parse_spec_sexp(bool_src).expect("parse bool_norm");
+        let mut bcols = HashMap::new();
+        bcols.insert("flag".to_string(), ColBuffer::U32(vec![2, 0]));
+        bcols.insert("out".to_string(), ColBuffer::U32(vec![0, 1]));
+        run_spec_kernel_typed_with_params(&bspec.tables[0], &bspec.kernels[0], &mut bcols, None, 2)
+            .expect("run bool_norm");
+        assert_eq!(bcols["out"], ColBuffer::U32(vec![1, 0]));
+    }
+
+    #[test]
+    fn round5_mixed_numeric_promotion_and_branch_coercion_match_ir() {
+        let src = r#"
+        (spec mix_promo
+          (table T (key id u32) (capacity 4)
+            (col xi i32)
+            (col yf f32)
+            (col ou u32)
+            (col ol u32)
+            (col oi i32))
+          (kernel k (table T)
+            (update yf (* id 0.5))
+            (update ou (+ id xi))
+            (update ol (let ((step 16777217)) (+ id step)))
+            (update oi (if false 1.0 xi))))
+        "#;
+        let spec = parse_spec_sexp(src).expect("parse mix_promo");
+        let mut cols = HashMap::new();
+        cols.insert("xi".to_string(), ColBuffer::I32(vec![-1, 16_777_217, 0, 0]));
+        cols.insert("yf".to_string(), ColBuffer::F32(vec![0.0; 4]));
+        cols.insert("ou".to_string(), ColBuffer::U32(vec![0; 4]));
+        cols.insert("ol".to_string(), ColBuffer::U32(vec![0; 4]));
+        cols.insert("oi".to_string(), ColBuffer::I32(vec![0; 4]));
+        run_spec_kernel_typed_with_params(&spec.tables[0], &spec.kernels[0], &mut cols, None, 4)
+            .expect("run mix_promo");
+        assert_eq!(cols["yf"], ColBuffer::F32(vec![0.0, 0.5, 1.0, 1.5]));
+        assert_eq!(cols["ou"], ColBuffer::U32(vec![u32::MAX, 16_777_218, 2, 3]));
+        assert_eq!(cols["ol"], ColBuffer::U32(vec![16_777_217, 16_777_218, 16_777_219, 16_777_220]));
+        assert_eq!(cols["oi"], ColBuffer::I32(vec![-1, 16_777_216, 0, 0]));
     }
 }

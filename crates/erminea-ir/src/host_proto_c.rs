@@ -1,23 +1,17 @@
 //! Zero-overhead C11 single-header emitter (`<stdatomic.h>` + `alignas(64)` + `restrict` views & procs)
 //! for `HostSpecModule` + `HostScheduleDef` (`aos` <-> `soa` <-> `(groups ...)` physical layout switching).
 
+use crate::host_c_common::find_group_for_field;
 use crate::host_proc_c::{
     emit_foreign_tables_c11, emit_host_consts_c11, emit_host_domains_c11, emit_host_procs_c11,
     proc_touched_foreign_tables,
 };
 use erminea_spec::host_proc::{ProcParamTy, ProcRetTy};
 use erminea_spec::host_proto::{
-    HostColumnGroup, HostFieldDef, HostFieldTy, HostLayoutMode, HostProtocolDef, HostScheduleDef,
+    HostFieldDef, HostFieldTy, HostLayoutMode, HostProtocolDef, HostScheduleDef,
     HostSingleOwnerDef, HostSpecModule, HostTableDef, HostTransitionKind,
 };
 use std::fmt::Write as _;
-
-fn find_group_for_field<'a>(groups: &'a [HostColumnGroup], field: &str) -> &'a HostColumnGroup {
-    groups
-        .iter()
-        .find(|g| g.fields.iter().any(|f| f == field))
-        .expect("validated group partition must cover every field")
-}
 
 fn field_access_expr(mode: &HostLayoutMode, field: &str, idx_expr: &str) -> String {
     match mode {
@@ -31,7 +25,6 @@ fn field_access_expr(mode: &HostLayoutMode, field: &str, idx_expr: &str) -> Stri
                 format!("t->_priv_grp_{}[{idx_expr}]._f_{field}", g.name)
             }
         }
-        HostLayoutMode::AoSoA8Interleaved => unreachable!("rejected when pinned"),
     }
 }
 
@@ -53,6 +46,15 @@ fn c_view_bind_stmt(mode: &HostLayoutMode, f: &HostFieldDef, idx_expr: &str) -> 
     }
 }
 
+fn max_fields_align<'a>(fields: impl IntoIterator<Item = &'a HostFieldDef>) -> usize {
+    fields
+        .into_iter()
+        .filter_map(|f| f.align)
+        .max()
+        .unwrap_or(64)
+        .max(64)
+}
+
 fn emit_packed_struct_for_fields(out: &mut String, struct_name: &str, fields: &[&HostFieldDef]) {
     out.push_str("typedef struct {\n");
     for f in fields {
@@ -69,7 +71,7 @@ fn emit_packed_struct_for_fields(out: &mut String, struct_name: &str, fields: &[
         .copied()
         .filter(|f| matches!(f.ty, HostFieldTy::Scalar(_)))
         .collect();
-    scalar_fields.sort_by(|a, b| b.ty.align_bytes().cmp(&a.ty.align_bytes()));
+    scalar_fields.sort_by_key(|a| std::cmp::Reverse(a.ty.align_bytes()));
     for f in scalar_fields {
         if let HostFieldTy::Scalar(s) = f.ty {
             let _ = writeln!(out, "    {} _f_{};", s.c_type(), f.name);
@@ -101,7 +103,7 @@ fn emit_aos_or_group_row_structs(out: &mut String, tbl: &HostTableDef, mode: &Ho
                 }
             }
         }
-        HostLayoutMode::Soa | HostLayoutMode::AoSoA8Interleaved => {}
+        HostLayoutMode::Soa => {}
     }
 }
 
@@ -111,7 +113,7 @@ fn has_flat_col_ptr(mode: &HostLayoutMode, field_name: &str) -> bool {
         HostLayoutMode::Groups(gs) => gs
             .iter()
             .any(|g| g.fields.len() == 1 && g.fields[0] == field_name),
-        HostLayoutMode::Aos | HostLayoutMode::AoSoA8Interleaved => false,
+        HostLayoutMode::Aos => false,
     }
 }
 
@@ -119,25 +121,90 @@ fn emit_col_ptr_accessors(out: &mut String, tbl: &HostTableDef, mode: &HostLayou
     let tname = &tbl.name;
     let mut emitted = false;
     for f in &tbl.fields {
-        if let HostFieldTy::Scalar(s) = f.ty {
-            if has_flat_col_ptr(mode, &f.name) {
-                let cty = s.c_type();
-                let _ = writeln!(
-                    out,
-                    "static inline const {cty} *{tname}_col_ptr_{}(const {tname} *t) {{ return t->_priv_col_{}; }}",
-                    f.name, f.name
-                );
-                let _ = writeln!(
-                    out,
-                    "static inline {cty} *{tname}_col_mut_ptr_{}({tname} *t) {{ return t->_priv_col_{}; }}",
-                    f.name, f.name
-                );
-                emitted = true;
+        if has_flat_col_ptr(mode, &f.name) {
+            match f.ty {
+                HostFieldTy::Scalar(s) => {
+                    let cty = s.c_type();
+                    let _ = writeln!(
+                        out,
+                        "static inline const {cty} *{tname}_col_ptr_{}(const {tname} *t) {{ return t->_priv_col_{}; }}",
+                        f.name, f.name
+                    );
+                    let _ = writeln!(
+                        out,
+                        "static inline {cty} *{tname}_col_mut_ptr_{}({tname} *t) {{ return t->_priv_col_{}; }}",
+                        f.name, f.name
+                    );
+                    emitted = true;
+                }
+                HostFieldTy::Array { elem, len } => {
+                    let cty = elem.c_type();
+                    let _ = writeln!(
+                        out,
+                        "static inline const {cty} (*{tname}_col_ptr_{}(const {tname} *t))[{len}] {{ return (const {cty} (*)[{len}])t->_priv_col_{}; }}",
+                        f.name, f.name
+                    );
+                    let _ = writeln!(
+                        out,
+                        "static inline {cty} (*{tname}_col_mut_ptr_{}({tname} *t))[{len}] {{ return t->_priv_col_{}; }}",
+                        f.name, f.name
+                    );
+                    emitted = true;
+                }
             }
         }
     }
     if emitted {
         out.push('\n');
+    }
+}
+
+fn unemitted_bridge_tables<'a>(
+    spec: &'a HostSpecModule,
+    emitted_tables: &[&str],
+) -> Vec<&'a HostTableDef> {
+    if spec.kernel_bridges.is_empty() {
+        return Vec::new();
+    }
+    let all_tables: Vec<&HostTableDef> = std::iter::once(&spec.table)
+        .chain(spec.extra_tables.iter())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    let mut seen: Vec<&str> = emitted_tables.to_vec();
+    for kb in &spec.kernel_bridges {
+        if let Some(tbl) = all_tables
+            .iter()
+            .copied()
+            .find(|tbl| kb.cols.iter().all(|c| tbl.find_field(c).is_some()))
+        {
+            if !seen.contains(&tbl.name.as_str()) {
+                seen.push(tbl.name.as_str());
+                out.push(tbl);
+            }
+        }
+    }
+    out
+}
+
+fn emit_unemitted_bridge_tables_c11(
+    out: &mut String,
+    spec: &HostSpecModule,
+    sched: &HostScheduleDef,
+    emitted_tables: &[&str],
+) {
+    let empty_so = HostSingleOwnerDef {
+        target_table: String::new(),
+        passes: Vec::new(),
+        procs: Vec::new(),
+    };
+    for tbl in unemitted_bridge_tables(spec, emitted_tables) {
+        let mode = if sched.table_name == tbl.name {
+            &sched.mode
+        } else {
+            &HostLayoutMode::Soa
+        };
+        emit_single_owner_table_and_passes(out, spec, tbl, &empty_so, mode, &tbl.name, false);
     }
 }
 
@@ -269,8 +336,18 @@ fn emit_single_owner_table_and_passes(
             }
             HostLayoutMode::Soa => {
                 for f in &tbl.fields {
-                    if let HostFieldTy::Scalar(s) = f.ty {
-                        let _ = writeln!(out, "    {} *_priv_col_{};", s.c_type(), f.name);
+                    match f.ty {
+                        HostFieldTy::Scalar(s) => {
+                            let _ = writeln!(out, "    {} *_priv_col_{};", s.c_type(), f.name);
+                        }
+                        HostFieldTy::Array { elem, len } => {
+                            let _ = writeln!(
+                                out,
+                                "    {} (*_priv_col_{})[{len}];",
+                                elem.c_type(),
+                                f.name
+                            );
+                        }
                     }
                 }
             }
@@ -278,8 +355,18 @@ fn emit_single_owner_table_and_passes(
                 for g in gs {
                     if g.fields.len() == 1 {
                         let f = tbl.find_field(&g.fields[0]).unwrap();
-                        if let HostFieldTy::Scalar(s) = f.ty {
-                            let _ = writeln!(out, "    {} *_priv_col_{};", s.c_type(), f.name);
+                        match f.ty {
+                            HostFieldTy::Scalar(s) => {
+                                let _ = writeln!(out, "    {} *_priv_col_{};", s.c_type(), f.name);
+                            }
+                            HostFieldTy::Array { elem, len } => {
+                                let _ = writeln!(
+                                    out,
+                                    "    {} (*_priv_col_{})[{len}];",
+                                    elem.c_type(),
+                                    f.name
+                                );
+                            }
                         }
                     } else {
                         let _ = writeln!(
@@ -290,7 +377,6 @@ fn emit_single_owner_table_and_passes(
                     }
                 }
             }
-            HostLayoutMode::AoSoA8Interleaved => unreachable!(),
         }
         let _ = writeln!(out, "}} {tname};\n");
 
@@ -304,17 +390,35 @@ fn emit_single_owner_table_and_passes(
             out,
             "static inline bool {fn_prefix}_reserve({tname} *t, uint32_t min_cap) {{"
         );
+        let max_align: usize = tbl
+            .fields
+            .iter()
+            .filter_map(|f| f.align)
+            .max()
+            .unwrap_or(64)
+            .max(64);
+        let max_am = max_align - 1;
         out.push_str("    if (!t || min_cap == 0u) return false;\n");
         out.push_str("    if (min_cap <= t->cap && t->_priv_arena != NULL) return true;\n");
         match mode {
             HostLayoutMode::Aos => {
                 let _ = writeln!(
                     out,
+                    "    if ((size_t)min_cap > (SIZE_MAX - {max_am}u) / sizeof({tname}_AosRow)) return false;"
+                );
+                let _ = writeln!(
+                    out,
                     "    size_t raw_bytes = (size_t)min_cap * sizeof({tname}_AosRow);"
                 );
-                out.push_str("    size_t total_bytes = (raw_bytes + 63u) & ~(size_t)63u;\n");
-                out.push_str("    void *mem = NULL;\n");
-                out.push_str("    if (posix_memalign(&mem, 64u, total_bytes) != 0 || !mem) return false;\n");
+                let _ = writeln!(
+                    out,
+                    "    size_t total_bytes = (raw_bytes + {max_am}u) & ~(size_t){max_am}u;"
+                );
+                let _ = writeln!(
+                    out,
+                    "    void *mem = aligned_alloc({max_align}u, total_bytes ? total_bytes : {max_align}u);"
+                );
+                out.push_str("    if (!mem) return false;\n");
                 out.push_str("    memset(mem, 0, total_bytes);\n");
                 let _ = writeln!(
                     out,
@@ -328,45 +432,79 @@ fn emit_single_owner_table_and_passes(
             HostLayoutMode::Soa => {
                 out.push_str("    size_t total_bytes = 0u;\n");
                 for f in &tbl.fields {
-                    if let HostFieldTy::Scalar(s) = f.ty {
-                        let _ = writeln!(out, "    size_t off_{} = total_bytes;", f.name);
-                        let _ = writeln!(
-                            out,
-                            "    total_bytes += (((size_t)min_cap * sizeof({})) + 63u) & ~(size_t)63u;",
-                            s.c_type()
-                        );
-                    }
+                    let fa = f.align.unwrap_or(64).max(64);
+                    let fam = fa - 1;
+                    let elem_sz = match f.ty {
+                        HostFieldTy::Scalar(s) => format!("sizeof({})", s.c_type()),
+                        HostFieldTy::Array { elem, len } => {
+                            format!("(sizeof({}) * {len}u)", elem.c_type())
+                        }
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    if (total_bytes > SIZE_MAX - {fam}u) return false; total_bytes = (total_bytes + {fam}u) & ~(size_t){fam}u;"
+                    );
+                    let _ = writeln!(out, "    size_t off_{} = total_bytes;", f.name);
+                    let _ = writeln!(
+                        out,
+                        "    if ((size_t)min_cap > (SIZE_MAX - {max_am}u) / {elem_sz}) return false;"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    {{ size_t _cb = (((size_t)min_cap * {elem_sz}) + {max_am}u) & ~(size_t){max_am}u; if (_cb > SIZE_MAX - total_bytes) return false; total_bytes += _cb; }}"
+                    );
                 }
-                out.push_str("    void *mem = NULL;\n");
-                out.push_str("    if (posix_memalign(&mem, 64u, total_bytes) != 0 || !mem) return false;\n");
+                let _ = writeln!(
+                    out,
+                    "    void *mem = aligned_alloc({max_align}u, total_bytes ? total_bytes : {max_align}u);"
+                );
+                out.push_str("    if (!mem) return false;\n");
                 out.push_str("    memset(mem, 0, total_bytes);\n");
                 out.push_str("    uint8_t *base = (uint8_t *)mem;\n");
                 for f in &tbl.fields {
-                    if let HostFieldTy::Scalar(s) = f.ty {
-                        let _ = writeln!(
-                            out,
-                            "    {} *next_{} = ({} *)(base + off_{});",
-                            s.c_type(),
-                            f.name,
-                            s.c_type(),
-                            f.name
-                        );
-                        let _ = writeln!(
-                            out,
-                            "    if (t->_priv_col_{} && t->cap > 0u) memcpy(next_{}, t->_priv_col_{}, (size_t)t->cap * sizeof({}));",
-                            f.name,
-                            f.name,
-                            f.name,
-                            s.c_type()
-                        );
+                    match f.ty {
+                        HostFieldTy::Scalar(s) => {
+                            let _ = writeln!(
+                                out,
+                                "    {} *next_{} = ({} *)(base + off_{});",
+                                s.c_type(),
+                                f.name,
+                                s.c_type(),
+                                f.name
+                            );
+                            let _ = writeln!(
+                                out,
+                                "    if (t->_priv_col_{} && t->cap > 0u) memcpy(next_{}, t->_priv_col_{}, (size_t)t->cap * sizeof({}));",
+                                f.name,
+                                f.name,
+                                f.name,
+                                s.c_type()
+                            );
+                        }
+                        HostFieldTy::Array { elem, len } => {
+                            let _ = writeln!(
+                                out,
+                                "    {} (*next_{})[{len}] = ({} (*)[{len}])(base + off_{});",
+                                elem.c_type(),
+                                f.name,
+                                elem.c_type(),
+                                f.name
+                            );
+                            let _ = writeln!(
+                                out,
+                                "    if (t->_priv_col_{} && t->cap > 0u) memcpy(next_{}, t->_priv_col_{}, (size_t)t->cap * sizeof({}) * {len}u);",
+                                f.name,
+                                f.name,
+                                f.name,
+                                elem.c_type()
+                            );
+                        }
                     }
                 }
                 out.push_str("    free(t->_priv_arena);\n");
                 out.push_str("    t->_priv_arena = mem;\n");
                 for f in &tbl.fields {
-                    if matches!(f.ty, HostFieldTy::Scalar(_)) {
-                        let _ = writeln!(out, "    t->_priv_col_{} = next_{};", f.name, f.name);
-                    }
+                    let _ = writeln!(out, "    t->_priv_col_{} = next_{};", f.name, f.name);
                 }
                 out.push_str("    t->cap = min_cap;\n    return true;\n}\n\n");
             }
@@ -375,47 +513,87 @@ fn emit_single_owner_table_and_passes(
                 for g in gs {
                     if g.fields.len() == 1 {
                         let f = tbl.find_field(&g.fields[0]).unwrap();
-                        if let HostFieldTy::Scalar(s) = f.ty {
-                            let _ = writeln!(out, "    size_t off_c_{} = total_bytes;", f.name);
-                            let _ = writeln!(
-                                out,
-                                "    total_bytes += (((size_t)min_cap * sizeof({})) + 63u) & ~(size_t)63u;",
-                                s.c_type()
-                            );
-                        }
+                        let elem_sz = match f.ty {
+                            HostFieldTy::Scalar(s) => format!("sizeof({})", s.c_type()),
+                            HostFieldTy::Array { elem, len } => {
+                                format!("(sizeof({}) * {len}u)", elem.c_type())
+                            }
+                        };
+                        let fa = f.align.unwrap_or(64).max(64);
+                        let fam = fa - 1;
+                        let _ = writeln!(
+                            out,
+                            "    if (total_bytes > SIZE_MAX - {fam}u) return false; total_bytes = (total_bytes + {fam}u) & ~(size_t){fam}u;"
+                        );
+                        let _ = writeln!(out, "    size_t off_c_{} = total_bytes;", f.name);
+                        let _ = writeln!(
+                            out,
+                            "    if ((size_t)min_cap > (SIZE_MAX - {max_am}u) / {elem_sz}) return false;"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "    {{ size_t _cb = (((size_t)min_cap * {elem_sz}) + {max_am}u) & ~(size_t){max_am}u; if (_cb > SIZE_MAX - total_bytes) return false; total_bytes += _cb; }}"
+                        );
                     } else {
                         let gty = format!("{tname}_Grp_{}", g.name);
                         let _ = writeln!(out, "    size_t off_g_{} = total_bytes;", g.name);
                         let _ = writeln!(
                             out,
-                            "    total_bytes += (((size_t)min_cap * sizeof({gty})) + 63u) & ~(size_t)63u;"
+                            "    if ((size_t)min_cap > (SIZE_MAX - {max_am}u) / sizeof({gty})) return false;"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "    {{ size_t _cb = (((size_t)min_cap * sizeof({gty})) + {max_am}u) & ~(size_t){max_am}u; if (_cb > SIZE_MAX - total_bytes) return false; total_bytes += _cb; }}"
                         );
                     }
                 }
-                out.push_str("    void *mem = NULL;\n");
-                out.push_str("    if (posix_memalign(&mem, 64u, total_bytes) != 0 || !mem) return false;\n");
+                let _ = writeln!(
+                    out,
+                    "    void *mem = aligned_alloc({max_align}u, total_bytes ? total_bytes : {max_align}u);"
+                );
+                out.push_str("    if (!mem) return false;\n");
                 out.push_str("    memset(mem, 0, total_bytes);\n");
                 out.push_str("    uint8_t *base = (uint8_t *)mem;\n");
                 for g in gs {
                     if g.fields.len() == 1 {
                         let f = tbl.find_field(&g.fields[0]).unwrap();
-                        if let HostFieldTy::Scalar(s) = f.ty {
-                            let _ = writeln!(
-                                out,
-                                "    {} *next_c_{} = ({} *)(base + off_c_{});",
-                                s.c_type(),
-                                f.name,
-                                s.c_type(),
-                                f.name
-                            );
-                            let _ = writeln!(
-                                out,
-                                "    if (t->_priv_col_{} && t->cap > 0u) memcpy(next_c_{}, t->_priv_col_{}, (size_t)t->cap * sizeof({}));",
-                                f.name,
-                                f.name,
-                                f.name,
-                                s.c_type()
-                            );
+                        match f.ty {
+                            HostFieldTy::Scalar(s) => {
+                                let _ = writeln!(
+                                    out,
+                                    "    {} *next_c_{} = ({} *)(base + off_c_{});",
+                                    s.c_type(),
+                                    f.name,
+                                    s.c_type(),
+                                    f.name
+                                );
+                                let _ = writeln!(
+                                    out,
+                                    "    if (t->_priv_col_{} && t->cap > 0u) memcpy(next_c_{}, t->_priv_col_{}, (size_t)t->cap * sizeof({}));",
+                                    f.name,
+                                    f.name,
+                                    f.name,
+                                    s.c_type()
+                                );
+                            }
+                            HostFieldTy::Array { elem, len } => {
+                                let _ = writeln!(
+                                    out,
+                                    "    {} (*next_c_{})[{len}] = ({} (*)[{len}])(base + off_c_{});",
+                                    elem.c_type(),
+                                    f.name,
+                                    elem.c_type(),
+                                    f.name
+                                );
+                                let _ = writeln!(
+                                    out,
+                                    "    if (t->_priv_col_{} && t->cap > 0u) memcpy(next_c_{}, t->_priv_col_{}, (size_t)t->cap * sizeof({}) * {len}u);",
+                                    f.name,
+                                    f.name,
+                                    f.name,
+                                    elem.c_type()
+                                );
+                            }
                         }
                     } else {
                         let gty = format!("{tname}_Grp_{}", g.name);
@@ -443,7 +621,6 @@ fn emit_single_owner_table_and_passes(
                 }
                 out.push_str("    t->cap = min_cap;\n    return true;\n}\n\n");
             }
-            HostLayoutMode::AoSoA8Interleaved => unreachable!(),
         }
     } else {
         let cap = tbl.cap;
@@ -451,27 +628,14 @@ fn emit_single_owner_table_and_passes(
         out.push_str("typedef struct {\n");
         match mode {
             HostLayoutMode::Aos => {
-                let _ = writeln!(out, "    alignas(64) {tname}_AosRow _priv_rows[{cap}];");
+                let row_align = max_fields_align(&tbl.fields);
+                let _ = writeln!(out, "    alignas({row_align}) {tname}_AosRow _priv_rows[{cap}];");
             }
             HostLayoutMode::Soa => {
                 for f in &tbl.fields {
-                    if let HostFieldTy::Scalar(s) = f.ty {
-                        let a = f.align.unwrap_or(64);
-                        let _ = writeln!(
-                            out,
-                            "    alignas({a}) {} _priv_col_{}[{cap}];",
-                            s.c_type(),
-                            f.name
-                        );
-                    }
-                }
-            }
-            HostLayoutMode::Groups(gs) => {
-                for g in gs {
-                    if g.fields.len() == 1 {
-                        let f = tbl.find_field(&g.fields[0]).unwrap();
-                        if let HostFieldTy::Scalar(s) = f.ty {
-                            let a = f.align.unwrap_or(64);
+                    let a = f.align.unwrap_or(64);
+                    match f.ty {
+                        HostFieldTy::Scalar(s) => {
                             let _ = writeln!(
                                 out,
                                 "    alignas({a}) {} _priv_col_{}[{cap}];",
@@ -479,16 +643,52 @@ fn emit_single_owner_table_and_passes(
                                 f.name
                             );
                         }
+                        HostFieldTy::Array { elem, len } => {
+                            let _ = writeln!(
+                                out,
+                                "    alignas({a}) {} _priv_col_{}[{cap}][{len}];",
+                                elem.c_type(),
+                                f.name
+                            );
+                        }
+                    }
+                }
+            }
+            HostLayoutMode::Groups(gs) => {
+                for g in gs {
+                    if g.fields.len() == 1 {
+                        let f = tbl.find_field(&g.fields[0]).unwrap();
+                        let a = f.align.unwrap_or(64);
+                        match f.ty {
+                            HostFieldTy::Scalar(s) => {
+                                let _ = writeln!(
+                                    out,
+                                    "    alignas({a}) {} _priv_col_{}[{cap}];",
+                                    s.c_type(),
+                                    f.name
+                                );
+                            }
+                            HostFieldTy::Array { elem, len } => {
+                                let _ = writeln!(
+                                    out,
+                                    "    alignas({a}) {} _priv_col_{}[{cap}][{len}];",
+                                    elem.c_type(),
+                                    f.name
+                                );
+                            }
+                        }
                     } else {
+                        let grp_align = max_fields_align(
+                            g.fields.iter().filter_map(|fnm| tbl.find_field(fnm)),
+                        );
                         let _ = writeln!(
                             out,
-                            "    alignas(64) {tname}_Grp_{} _priv_grp_{}[{cap}];",
+                            "    alignas({grp_align}) {tname}_Grp_{} _priv_grp_{}[{cap}];",
                             g.name, g.name
                         );
                     }
                 }
             }
-            HostLayoutMode::AoSoA8Interleaved => unreachable!(),
         }
         let _ = writeln!(out, "}} {tname};\n");
 
@@ -498,7 +698,7 @@ fn emit_single_owner_table_and_passes(
         out.push_str("    memset(t, 0, sizeof(*t));\n}\n\n");
     }
 
-    emit_single_owner_accessors_and_passes(out, spec, tbl, so, mode, prefix);
+    emit_single_owner_accessors_and_passes(out, spec, tbl, so, mode, prefix, true);
 }
 
 fn emit_single_owner_accessors_and_passes(
@@ -508,18 +708,28 @@ fn emit_single_owner_accessors_and_passes(
     so: &HostSingleOwnerDef,
     mode: &HostLayoutMode,
     prefix: &str,
+    emit_col_ptrs: bool,
 ) {
     let tname = &tbl.name;
     /* Direct inline scalar get/set helpers on `<TableName>` */
     for f in &tbl.fields {
         if let HostFieldTy::Scalar(s) = f.ty {
             let acc = field_access_expr(mode, &f.name, "idx");
-            let fk_guard = if let Some(ft_nm) = &f.fk_target {
+            let mut guard = String::new();
+            if let Some(ft_nm) = &f.fk_target {
                 let ft_cap = spec.find_foreign_table(ft_nm).unwrap().cap;
-                format!("assert(val < {ft_cap}u); ")
-            } else {
-                String::new()
-            };
+                let _ = write!(guard, "assert(val < {ft_cap}u); ");
+            }
+            if let Some(dom) = &f.domain {
+                match dom {
+                    erminea_spec::ColDomain::Enum { variants, .. } => {
+                        let _ = write!(guard, "assert((uint64_t)val < {}ull); ", variants.len());
+                    }
+                    erminea_spec::ColDomain::Bitflags { all_mask, .. } => {
+                        let _ = write!(guard, "assert(((uint64_t)val & ~{all_mask}ull) == 0ull); ");
+                    }
+                }
+            }
             let _ = writeln!(
                 out,
                 "static inline {} {tname}_get_{}(const {tname} *t, uint32_t idx) {{ return {acc}; }}",
@@ -528,14 +738,16 @@ fn emit_single_owner_accessors_and_passes(
             );
             let _ = writeln!(
                 out,
-                "static inline void {tname}_set_{}({tname} *t, uint32_t idx, {} val) {{ {fk_guard}{acc} = val; }}\n",
+                "static inline void {tname}_set_{}({tname} *t, uint32_t idx, {} val) {{ {guard}{acc} = val; }}\n",
                 f.name,
                 s.c_type()
             );
         }
     }
 
-    emit_col_ptr_accessors(out, tbl, mode);
+    if emit_col_ptrs {
+        emit_col_ptr_accessors(out, tbl, mode);
+    }
 
     /* Pass-scoped `restrict` views with layout-polymorphic inline getters/setters */
     for pass in &so.passes {
@@ -552,19 +764,39 @@ fn emit_single_owner_accessors_and_passes(
             HostLayoutMode::Soa => {
                 for w in &pass.writes {
                     let f = tbl.find_field(w).unwrap();
-                    if let HostFieldTy::Scalar(s) = f.ty {
-                        let _ = writeln!(out, "    {} * restrict _col_{};", s.c_type(), f.name);
+                    match f.ty {
+                        HostFieldTy::Scalar(s) => {
+                            let _ = writeln!(out, "    {} * restrict _col_{};", s.c_type(), f.name);
+                        }
+                        HostFieldTy::Array { elem, len } => {
+                            let _ = writeln!(
+                                out,
+                                "    {} (* restrict _col_{})[{len}];",
+                                elem.c_type(),
+                                f.name
+                            );
+                        }
                     }
                 }
                 for r in &pass.reads {
                     let f = tbl.find_field(r).unwrap();
-                    if let HostFieldTy::Scalar(s) = f.ty {
-                        let _ = writeln!(
-                            out,
-                            "    const {} * restrict _col_{};",
-                            s.c_type(),
-                            f.name
-                        );
+                    match f.ty {
+                        HostFieldTy::Scalar(s) => {
+                            let _ = writeln!(
+                                out,
+                                "    const {} * restrict _col_{};",
+                                s.c_type(),
+                                f.name
+                            );
+                        }
+                        HostFieldTy::Array { elem, len } => {
+                            let _ = writeln!(
+                                out,
+                                "    const {} (* restrict _col_{})[{len}];",
+                                elem.c_type(),
+                                f.name
+                            );
+                        }
                     }
                 }
             }
@@ -578,13 +810,23 @@ fn emit_single_owner_accessors_and_passes(
                     let qual = if any_w { "" } else { "const " };
                     if g.fields.len() == 1 {
                         let f = tbl.find_field(&g.fields[0]).unwrap();
-                        if let HostFieldTy::Scalar(s) = f.ty {
-                            let _ = writeln!(
-                                out,
-                                "    {qual}{} * restrict _col_{};",
-                                s.c_type(),
-                                f.name
-                            );
+                        match f.ty {
+                            HostFieldTy::Scalar(s) => {
+                                let _ = writeln!(
+                                    out,
+                                    "    {qual}{} * restrict _col_{};",
+                                    s.c_type(),
+                                    f.name
+                                );
+                            }
+                            HostFieldTy::Array { elem, len } => {
+                                let _ = writeln!(
+                                    out,
+                                    "    {qual}{} (* restrict _col_{})[{len}];",
+                                    elem.c_type(),
+                                    f.name
+                                );
+                            }
                         }
                     } else {
                         let _ = writeln!(
@@ -595,7 +837,6 @@ fn emit_single_owner_accessors_and_passes(
                     }
                 }
             }
-            HostLayoutMode::AoSoA8Interleaved => unreachable!(),
         }
         let _ = writeln!(out, "}} {view_ty};\n");
 
@@ -632,7 +873,6 @@ fn emit_single_owner_accessors_and_passes(
                     }
                 }
             }
-            HostLayoutMode::AoSoA8Interleaved => unreachable!(),
         }
         out.push_str("    return v;\n}\n\n");
 
@@ -650,7 +890,6 @@ fn emit_single_owner_accessors_and_passes(
                             format!("v->_grp_{}[idx]._f_{fname}", g.name)
                         }
                     }
-                    HostLayoutMode::AoSoA8Interleaved => unreachable!(),
                 };
                 let _ = writeln!(
                     out,
@@ -674,7 +913,6 @@ fn emit_single_owner_accessors_and_passes(
                             format!("v->_grp_{}[idx]._f_{fname}", g.name)
                         }
                     }
-                    HostLayoutMode::AoSoA8Interleaved => unreachable!(),
                 };
                 let fk_guard = if let Some(ft_nm) = &f.fk_target {
                     let ft_cap = spec.find_foreign_table(ft_nm).unwrap().cap;
@@ -713,14 +951,20 @@ fn emit_single_owner_c11_header(
         );
         let _ = writeln!(out, "#ifndef {guard}");
         let _ = writeln!(out, "#define {guard}\n");
-        out.push_str("#include <assert.h>\n#include <stdalign.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n\n");
+        out.push_str("#include <assert.h>\n#include <stdalign.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n");
+        if unemitted_bridge_tables(spec, &[]).iter().any(|t| t.dynamic_cap) {
+            out.push_str("#include <stdlib.h>\n");
+        }
+        out.push_str("#include <string.h>\n\n");
         let _ = writeln!(out, "#define {prefix_up}_STATELESS 1");
         let _ = writeln!(out, "#define {prefix_up}_SCHEDULE_NAME \"{}\"\n", sched.name);
 
         emit_host_domains_c11(spec, &mut out);
         emit_host_consts_c11(&mut out, spec);
         emit_foreign_tables_c11(&mut out, spec);
+        emit_unemitted_bridge_tables_c11(&mut out, spec, sched, &[]);
         emit_host_procs_c11(&mut out, spec, so, sched);
+        emit_kernel_bridges_c11(&mut out, spec, sched);
         let _ = writeln!(out, "#endif /* {guard} */");
         return out;
     }
@@ -752,6 +996,7 @@ fn emit_single_owner_c11_header(
     emit_host_consts_c11(&mut out, spec);
     emit_foreign_tables_c11(&mut out, spec);
     emit_single_owner_table_and_passes(&mut out, spec, tbl, so, mode, prefix, false);
+    emit_unemitted_bridge_tables_c11(&mut out, spec, sched, &[tbl.name.as_str()]);
     emit_host_procs_c11(&mut out, spec, so, sched);
     emit_kernel_bridges_c11(&mut out, spec, sched);
 
@@ -769,13 +1014,7 @@ fn emit_coexisting_c11_header(
     let prefix = &spec.name;
     let prefix_up = prefix.to_uppercase();
     let proto_tbl = spec.find_table(&proto.target_table).unwrap_or(&spec.table);
-    let so_tbl = spec.find_table(&so.target_table).unwrap_or(&spec.table);
     let proto_mode = if sched.table_name == proto_tbl.name {
-        &sched.mode
-    } else {
-        &HostLayoutMode::Soa
-    };
-    let so_mode = if sched.table_name == so_tbl.name {
         &sched.mode
     } else {
         &HostLayoutMode::Soa
@@ -811,11 +1050,22 @@ fn emit_coexisting_c11_header(
     emit_foreign_tables_c11(&mut out, spec);
     emit_concurrent_protocol_body(&mut out, spec, proto_tbl, proto, proto_mode);
 
-    if proto_tbl.name == so_tbl.name {
-        emit_single_owner_accessors_and_passes(&mut out, spec, so_tbl, so, proto_mode, prefix);
-    } else {
-        emit_single_owner_table_and_passes(&mut out, spec, so_tbl, so, so_mode, &so_tbl.name, false);
+    let mut emitted_tbls = vec![proto_tbl.name.as_str()];
+    if so.has_target_table() {
+        let so_tbl = spec.find_table(&so.target_table).unwrap_or(&spec.table);
+        let so_mode = if sched.table_name == so_tbl.name {
+            &sched.mode
+        } else {
+            &HostLayoutMode::Soa
+        };
+        if proto_tbl.name == so_tbl.name {
+            emit_single_owner_accessors_and_passes(&mut out, spec, so_tbl, so, proto_mode, prefix, false);
+        } else {
+            emit_single_owner_table_and_passes(&mut out, spec, so_tbl, so, so_mode, &so_tbl.name, false);
+            emitted_tbls.push(so_tbl.name.as_str());
+        }
     }
+    emit_unemitted_bridge_tables_c11(&mut out, spec, sched, &emitted_tbls);
     emit_host_procs_c11(&mut out, spec, so, sched);
     emit_kernel_bridges_c11(&mut out, spec, sched);
 
@@ -849,7 +1099,11 @@ fn emit_concurrent_protocol_c11_header(
     );
     let _ = writeln!(out, "#ifndef {guard}");
     let _ = writeln!(out, "#define {guard}\n");
-    out.push_str("#include <stdalign.h>\n#include <stdatomic.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n\n");
+    out.push_str("#include <assert.h>\n#include <stdalign.h>\n#include <stdatomic.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n");
+    if unemitted_bridge_tables(spec, &[tbl.name.as_str()]).iter().any(|t| t.dynamic_cap) {
+        out.push_str("#include <stdlib.h>\n");
+    }
+    out.push_str("#include <string.h>\n\n");
 
     let _ = writeln!(out, "#define {prefix_up}_LAYOUT_MODE \"{}\"", mode.label());
     let _ = writeln!(out, "#define {prefix_up}_SCHEDULE_NAME \"{}\"", sched.name);
@@ -859,6 +1113,7 @@ fn emit_concurrent_protocol_c11_header(
     emit_host_consts_c11(&mut out, spec);
     emit_foreign_tables_c11(&mut out, spec);
     emit_concurrent_protocol_body(&mut out, spec, tbl, proto, mode);
+    emit_unemitted_bridge_tables_c11(&mut out, spec, sched, &[tbl.name.as_str()]);
     emit_kernel_bridges_c11(&mut out, spec, sched);
 
     let _ = writeln!(out, "#endif /* {guard} */");
@@ -893,10 +1148,6 @@ fn emit_concurrent_protocol_body(
 
     out.push_str("#ifndef ERMINEA_STEP_STATUS_T_DEFINED\n");
     out.push_str("#define ERMINEA_STEP_STATUS_T_DEFINED\n");
-    let _ = writeln!(
-        out,
-        "#define {prefix_up}_STATE_CLAIMING_BIT 0x80000000u"
-    );
     let _ = writeln!(out, "typedef enum {{");
     out.push_str("    ERMN_STEP_FAIL = 0,\n");
     out.push_str("    ERMN_STEP_OK = 1,\n");
@@ -912,7 +1163,8 @@ fn emit_concurrent_protocol_body(
     let _ = writeln!(out, "    alignas(64) _Atomic uint32_t _priv_slot_epoch[{cap}];");
     match mode {
         HostLayoutMode::Aos => {
-            let _ = writeln!(out, "    alignas(64) {tname}_AosRow _priv_rows[{cap}];");
+            let row_align = max_fields_align(&tbl.fields);
+            let _ = writeln!(out, "    alignas({row_align}) {tname}_AosRow _priv_rows[{cap}];");
         }
         HostLayoutMode::Soa => {
             for f in &tbl.fields {
@@ -962,15 +1214,17 @@ fn emit_concurrent_protocol_body(
                         }
                     }
                 } else {
+                    let grp_align = max_fields_align(
+                        g.fields.iter().filter_map(|fnm| tbl.find_field(fnm)),
+                    );
                     let _ = writeln!(
                         out,
-                        "    alignas(64) {tname}_Grp_{} _priv_grp_{}[{cap}];",
+                        "    alignas({grp_align}) {tname}_Grp_{} _priv_grp_{}[{cap}];",
                         g.name, g.name
                     );
                 }
             }
         }
-        HostLayoutMode::AoSoA8Interleaved => unreachable!(),
     }
     let _ = writeln!(out, "}} {tname};\n");
 
@@ -1011,6 +1265,7 @@ fn emit_concurrent_protocol_body(
         );
     }
 
+    let mut emitted_lease_typedefs = std::collections::HashSet::new();
     for step in &proto.steps {
         let has_view = !step.reads.is_empty() || !step.writes.is_empty();
         let view_ty = format!("{prefix}_{}_view_t", step.name);
@@ -1050,10 +1305,16 @@ fn emit_concurrent_protocol_body(
                     _ => unreachable!(),
                 };
                 let cb_ty = format!("{c_abi}_fn");
-                let _ = writeln!(
-                    out,
-                    "typedef void (*{cb_ty})({elem_c} *pinned_raw_ptr, uint32_t pinned_len, uint32_t slot_id, void *user_ctx);\n"
-                );
+                if emitted_lease_typedefs.insert(cb_ty.clone()) {
+                    let _ = writeln!(
+                        out,
+                        "typedef void (*{cb_ty})({elem_c} *pinned_raw_ptr, uint32_t pinned_len, uint32_t slot_id, void *user_ctx);\n"
+                    );
+                }
+                let byte_cap = match bf.ty {
+                    HostFieldTy::Array { len, .. } => len,
+                    _ => 0,
+                };
                 let _ = writeln!(
                     out,
                     "static inline bool {prefix}_{}({tname} *t, uint32_t slot, {cb_ty} ffi_cb, void *user_ctx) {{",
@@ -1063,13 +1324,40 @@ fn emit_concurrent_protocol_body(
                 let _ = writeln!(out, "    uint32_t expected = {from_enum};");
                 let _ = writeln!(
                     out,
-                    "    if (!atomic_compare_exchange_strong_explicit(&t->_priv_state[slot], &expected, {to_enum}, memory_order_acq_rel, memory_order_relaxed)) {{"
+                    "    if (!atomic_compare_exchange_strong_explicit(&t->_priv_state[slot], &expected, ({to_enum} | {prefix_up}_STATE_CLAIMING_BIT), memory_order_acq_rel, memory_order_relaxed)) {{"
                 );
                 out.push_str("        return false;\n    }\n");
+                if step.require_epoch_match {
+                    out.push_str("    uint32_t active_ep = atomic_load_explicit(&t->_priv_active_epoch, memory_order_acquire);\n");
+                    out.push_str("    uint32_t slot_ep = atomic_load_explicit(&t->_priv_slot_epoch[slot], memory_order_acquire);\n");
+                    out.push_str("    if (slot_ep != active_ep) {\n");
+                    let revert = if let Some(st_stale) = step.stale_to {
+                        format!("{prefix_up}_STATE_{}", proto.states[st_stale].to_uppercase())
+                    } else {
+                        from_enum.clone()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "        atomic_store_explicit(&t->_priv_state[slot], {revert}, memory_order_release);"
+                    );
+                    out.push_str("        return false;\n    }\n");
+                }
                 let buf_acc = field_access_expr(mode, pin_buf, "slot");
                 let len_acc = field_access_expr(mode, pin_len, "slot");
                 let _ = writeln!(out, "    {elem_c} *raw_ptr = &({buf_acc}[0]);");
                 let _ = writeln!(out, "    uint32_t len_val = {len_acc};");
+                let _ = writeln!(
+                    out,
+                    "    if (len_val > {byte_cap}u) {{ atomic_store_explicit(&t->_priv_state[slot], {from_enum}, memory_order_release); return false; }}"
+                );
+                if step.capture_epoch {
+                    out.push_str("    uint32_t cap_ep = atomic_load_explicit(&t->_priv_active_epoch, memory_order_acquire);\n");
+                    out.push_str("    atomic_store_explicit(&t->_priv_slot_epoch[slot], cap_ep, memory_order_relaxed);\n");
+                }
+                let _ = writeln!(
+                    out,
+                    "    atomic_store_explicit(&t->_priv_state[slot], {to_enum}, memory_order_release);"
+                );
                 out.push_str("    ffi_cb(raw_ptr, len_val, slot, user_ctx);\n");
                 out.push_str("    return true;\n}\n\n");
             }
@@ -1089,7 +1377,7 @@ fn emit_concurrent_protocol_body(
                     let _ = writeln!(out, "    uint32_t expected = {from_enum};");
                     let _ = writeln!(
                         out,
-                        "    if (!atomic_compare_exchange_strong_explicit(&t->_priv_state[slot], &expected, {to_enum}, memory_order_acq_rel, memory_order_relaxed)) {{"
+                        "    if (!atomic_compare_exchange_strong_explicit(&t->_priv_state[slot], &expected, ({to_enum} | {prefix_up}_STATE_CLAIMING_BIT), memory_order_acq_rel, memory_order_relaxed)) {{"
                     );
                     out.push_str("        return ERMN_STEP_FAIL;\n    }\n");
                     out.push_str("    uint32_t active_ep = atomic_load_explicit(&t->_priv_active_epoch, memory_order_acquire);\n");
@@ -1113,6 +1401,9 @@ fn emit_concurrent_protocol_body(
                         out.push_str("        return ERMN_STEP_FAIL;\n");
                     }
                     out.push_str("    }\n");
+                    if step.capture_epoch {
+                        out.push_str("    atomic_store_explicit(&t->_priv_slot_epoch[slot], active_ep, memory_order_relaxed);\n");
+                    }
                     if has_view {
                         for w in &step.writes {
                             out.push_str(&c_view_bind_stmt(mode, tbl.find_field(w).unwrap(), "slot"));
@@ -1127,6 +1418,10 @@ fn emit_concurrent_protocol_body(
                             }
                         }
                     }
+                    let _ = writeln!(
+                        out,
+                        "    atomic_store_explicit(&t->_priv_state[slot], {to_enum}, memory_order_release);"
+                    );
                     out.push_str("    return ERMN_STEP_OK;\n}\n\n");
                 } else {
                     let _ = writeln!(
@@ -1271,18 +1566,19 @@ typedef _Bool           bool;
 #define alignas _Alignas
 #define assert(cond) ((void)0)
 #define ERMINEA_WASM_EXPORT(name) __attribute__((export_name(name)))
-static inline void *memcpy(void *dst, const void *src, size_t n) {
+extern unsigned char __heap_base;
+__attribute__((no_builtin)) static inline void *memcpy(void *dst, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
     for (size_t i = 0; i < n; ++i) d[i] = s[i];
     return dst;
 }
-static inline void *memset(void *dst, int val, size_t n) {
+__attribute__((no_builtin)) static inline void *memset(void *dst, int val, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     for (size_t i = 0; i < n; ++i) d[i] = (unsigned char)val;
     return dst;
 }
-static inline int memcmp(const void *a, const void *b, size_t n) {
+__attribute__((no_builtin)) static inline int memcmp(const void *a, const void *b, size_t n) {
     const unsigned char *pa = (const unsigned char *)a;
     const unsigned char *pb = (const unsigned char *)b;
     for (size_t i = 0; i < n; ++i) {
@@ -1312,6 +1608,14 @@ static inline int memcmp(const void *a, const void *b, size_t n) {
     emit_host_procs_c11(&mut out, spec, so, sched);
 
     let mut exported = Vec::new();
+    let fn_hb = format!("{prefix}_wasm_heap_base");
+    out.push_str("#ifdef __wasm__\n");
+    let _ = writeln!(
+        out,
+        "ERMINEA_WASM_EXPORT(\"{fn_hb}\")\nuint32_t {fn_hb}(void) {{ return ((uint32_t)(__UINTPTR_TYPE__)&__heap_base + 63u) & ~63u; }}\n"
+    );
+    out.push_str("#endif\n");
+    exported.push(fn_hb);
     if let Some(tbl) = tbl_opt {
         let tname = &tbl.name;
         let fn_bytes = format!("{prefix}_wasm_table_bytes");
@@ -1327,8 +1631,61 @@ static inline int memcmp(const void *a, const void *b, size_t n) {
         );
         exported.push(fn_init);
     }
+    for ft in &spec.foreign_tables {
+        let ftn = &ft.name;
+        let fn_fb = format!("{ftn}_wasm_table_bytes");
+        let fn_fi = format!("{ftn}_wasm_init");
+        let _ = writeln!(
+            out,
+            "ERMINEA_WASM_EXPORT(\"{fn_fb}\")\nuint32_t {fn_fb}(void) {{ return (uint32_t)sizeof({ftn}); }}\n"
+        );
+        exported.push(fn_fb);
+        let _ = writeln!(
+            out,
+            "ERMINEA_WASM_EXPORT(\"{fn_fi}\")\nvoid {fn_fi}(void *mem) {{ memset(mem, 0, sizeof({ftn})); }}\n"
+        );
+        exported.push(fn_fi);
+    }
 
     for pr in &so.procs {
+        let req_exp_name = format!("{prefix}_wasm_req_{}", pr.name);
+        let mut req_sig_params = Vec::new();
+        let mut req_call_args = Vec::new();
+        if let Some(tbl) = tbl_opt {
+            let tname = &tbl.name;
+            req_sig_params.push("const void *tbl".to_string());
+            req_call_args.push(format!("(const {tname} *)tbl"));
+        }
+        for (ft, _) in proc_touched_foreign_tables(spec, pr) {
+            req_sig_params.push(format!("const void *_fk_mem_{}", ft.name));
+            req_call_args.push(format!("(const {} *)_fk_mem_{}", ft.name, ft.name));
+        }
+        for p in &pr.params {
+            match &p.ty {
+                ProcParamTy::Scalar(s) => {
+                    req_sig_params.push(format!("{} _p_{}", s.c_type(), p.name));
+                    req_call_args.push(format!("_p_{}", p.name));
+                }
+                ProcParamTy::OutScalar(_) => {}
+                ProcParamTy::Slice { elem, .. } | ProcParamTy::MutSlice { elem, .. } => {
+                    req_sig_params.push(format!("const {} *_p_{}", elem.c_type(), p.name));
+                    req_call_args.push(format!("_p_{}", p.name));
+                }
+            }
+        }
+        let req_sig_str = if req_sig_params.is_empty() {
+            "void".to_string()
+        } else {
+            req_sig_params.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "ERMINEA_WASM_EXPORT(\"{req_exp_name}\")\nbool {req_exp_name}({req_sig_str}) {{ return {prefix}_req_{}({}); }}\n",
+            pr.name,
+            req_call_args.join(", ")
+        );
+        exported.push(req_exp_name);
+
         let exp_name = format!("{prefix}_wasm_proc_{}", pr.name);
         let mut sig_params = Vec::new();
         let mut call_args = Vec::new();
@@ -1392,4 +1749,50 @@ static inline int memcmp(const void *a, const void *b, size_t n) {
     }
 
     Ok((out, exported))
+}
+
+#[cfg(test)]
+mod round4_tests {
+    use super::*;
+    use erminea_spec::host_proto::{load_host_schedule_sexp, load_host_spec_sexp};
+
+    #[test]
+    fn round4_bridge_emits_typedef_for_non_primary_table() {
+        let src = r#"
+        (host_spec bridge_extra
+          (table Primary (cap 4) (field p u32))
+          (table Aux (cap dynamic) (field v f32))
+          (context rt (forbid alloc))
+          (kernel_bridge "aux_bundle.h" (kernel compute (v)))
+          (single_owner (target Primary)
+            (proc helper (ctx rt) (params (x u32)) (returns u32) (return x))))
+        "#;
+        let spec = load_host_spec_sexp(src).expect("parse bridge_extra");
+        let sched = load_host_schedule_sexp("(host_schedule s (layout Primary (mode soa)))")
+            .expect("parse sched");
+        let hdr = emit_host_protocol_c11_header(&spec, &sched);
+        assert!(hdr.contains("#include <stdlib.h>"), "dynamic Aux bridge needs stdlib.h");
+        assert!(hdr.contains("} Aux;"), "Aux typedef missing:\n{hdr}");
+    }
+
+    #[test]
+    fn round5_aos_outer_alignas_matches_max_field_align() {
+        let src = r#"
+        (host_spec align_r5
+          (table Ring (cap 8)
+            (field payload (array u8 64) (align 128))
+            (field len u32 (align 4)))
+          (context rt (forbid alloc))
+          (single_owner (target Ring)
+            (proc p (ctx rt) (read len) (returns u32) (return { len[0] }))))
+        "#;
+        let spec = load_host_spec_sexp(src).expect("parse align_r5");
+        let sched = load_host_schedule_sexp("(host_schedule s (layout Ring (mode aos)))")
+            .expect("parse aos sched");
+        let hdr = emit_host_protocol_c11_header(&spec, &sched);
+        assert!(
+            hdr.contains("alignas(128) Ring_AosRow _priv_rows[8];"),
+            "expected outer alignas(128) on _priv_rows:\n{hdr}"
+        );
+    }
 }

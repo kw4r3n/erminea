@@ -4,15 +4,15 @@
 //! wire codecs, `copy_slice`/`fill_slice`, `(returns void)`, `(proc_schedule ...)` loop pragmas,
 //! and compositional intra-module `proc` calls.
 
+use crate::host_c_common::{emit_c11_domains, find_group_for_field};
 use erminea_spec::host_proc::{
     ByteCodecOp, CallAssignKind, HostConstVal, HostForeignTableDef, HostProcDef, ProcBinOp, ProcCallArg,
     ProcExpr, ProcLogicOp, ProcParamTy, ProcRelOp, ProcRetTy, ProcStmt,
 };
 use erminea_spec::host_proto::{
-    HostColumnGroup, HostFieldTy, HostLayoutMode, HostProcSchedule, HostScalarTy, HostScheduleDef,
+    HostFieldTy, HostLayoutMode, HostProcSchedule, HostScalarTy, HostScheduleDef,
     HostSingleOwnerDef, HostSpecModule, ProcVectorizeMode,
 };
-use erminea_spec::ColDomain;
 use std::fmt::Write as _;
 
 pub fn proc_touched_foreign_tables<'a>(
@@ -30,13 +30,6 @@ pub fn proc_touched_foreign_tables<'a>(
     out
 }
 
-fn find_group_for_field<'a>(groups: &'a [HostColumnGroup], field: &str) -> &'a HostColumnGroup {
-    groups
-        .iter()
-        .find(|g| g.fields.iter().any(|f| f == field))
-        .expect("validated group partition must cover every field")
-}
-
 fn proc_col_lval(mode: &HostLayoutMode, col: &str, idx_c: &str) -> String {
     match mode {
         HostLayoutMode::Aos => format!("_rows[{idx_c}]._f_{col}"),
@@ -49,7 +42,6 @@ fn proc_col_lval(mode: &HostLayoutMode, col: &str, idx_c: &str) -> String {
                 format!("_grp_{}[{idx_c}]._f_{col}", g.name)
             }
         }
-        HostLayoutMode::AoSoA8Interleaved => unreachable!(),
     }
 }
 
@@ -93,6 +85,7 @@ fn emit_c_byte_string_lit(pat: &[u8], lowercase_ascii: bool) -> String {
         match b {
             b'\\' => out.push_str("\\\\"),
             b'"' => out.push_str("\\\""),
+            b'?' => out.push_str("\\?"),
             0x20..=0x7E => out.push(b as char),
             _ => {
                 out.push_str(&format!("\\x{b:02x}"));
@@ -111,43 +104,7 @@ fn emit_c_byte_string_lit(pat: &[u8], lowercase_ascii: bool) -> String {
 }
 
 pub fn emit_host_domains_c11(spec: &HostSpecModule, out: &mut String) {
-    if spec.domains.is_empty() {
-        return;
-    }
-    let prefix = &spec.name;
-    let prefix_up = prefix.to_uppercase();
-    let _ = writeln!(out, "#ifndef ERMINEA_HOST_DOMAINS_{prefix_up}_DEFINED");
-    let _ = writeln!(out, "#define ERMINEA_HOST_DOMAINS_{prefix_up}_DEFINED");
-    for dom in &spec.domains {
-        match dom {
-            ColDomain::Enum { name, variants } => {
-                let _ = writeln!(out, "typedef enum {{");
-                for (i, v) in variants.iter().enumerate() {
-                    let _ = writeln!(out, "    {prefix_up}_{name}_{v} = {i}u,");
-                }
-                let _ = writeln!(out, "}} {prefix}_{name}_t;\n");
-            }
-            ColDomain::Bitflags {
-                name,
-                flags,
-                all_mask,
-            } => {
-                let is_u64 = *all_mask > u32::MAX as u64;
-                let (cty, suf) = if is_u64 {
-                    ("uint64_t", "ull")
-                } else {
-                    ("uint32_t", "u")
-                };
-                let _ = writeln!(out, "typedef {cty} {prefix}_{name}_t;");
-                let _ = writeln!(out, "#define {prefix_up}_{name}_NONE (({cty})0{suf})");
-                for (f, bit) in flags {
-                    let _ = writeln!(out, "#define {prefix_up}_{name}_{f} (({cty}){bit}{suf})");
-                }
-                let _ = writeln!(out, "#define {prefix_up}_{name}_ALL (({cty}){all_mask}{suf})\n");
-            }
-        }
-    }
-    let _ = writeln!(out, "#endif /* ERMINEA_HOST_DOMAINS_{prefix_up}_DEFINED */\n");
+    emit_c11_domains(out, "HOST_DOMAINS", &spec.name, &spec.domains);
 }
 
 pub fn emit_host_consts_c11(out: &mut String, spec: &HostSpecModule) {
@@ -205,16 +162,23 @@ fn emit_proc_call_c(
     callee: &str,
     args: &[ProcCallArg],
     mode: &HostLayoutMode,
+    prelude: &mut String,
+    seq: &mut usize,
+    indent: &str,
 ) -> String {
-    emit_proc_call_c_env(spec, callee, args, mode, &[])
+    emit_proc_call_c_env(spec, callee, args, mode, &[], prelude, seq, indent)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_proc_call_c_env(
     spec: &HostSpecModule,
     callee: &str,
     args: &[ProcCallArg],
     mode: &HostLayoutMode,
     env: &[(String, String)],
+    prelude: &mut String,
+    seq: &mut usize,
+    indent: &str,
 ) -> String {
     let so = spec.single_owner.as_ref().unwrap();
     let callee_def = so.procs.iter().find(|p| p.name == callee).unwrap();
@@ -227,7 +191,9 @@ fn emit_proc_call_c_env(
     }
     for a in args {
         match a {
-            ProcCallArg::Expr(e) => c_args.push(emit_proc_expr_c_env(spec, e, mode, env)),
+            ProcCallArg::Expr(e) => {
+                c_args.push(emit_proc_expr_c_env(spec, e, mode, env, prelude, seq, indent))
+            }
             ProcCallArg::OutTarget {
                 name,
                 is_caller_out,
@@ -245,8 +211,15 @@ fn emit_proc_call_c_env(
     format!("{}_proc_{callee}({})", spec.name, c_args.join(", "))
 }
 
-fn emit_proc_expr_c(spec: &HostSpecModule, e: &ProcExpr, mode: &HostLayoutMode) -> String {
-    emit_proc_expr_c_env(spec, e, mode, &[])
+fn emit_proc_expr_c(
+    spec: &HostSpecModule,
+    e: &ProcExpr,
+    mode: &HostLayoutMode,
+    prelude: &mut String,
+    seq: &mut usize,
+    indent: &str,
+) -> String {
+    emit_proc_expr_c_env(spec, e, mode, &[], prelude, seq, indent)
 }
 
 fn emit_proc_expr_c_env(
@@ -254,6 +227,9 @@ fn emit_proc_expr_c_env(
     e: &ProcExpr,
     mode: &HostLayoutMode,
     env: &[(String, String)],
+    prelude: &mut String,
+    seq: &mut usize,
+    indent: &str,
 ) -> String {
     match e {
         ProcExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
@@ -269,20 +245,23 @@ fn emit_proc_expr_c_env(
         ProcExpr::OutRead(name, _) => format!("_v_{name}"),
         ProcExpr::Let(bindings, body, _ty) => {
             let mut next_env = env.to_vec();
-            for (name, ve, _vty) in bindings {
-                let vc = emit_proc_expr_c_env(spec, ve, mode, &next_env);
-                next_env.push((name.clone(), format!("({vc})")));
+            for (name, ve, vty) in bindings {
+                let vc = emit_proc_expr_c_env(spec, ve, mode, &next_env, prelude, seq, indent);
+                *seq += 1;
+                let sym = format!("_ermn_let_{}", *seq);
+                let _ = writeln!(prelude, "{indent}const {} {sym} = {vc};\n{indent}(void){sym};", vty.c_type());
+                next_env.push((name.clone(), sym));
             }
-            emit_proc_expr_c_env(spec, body, mode, &next_env)
+            emit_proc_expr_c_env(spec, body, mode, &next_env, prelude, seq, indent)
         }
         ProcExpr::ColAt { col, idx, .. } => {
-            let idx_c = emit_proc_expr_c_env(spec, idx, mode, env);
+            let idx_c = emit_proc_expr_c_env(spec, idx, mode, env, prelude, seq, indent);
             proc_col_lval(mode, col, &idx_c)
         }
         ProcExpr::SliceAt {
             slice_param, idx, ..
         } => {
-            let idx_c = emit_proc_expr_c_env(spec, idx, mode, env);
+            let idx_c = emit_proc_expr_c_env(spec, idx, mode, env, prelude, seq, indent);
             format!("_v_{slice_param}[{idx_c}]")
         }
         ProcExpr::FkAt {
@@ -291,8 +270,8 @@ fn emit_proc_expr_c_env(
             idx,
             ..
         } => {
-            let idx_c = emit_proc_expr_c_env(spec, idx, mode, env);
-            format!("_fk_{fk_table}_{field}[{idx_c}]")
+            let idx_c = emit_proc_expr_c_env(spec, idx, mode, env, prelude, seq, indent);
+            format!("_fk_{}_{fk_table}_{field}[{idx_c}]", fk_table.len())
         }
         ProcExpr::ByteRead {
             slice_param,
@@ -300,7 +279,7 @@ fn emit_proc_expr_c_env(
             op,
             ..
         } => {
-            let pos_c = emit_proc_expr_c_env(spec, pos, mode, env);
+            let pos_c = emit_proc_expr_c_env(spec, pos, mode, env, prelude, seq, indent);
             format!("{}(_v_{slice_param}, {pos_c})", byte_reader_c_name(*op))
         }
         ProcExpr::SliceEqLit {
@@ -311,16 +290,16 @@ fn emit_proc_expr_c_env(
             pat,
             ascii_ci,
         } => {
-            let off_c = emit_proc_expr_c_env(spec, off, mode, env);
+            let off_c = emit_proc_expr_c_env(spec, off, mode, env, prelude, seq, indent);
             let pat_c = emit_c_byte_string_lit(pat, *ascii_ci);
             let plen = pat.len() as u32;
             match (sub_len, *ascii_ci) {
                 (Some(sub_e), false) => {
-                    let sub_c = emit_proc_expr_c_env(spec, sub_e, mode, env);
+                    let sub_c = emit_proc_expr_c_env(spec, sub_e, mode, env, prelude, seq, indent);
                     format!("erminea_eq_bytes(_v_{slice_param}, {off_c}, {sub_c}, {pat_c}, {plen}u)")
                 }
                 (Some(sub_e), true) => {
-                    let sub_c = emit_proc_expr_c_env(spec, sub_e, mode, env);
+                    let sub_c = emit_proc_expr_c_env(spec, sub_e, mode, env, prelude, seq, indent);
                     format!("erminea_eq_ascii_ci(_v_{slice_param}, {off_c}, {sub_c}, (const uint8_t *){pat_c}, {plen}u)")
                 }
                 (None, false) => {
@@ -332,14 +311,14 @@ fn emit_proc_expr_c_env(
             }
         }
         ProcExpr::PureProcCall { callee, args, .. } => {
-            emit_proc_call_c_env(spec, callee, args, mode, env)
+            emit_proc_call_c_env(spec, callee, args, mode, env, prelude, seq, indent)
         }
         ProcExpr::Cast {
             src,
             src_ty,
             dst_ty,
         } => {
-            let sc = emit_proc_expr_c_env(spec, src, mode, env);
+            let sc = emit_proc_expr_c_env(spec, src, mode, env, prelude, seq, indent);
             if *src_ty == HostScalarTy::F32 && *dst_ty != HostScalarTy::F32 {
                 format!("erminea_f32_to_{}({sc})", dst_ty.as_str())
             } else {
@@ -347,7 +326,7 @@ fn emit_proc_expr_c_env(
             }
         }
         ProcExpr::Neg(inner, ty) => {
-            let ic = emit_proc_expr_c_env(spec, inner, mode, env);
+            let ic = emit_proc_expr_c_env(spec, inner, mode, env, prelude, seq, indent);
             match ty {
                 HostScalarTy::I32 => format!("((int32_t)(0u - (uint32_t)({ic})))"),
                 HostScalarTy::I16 => {
@@ -357,7 +336,7 @@ fn emit_proc_expr_c_env(
             }
         }
         ProcExpr::Abs(inner, ty) => {
-            let ic = emit_proc_expr_c_env(spec, inner, mode, env);
+            let ic = emit_proc_expr_c_env(spec, inner, mode, env, prelude, seq, indent);
             match ty {
                 HostScalarTy::I16 => format!("erminea_abs_i16({ic})"),
                 HostScalarTy::I32 => format!("erminea_abs_i32({ic})"),
@@ -366,17 +345,18 @@ fn emit_proc_expr_c_env(
             }
         }
         ProcExpr::BitNot(inner, ty) => {
-            let ic = emit_proc_expr_c_env(spec, inner, mode, env);
+            let ic = emit_proc_expr_c_env(spec, inner, mode, env, prelude, seq, indent);
             format!("(({})(~({ic})))", ty.c_type())
         }
         ProcExpr::Not(inner) => {
-            let ic = emit_proc_expr_c_env(spec, inner, mode, env);
+            let ic = emit_proc_expr_c_env(spec, inner, mode, env, prelude, seq, indent);
             format!("(!({ic}))")
         }
         ProcExpr::BinOp(op, lhs, rhs, ty) => {
-            let lc = emit_proc_expr_c_env(spec, lhs, mode, env);
-            let rc = emit_proc_expr_c_env(spec, rhs, mode, env);
-            if matches!(op, ProcBinOp::Add | ProcBinOp::Sub | ProcBinOp::Mul) && ty.is_signed_int()
+            let lc = emit_proc_expr_c_env(spec, lhs, mode, env, prelude, seq, indent);
+            let rc = emit_proc_expr_c_env(spec, rhs, mode, env, prelude, seq, indent);
+            if matches!(op, ProcBinOp::Add | ProcBinOp::Sub | ProcBinOp::Mul)
+                && (ty.is_signed_int() || matches!(ty, HostScalarTy::U8 | HostScalarTy::U16))
             {
                 let sym = match op {
                     ProcBinOp::Add => "+",
@@ -385,6 +365,12 @@ fn emit_proc_expr_c_env(
                     _ => unreachable!(),
                 };
                 return match ty {
+                    HostScalarTy::U8 => format!(
+                        "((uint8_t)(((uint32_t)({lc}) {sym} (uint32_t)({rc})) & 0xFFu))"
+                    ),
+                    HostScalarTy::U16 => format!(
+                        "((uint16_t)(((uint32_t)({lc}) {sym} (uint32_t)({rc})) & 0xFFFFu))"
+                    ),
                     HostScalarTy::I16 => format!(
                         "((int16_t)(uint16_t)((uint32_t)(uint16_t)({lc}) {sym} (uint32_t)(uint16_t)({rc})))"
                     ),
@@ -454,27 +440,40 @@ fn emit_proc_expr_c_env(
             }
         }
         ProcExpr::Clamp { x, lo, hi, ty } => {
-            let xc = emit_proc_expr_c_env(spec, x, mode, env);
-            let loc = emit_proc_expr_c_env(spec, lo, mode, env);
-            let hic = emit_proc_expr_c_env(spec, hi, mode, env);
+            let xc = emit_proc_expr_c_env(spec, x, mode, env, prelude, seq, indent);
+            let loc = emit_proc_expr_c_env(spec, lo, mode, env, prelude, seq, indent);
+            let hic = emit_proc_expr_c_env(spec, hi, mode, env, prelude, seq, indent);
             match ty {
                 HostScalarTy::I32 => format!("erminea_clamp_i32({xc}, {loc}, {hic})"),
                 HostScalarTy::U32 => format!("erminea_clamp_u32({xc}, {loc}, {hic})"),
                 HostScalarTy::F32 => format!("erminea_clamp_f32({xc}, {loc}, {hic})"),
-                _ => format!("((({xc}) < ({loc})) ? ({loc}) : ((({xc}) > ({hic})) ? ({hic}) : ({xc})))"),
+                _ => {
+                    *seq += 1;
+                    let id = *seq;
+                    let cty = ty.c_type();
+                    let _ = writeln!(prelude, "{indent}const {cty} _ermn_cl_x_{id} = ({xc});");
+                    let _ = writeln!(prelude, "{indent}const {cty} _ermn_cl_lo_{id} = ({loc});");
+                    let _ = writeln!(prelude, "{indent}const {cty} _ermn_cl_hi_{id} = ({hic});");
+                    format!("((_ermn_cl_x_{id} < _ermn_cl_lo_{id}) ? _ermn_cl_lo_{id} : ((_ermn_cl_x_{id} > _ermn_cl_hi_{id}) ? _ermn_cl_hi_{id} : _ermn_cl_x_{id}))")
+                }
             }
         }
         ProcExpr::MinMax {
-            is_max, lhs, rhs, ..
+            is_max, lhs, rhs, ty
         } => {
-            let lc = emit_proc_expr_c_env(spec, lhs, mode, env);
-            let rc = emit_proc_expr_c_env(spec, rhs, mode, env);
+            let lc = emit_proc_expr_c_env(spec, lhs, mode, env, prelude, seq, indent);
+            let rc = emit_proc_expr_c_env(spec, rhs, mode, env, prelude, seq, indent);
             let op = if *is_max { ">" } else { "<" };
-            format!("((({lc}) {op} ({rc})) ? ({lc}) : ({rc}))")
+            *seq += 1;
+            let id = *seq;
+            let cty = ty.c_type();
+            let _ = writeln!(prelude, "{indent}const {cty} _ermn_mm_l_{id} = ({lc});");
+            let _ = writeln!(prelude, "{indent}const {cty} _ermn_mm_r_{id} = ({rc});");
+            format!("((_ermn_mm_l_{id} {op} _ermn_mm_r_{id}) ? _ermn_mm_l_{id} : _ermn_mm_r_{id})")
         }
         ProcExpr::Cmp(rop, lhs, rhs, _) => {
-            let lc = emit_proc_expr_c_env(spec, lhs, mode, env);
-            let rc = emit_proc_expr_c_env(spec, rhs, mode, env);
+            let lc = emit_proc_expr_c_env(spec, lhs, mode, env, prelude, seq, indent);
+            let rc = emit_proc_expr_c_env(spec, rhs, mode, env, prelude, seq, indent);
             let sym = match rop {
                 ProcRelOp::Eq => "==",
                 ProcRelOp::Ne => "!=",
@@ -486,25 +485,81 @@ fn emit_proc_expr_c_env(
             format!("(({lc}) {sym} ({rc}))")
         }
         ProcExpr::Logic(lop, lhs, rhs) => {
-            let lc = emit_proc_expr_c_env(spec, lhs, mode, env);
-            let rc = emit_proc_expr_c_env(spec, rhs, mode, env);
-            match lop {
-                ProcLogicOp::And => format!("(({lc}) && ({rc}))"),
-                ProcLogicOp::Or => format!("(({lc}) || ({rc}))"),
-                ProcLogicOp::Implies => format!("((!({lc})) || ({rc}))"),
+            let lc = emit_proc_expr_c_env(spec, lhs, mode, env, prelude, seq, indent);
+            let sub_ind = format!("{indent}    ");
+            let mut sub_p = String::new();
+            let rc = emit_proc_expr_c_env(spec, rhs, mode, env, &mut sub_p, seq, &sub_ind);
+            if !sub_p.is_empty() {
+                *seq += 1;
+                let sym = format!("_ermn_sc_{}", *seq);
+                let (init, guard) = match lop {
+                    ProcLogicOp::And => ("false", format!("({lc})")),
+                    ProcLogicOp::Or => ("true", format!("(!({lc}))")),
+                    ProcLogicOp::Implies => ("true", format!("({lc})")),
+                };
+                let _ = writeln!(prelude, "{indent}bool {sym} = {init};");
+                let _ = writeln!(prelude, "{indent}if ({guard}) {{");
+                prelude.push_str(&sub_p);
+                let _ = writeln!(prelude, "{sub_ind}{sym} = ({rc});");
+                let _ = writeln!(prelude, "{indent}}}");
+                sym
+            } else {
+                match lop {
+                    ProcLogicOp::And => format!("(({lc}) && ({rc}))"),
+                    ProcLogicOp::Or => format!("(({lc}) || ({rc}))"),
+                    ProcLogicOp::Implies => format!("((!({lc})) || ({rc}))"),
+                }
             }
         }
         ProcExpr::Select {
             cond,
             then_e,
             else_e,
-            ..
+            ty,
         } => {
-            let cc = emit_proc_expr_c_env(spec, cond, mode, env);
-            let tc = emit_proc_expr_c_env(spec, then_e, mode, env);
-            let ec = emit_proc_expr_c_env(spec, else_e, mode, env);
-            format!("(({cc}) ? ({tc}) : ({ec}))")
+            let cc = emit_proc_expr_c_env(spec, cond, mode, env, prelude, seq, indent);
+            let sub_ind = format!("{indent}    ");
+            let mut t_p = String::new();
+            let tc = emit_proc_expr_c_env(spec, then_e, mode, env, &mut t_p, seq, &sub_ind);
+            let mut f_p = String::new();
+            let ec = emit_proc_expr_c_env(spec, else_e, mode, env, &mut f_p, seq, &sub_ind);
+            if !t_p.is_empty() || !f_p.is_empty() {
+                *seq += 1;
+                let sym = format!("_ermn_sel_{}", *seq);
+                let (cty, zero) = match ty {
+                    erminea_spec::host_proc::ProcValTy::Bool => ("bool", "false".to_string()),
+                    erminea_spec::host_proc::ProcValTy::Scalar(s) => {
+                        let c = s.c_type();
+                        (c, format!("({c})0"))
+                    }
+                };
+                let _ = writeln!(prelude, "{indent}{cty} {sym} = {zero};");
+                let _ = writeln!(prelude, "{indent}if ({cc}) {{");
+                prelude.push_str(&t_p);
+                let _ = writeln!(prelude, "{sub_ind}{sym} = ({tc});");
+                let _ = writeln!(prelude, "{indent}}} else {{");
+                prelude.push_str(&f_p);
+                let _ = writeln!(prelude, "{sub_ind}{sym} = ({ec});");
+                let _ = writeln!(prelude, "{indent}}}");
+                sym
+            } else {
+                format!("(({cc}) ? ({tc}) : ({ec}))")
+            }
         }
+    }
+}
+
+fn emit_debug_assert_with_prelude(out: &mut String, pad: &str, pre: &str, cond_expr: &str) {
+    let c = strip_outer_parens(cond_expr);
+    if pre.is_empty() {
+        let _ = writeln!(out, "{pad}assert({c});");
+    } else {
+        let _ = writeln!(out, "#ifndef NDEBUG");
+        let _ = writeln!(out, "{pad}{{");
+        out.push_str(pre);
+        let _ = writeln!(out, "{pad}    assert({c});");
+        let _ = writeln!(out, "{pad}}}");
+        let _ = writeln!(out, "#endif");
     }
 }
 
@@ -529,8 +584,22 @@ fn strip_outer_parens(mut s: &str) -> &str {
         }
         let mut depth = 0i32;
         let mut wraps_all = true;
+        let mut in_str: Option<u8> = None;
+        let mut escaped = false;
         for (i, &b) in bytes.iter().enumerate() {
-            if b == b'(' {
+            if let Some(q) = in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    in_str = None;
+                }
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                in_str = Some(b);
+            } else if b == b'(' {
                 depth += 1;
             } else if b == b')' {
                 depth -= 1;
@@ -540,7 +609,7 @@ fn strip_outer_parens(mut s: &str) -> &str {
                 }
             }
         }
-        if wraps_all && depth == 0 {
+        if wraps_all && depth == 0 && in_str.is_none() {
             s = &s[1..s.len() - 1];
         } else {
             return s;
@@ -582,6 +651,7 @@ fn emit_loop_schedule_pragmas(out: &mut String, pad: &str, ps_opt: Option<&HostP
     let _ = writeln!(out, "#endif");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_proc_stmts_c(
     out: &mut String,
     spec: &HostSpecModule,
@@ -596,7 +666,9 @@ fn emit_proc_stmts_c(
     for st in stmts {
         match st {
             ProcStmt::Let { name, ty, init } => {
-                let ic = emit_proc_expr_c(spec, init, mode);
+                let mut pre = String::new();
+                let ic = emit_proc_expr_c(spec, init, mode, &mut pre, seq, &pad);
+                out.push_str(&pre);
                 let _ = writeln!(
                     out,
                     "{pad}const {} _v_{name} = {ic};\n{pad}(void)_v_{name};",
@@ -604,7 +676,9 @@ fn emit_proc_stmts_c(
                 );
             }
             ProcStmt::VarDecl { name, ty, init } => {
-                let ic = emit_proc_expr_c(spec, init, mode);
+                let mut pre = String::new();
+                let ic = emit_proc_expr_c(spec, init, mode, &mut pre, seq, &pad);
+                out.push_str(&pre);
                 let _ = writeln!(
                     out,
                     "{pad}{} _v_{name} = {ic};\n{pad}(void)_v_{name};",
@@ -612,17 +686,23 @@ fn emit_proc_stmts_c(
                 );
             }
             ProcStmt::SetVar { name, val, .. } => {
-                let vc = emit_proc_expr_c(spec, val, mode);
+                let mut pre = String::new();
+                let vc = emit_proc_expr_c(spec, val, mode, &mut pre, seq, &pad);
+                out.push_str(&pre);
                 let _ = writeln!(out, "{pad}_v_{name} = {vc};");
             }
             ProcStmt::SetOut { name, val, .. } => {
-                let vc = emit_proc_expr_c(spec, val, mode);
+                let mut pre = String::new();
+                let vc = emit_proc_expr_c(spec, val, mode, &mut pre, seq, &pad);
+                out.push_str(&pre);
                 let _ = writeln!(out, "{pad}_v_{name} = {vc};\n{pad}*_out_{name} = _v_{name};");
             }
             ProcStmt::SetCol { col, idx, val, .. } => {
-                let idx_c = emit_proc_expr_c(spec, idx, mode);
-                let vc = emit_proc_expr_c(spec, val, mode);
+                let mut pre = String::new();
+                let idx_c = emit_proc_expr_c(spec, idx, mode, &mut pre, seq, &pad);
+                let vc = emit_proc_expr_c(spec, val, mode, &mut pre, seq, &pad);
                 let lval = proc_col_lval(mode, col, &idx_c);
+                out.push_str(&pre);
                 let _ = writeln!(out, "{pad}{lval} = {vc};");
             }
             ProcStmt::SetFk {
@@ -632,9 +712,11 @@ fn emit_proc_stmts_c(
                 val,
                 ..
             } => {
-                let idx_c = emit_proc_expr_c(spec, idx, mode);
-                let vc = emit_proc_expr_c(spec, val, mode);
-                let _ = writeln!(out, "{pad}_fk_{fk_table}_{field}[{idx_c}] = {vc};");
+                let mut pre = String::new();
+                let idx_c = emit_proc_expr_c(spec, idx, mode, &mut pre, seq, &pad);
+                let vc = emit_proc_expr_c(spec, val, mode, &mut pre, seq, &pad);
+                out.push_str(&pre);
+                let _ = writeln!(out, "{pad}_fk_{}_{fk_table}_{field}[{idx_c}] = {vc};", fk_table.len());
             }
             ProcStmt::SetSlice {
                 slice_param,
@@ -642,8 +724,10 @@ fn emit_proc_stmts_c(
                 val,
                 ..
             } => {
-                let idx_c = emit_proc_expr_c(spec, idx, mode);
-                let vc = emit_proc_expr_c(spec, val, mode);
+                let mut pre = String::new();
+                let idx_c = emit_proc_expr_c(spec, idx, mode, &mut pre, seq, &pad);
+                let vc = emit_proc_expr_c(spec, val, mode, &mut pre, seq, &pad);
+                out.push_str(&pre);
                 let _ = writeln!(out, "{pad}_v_{slice_param}[{idx_c}] = {vc};");
             }
             ProcStmt::WriteBytes {
@@ -653,8 +737,10 @@ fn emit_proc_stmts_c(
                 val,
                 ..
             } => {
-                let pos_c = emit_proc_expr_c(spec, pos, mode);
-                let vc = emit_proc_expr_c(spec, val, mode);
+                let mut pre = String::new();
+                let pos_c = emit_proc_expr_c(spec, pos, mode, &mut pre, seq, &pad);
+                let vc = emit_proc_expr_c(spec, val, mode, &mut pre, seq, &pad);
+                out.push_str(&pre);
                 let _ = writeln!(
                     out,
                     "{pad}{}(_v_{slice_param}, {pos_c}, {vc});",
@@ -672,9 +758,11 @@ fn emit_proc_stmts_c(
             } => {
                 *seq += 1;
                 let id = *seq;
-                let dc = emit_proc_expr_c(spec, dst_off, mode);
-                let sc = emit_proc_expr_c(spec, src_off, mode);
-                let lc = emit_proc_expr_c(spec, copy_len, mode);
+                let mut pre = String::new();
+                let dc = emit_proc_expr_c(spec, dst_off, mode, &mut pre, seq, &pad);
+                let sc = emit_proc_expr_c(spec, src_off, mode, &mut pre, seq, &pad);
+                let lc = emit_proc_expr_c(spec, copy_len, mode, &mut pre, seq, &pad);
+                out.push_str(&pre);
                 let _ = writeln!(out, "{pad}{{");
                 let _ = writeln!(out, "{pad}    const uint32_t _cp_n_{id} = {lc};");
                 let _ = writeln!(
@@ -694,9 +782,11 @@ fn emit_proc_stmts_c(
             } => {
                 *seq += 1;
                 let id = *seq;
-                let dc = emit_proc_expr_c(spec, dst_off, mode);
-                let lc = emit_proc_expr_c(spec, fill_len, mode);
-                let vc = emit_proc_expr_c(spec, val, mode);
+                let mut pre = String::new();
+                let dc = emit_proc_expr_c(spec, dst_off, mode, &mut pre, seq, &pad);
+                let lc = emit_proc_expr_c(spec, fill_len, mode, &mut pre, seq, &pad);
+                let vc = emit_proc_expr_c(spec, val, mode, &mut pre, seq, &pad);
+                out.push_str(&pre);
                 let is_zero_fill = matches!(val, ProcExpr::IntLit(0, _))
                     || matches!(val, ProcExpr::FloatLit(fv) if fv.to_bits() == 0);
                 let _ = writeln!(out, "{pad}{{");
@@ -731,7 +821,9 @@ fn emit_proc_stmts_c(
                 callee,
                 args,
             } => {
-                let call_c = emit_proc_call_c(spec, callee, args, mode);
+                let mut pre = String::new();
+                let call_c = emit_proc_call_c(spec, callee, args, mode, &mut pre, seq, &pad);
+                out.push_str(&pre);
                 match assign {
                     None => {
                         let callee_ret = spec
@@ -787,9 +879,10 @@ fn emit_proc_stmts_c(
                         let inner_pad = format!("{pad}    ");
                         emit_forwarded_out_syncs(out, &inner_pad, args);
                         if let Some(ens) = &proc_def.ensures {
-                            let ens_raw = emit_proc_expr_c(spec, ens, mode);
-                            let ens_c = strip_outer_parens(&ens_raw);
-                            let _ = writeln!(out, "{pad}    assert({ens_c});");
+                            let mut epre = String::new();
+                            let e_ind = format!("{inner_pad}    ");
+                            let ens_raw = emit_proc_expr_c(spec, ens, mode, &mut epre, seq, &e_ind);
+                            emit_debug_assert_with_prelude(out, &inner_pad, &epre, &ens_raw);
                         }
                         let _ = writeln!(out, "{pad}    return _v_result;");
                         let _ = writeln!(out, "{pad}}}");
@@ -797,8 +890,10 @@ fn emit_proc_stmts_c(
                 }
             }
             ProcStmt::When { cond, body } => {
-                let cc_raw = emit_proc_expr_c(spec, cond, mode);
+                let mut pre = String::new();
+                let cc_raw = emit_proc_expr_c(spec, cond, mode, &mut pre, seq, &pad);
                 let cc = strip_outer_parens(&cc_raw);
+                out.push_str(&pre);
                 let _ = writeln!(out, "{pad}if ({cc}) {{");
                 emit_proc_stmts_c(
                     out,
@@ -821,8 +916,18 @@ fn emit_proc_stmts_c(
                 let mut cur_then = then_body;
                 let mut cur_else = else_body;
                 let mut first = true;
+                let mut cached_cc: Option<String> = None;
                 loop {
-                    let cc_raw = emit_proc_expr_c(spec, cur_cond, mode);
+                    let cc_raw = if let Some(c) = cached_cc.take() {
+                        c
+                    } else {
+                        let mut pre = String::new();
+                        let c = emit_proc_expr_c(spec, cur_cond, mode, &mut pre, seq, &pad);
+                        if first {
+                            out.push_str(&pre);
+                        }
+                        c
+                    };
                     let cc = strip_outer_parens(&cc_raw);
                     if first {
                         let _ = writeln!(out, "{pad}if ({cc}) {{");
@@ -847,30 +952,44 @@ fn emit_proc_stmts_c(
                                 then_body: next_then,
                                 else_body: next_else,
                             } => {
-                                cur_cond = next_cond;
-                                cur_then = next_then;
-                                cur_else = next_else;
-                                continue;
+                                let saved_seq = *seq;
+                                let mut npre = String::new();
+                                let ncc_raw =
+                                    emit_proc_expr_c(spec, next_cond, mode, &mut npre, seq, &pad);
+                                if npre.is_empty() {
+                                    cur_cond = next_cond;
+                                    cur_then = next_then;
+                                    cur_else = next_else;
+                                    cached_cc = Some(ncc_raw);
+                                    continue;
+                                }
+                                *seq = saved_seq;
                             }
                             ProcStmt::When {
                                 cond: next_cond,
                                 body: next_then,
                             } => {
-                                let ncc_raw = emit_proc_expr_c(spec, next_cond, mode);
-                                let ncc = strip_outer_parens(&ncc_raw);
-                                let _ = writeln!(out, "{pad}}} else if ({ncc}) {{");
-                                emit_proc_stmts_c(
-                                    out,
-                                    spec,
-                                    next_then,
-                                    proc_def,
-                                    mode,
-                                    proc_sched,
-                                    indent + 4,
-                                    seq,
-                                );
-                                let _ = writeln!(out, "{pad}}}");
-                                break;
+                                let saved_seq = *seq;
+                                let mut npre = String::new();
+                                let ncc_raw =
+                                    emit_proc_expr_c(spec, next_cond, mode, &mut npre, seq, &pad);
+                                if npre.is_empty() {
+                                    let ncc = strip_outer_parens(&ncc_raw);
+                                    let _ = writeln!(out, "{pad}}} else if ({ncc}) {{");
+                                    emit_proc_stmts_c(
+                                        out,
+                                        spec,
+                                        next_then,
+                                        proc_def,
+                                        mode,
+                                        proc_sched,
+                                        indent + 4,
+                                        seq,
+                                    );
+                                    let _ = writeln!(out, "{pad}}}");
+                                    break;
+                                }
+                                *seq = saved_seq;
                             }
                             _ => {}
                         }
@@ -897,12 +1016,17 @@ fn emit_proc_stmts_c(
                 body,
                 ..
             } => {
-                let sc = emit_proc_expr_c(spec, start, mode);
-                let ec = emit_proc_expr_c(spec, end, mode);
+                let mut pre = String::new();
+                let sc = emit_proc_expr_c(spec, start, mode, &mut pre, seq, &pad);
+                let ec = emit_proc_expr_c(spec, end, mode, &mut pre, seq, &pad);
+                *seq += 1;
+                let end_id = *seq;
+                out.push_str(&pre);
+                let _ = writeln!(out, "{pad}const uint32_t _ermn_end_{end_id} = ({ec});");
                 emit_loop_schedule_pragmas(out, &pad, proc_sched);
                 let _ = writeln!(
                     out,
-                    "{pad}for (uint32_t _v_{ivar} = {sc}; _v_{ivar} < {ec}; ++_v_{ivar}) {{"
+                    "{pad}for (uint32_t _v_{ivar} = ({sc}); _v_{ivar} < _ermn_end_{end_id}; ++_v_{ivar}) {{"
                 );
                 let _ = writeln!(out, "{pad}    (void)_v_{ivar};");
                 emit_proc_stmts_c(
@@ -919,14 +1043,18 @@ fn emit_proc_stmts_c(
             }
             ProcStmt::Return(ret_opt) => match (ret_opt, proc_def.ret_ty) {
                 (Some(ret_e), ProcRetTy::Scalar(rty)) => {
-                    let rc = emit_proc_expr_c(spec, ret_e, mode);
+                    let mut pre = String::new();
+                    let rc = emit_proc_expr_c(spec, ret_e, mode, &mut pre, seq, &pad);
+                    out.push_str(&pre);
                     if let Some(ens) = &proc_def.ensures {
-                        let ens_raw = emit_proc_expr_c(spec, ens, mode);
-                            let ens_c = strip_outer_parens(&ens_raw);
                         let _ = writeln!(out, "{pad}{{");
                         let _ =
                             writeln!(out, "{pad}    const {} _v_result = {rc};", rty.c_type());
-                        let _ = writeln!(out, "{pad}    assert({ens_c});");
+                        let inner_pad = format!("{pad}    ");
+                        let mut epre = String::new();
+                        let e_ind = format!("{inner_pad}    ");
+                        let ens_raw = emit_proc_expr_c(spec, ens, mode, &mut epre, seq, &e_ind);
+                        emit_debug_assert_with_prelude(out, &inner_pad, &epre, &ens_raw);
                         let _ = writeln!(out, "{pad}    return _v_result;");
                         let _ = writeln!(out, "{pad}}}");
                     } else {
@@ -935,9 +1063,16 @@ fn emit_proc_stmts_c(
                 }
                 (None, ProcRetTy::Void) => {
                     if let Some(ens) = &proc_def.ensures {
-                        let ens_raw = emit_proc_expr_c(spec, ens, mode);
+                        let mut epre = String::new();
+                        let e_ind = format!("{pad}    ");
+                        let ens_raw = emit_proc_expr_c(spec, ens, mode, &mut epre, seq, &e_ind);
+                        if epre.is_empty() {
                             let ens_c = strip_outer_parens(&ens_raw);
-                        let _ = writeln!(out, "{pad}{{ assert({ens_c}); return; }}");
+                            let _ = writeln!(out, "{pad}{{ assert({ens_c}); return; }}");
+                        } else {
+                            emit_debug_assert_with_prelude(out, &pad, &epre, &ens_raw);
+                            let _ = writeln!(out, "{pad}return;");
+                        }
                     } else {
                         let _ = writeln!(out, "{pad}return;");
                     }
@@ -1049,7 +1184,7 @@ pub fn emit_host_procs_c11(
     out.push_str("static inline uint64_t erminea_f32_to_u64(float x) { if (!(x == x) || x < 0.0f) return 0u; if (x >= 18446742974197923840.0f) return 18446742974197923840ULL; return (uint64_t)x; }\n");
     out.push_str("static inline int16_t erminea_abs_i16(int16_t v) { return (int16_t)(uint16_t)((v < 0) ? (0u - (uint32_t)(uint16_t)v) : (uint32_t)(uint16_t)v); }\n");
     out.push_str("static inline int32_t erminea_abs_i32(int32_t v) { return (int32_t)((v < 0) ? (0u - (uint32_t)v) : (uint32_t)v); }\n");
-    out.push_str("static inline float erminea_abs_f32(float v) { return (v < 0.0f) ? -v : v; }\n");
+    out.push_str("static inline float erminea_abs_f32(float v) { union { float f; uint32_t u; } _u = { v }; _u.u &= 0x7FFFFFFFu; return _u.f; }\n");
     out.push_str("static inline int32_t erminea_clamp_i32(int32_t x, int32_t lo, int32_t hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n");
     out.push_str("static inline uint32_t erminea_clamp_u32(uint32_t x, uint32_t lo, uint32_t hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n");
     out.push_str("static inline float erminea_clamp_f32(float x, float lo, float hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n");
@@ -1057,6 +1192,8 @@ pub fn emit_host_procs_c11(
     out.push_str("static inline bool erminea_eq_ascii_ci(const uint8_t *s, uint32_t off, uint32_t n, const uint8_t *pat_low, uint32_t pat_len) { if (n != pat_len) return false; for (uint32_t i = 0u; i < pat_len; ++i) { uint8_t b = s[off + i]; if (b >= (uint8_t)'A' && b <= (uint8_t)'Z') b = (uint8_t)(b + 32u); if (b != pat_low[i]) return false; } return true; }\n");
     out.push_str("static inline bool erminea_starts_with(const uint8_t *s, uint32_t s_len, uint32_t off, const void *pat, uint32_t pat_len) { return (off <= s_len) && ((s_len - off) >= pat_len) && (pat_len == 0u || memcmp(s + off, pat, pat_len) == 0); }\n");
     out.push_str("static inline bool erminea_starts_with_ci(const uint8_t *s, uint32_t s_len, uint32_t off, const uint8_t *pat_low, uint32_t pat_len) { return (off <= s_len) && ((s_len - off) >= pat_len) && erminea_eq_ascii_ci(s, off, pat_len, pat_low, pat_len); }\n");
+    out.push_str("static inline bool erminea_u32_slice_len(const void *ptr, size_t len, uint32_t *out_len) { if (out_len == NULL) return false; if (len > (size_t)0xFFFFFFFFu || (len > 0u && ptr == NULL)) { *out_len = 0u; return false; } *out_len = (uint32_t)len; return true; }\n");
+    out.push_str("static inline bool erminea_u32_mut_cap(void *ptr, size_t cap, uint32_t *out_cap) { if (out_cap == NULL) return false; if (cap > (size_t)0xFFFFFFFFu || (cap > 0u && ptr == NULL)) { *out_cap = 0u; return false; } *out_cap = (uint32_t)cap; return true; }\n");
     out.push_str("#endif /* ERMINEA_PROC_HELPERS_DEFINED */\n\n");
 
     let prefix = &spec.name;
@@ -1120,7 +1257,13 @@ pub fn emit_host_procs_c11(
             let _ = writeln!(out, "    if (_fk_tbl_{} == NULL) return false;", ft.name);
         }
         for p in &pr.params {
-            if let ProcParamTy::Slice { elem, len_param }
+            if matches!(p.ty, ProcParamTy::Scalar(HostScalarTy::F32)) {
+                let pnm = &p.name;
+                let _ = writeln!(
+                    out,
+                    "    if (!((_v_{pnm} - _v_{pnm}) == 0.0f)) return false;"
+                );
+            } else if let ProcParamTy::Slice { elem, len_param }
             | ProcParamTy::MutSlice { elem, len_param } = &p.ty
             {
                 let pnm = &p.name;
@@ -1194,7 +1337,6 @@ pub fn emit_host_procs_c11(
                             }
                         }
                     }
-                    HostLayoutMode::AoSoA8Interleaved => unreachable!(),
                 }
             }
             for (ft_nm, fld_nm) in pr.fk_writes.iter().chain(pr.fk_reads.iter()) {
@@ -1202,12 +1344,16 @@ pub fn emit_host_procs_c11(
                 let ff = ft.find_field(fld_nm).unwrap();
                 let _ = writeln!(
                     out,
-                    "    const {} *_fk_{ft_nm}_{fld_nm} = _fk_tbl_{ft_nm}->_priv_col_{fld_nm};\n    (void)_fk_{ft_nm}_{fld_nm};",
-                    ff.ty.c_type()
+                    "    const {} *_fk_{}_{ft_nm}_{fld_nm} = _fk_tbl_{ft_nm}->_priv_col_{fld_nm};\n    (void)_fk_{}_{ft_nm}_{fld_nm};",
+                    ff.ty.c_type(),
+                    ft_nm.len(),
+                    ft_nm.len()
                 );
             }
-            let req_raw = emit_proc_expr_c(spec, req, mode);
+            let mut req_pre = String::new();
+            let req_raw = emit_proc_expr_c(spec, req, mode, &mut req_pre, &mut seq, "    ");
             let req_c = strip_outer_parens(&req_raw);
+            out.push_str(&req_pre);
             let _ = writeln!(out, "    return {req_c};");
         } else {
             out.push_str("    return true;\n");
@@ -1283,6 +1429,13 @@ pub fn emit_host_procs_c11(
             }
         }
 
+        let _ = writeln!(
+            out,
+            "    assert({prefix}_req_{}({}));",
+            pr.name,
+            req_call_args.join(", ")
+        );
+
         match mode {
             HostLayoutMode::Aos => {
                 if !pr.writes.is_empty() {
@@ -1346,7 +1499,6 @@ pub fn emit_host_procs_c11(
                     }
                 }
             }
-            HostLayoutMode::AoSoA8Interleaved => unreachable!(),
         }
 
         for (ft_nm, fld_nm) in &pr.fk_writes {
@@ -1354,8 +1506,10 @@ pub fn emit_host_procs_c11(
             let ff = ft.find_field(fld_nm).unwrap();
             let _ = writeln!(
                 out,
-                "    {} * restrict _fk_{ft_nm}_{fld_nm} = _fk_tbl_{ft_nm}->_priv_col_{fld_nm};\n    (void)_fk_{ft_nm}_{fld_nm};",
-                ff.ty.c_type()
+                "    {} * restrict _fk_{}_{ft_nm}_{fld_nm} = _fk_tbl_{ft_nm}->_priv_col_{fld_nm};\n    (void)_fk_{}_{ft_nm}_{fld_nm};",
+                ff.ty.c_type(),
+                ft_nm.len(),
+                ft_nm.len()
             );
         }
         for (ft_nm, fld_nm) in &pr.fk_reads {
@@ -1363,17 +1517,12 @@ pub fn emit_host_procs_c11(
             let ff = ft.find_field(fld_nm).unwrap();
             let _ = writeln!(
                 out,
-                "    const {} * restrict _fk_{ft_nm}_{fld_nm} = _fk_tbl_{ft_nm}->_priv_col_{fld_nm};\n    (void)_fk_{ft_nm}_{fld_nm};",
-                ff.ty.c_type()
+                "    const {} * restrict _fk_{}_{ft_nm}_{fld_nm} = _fk_tbl_{ft_nm}->_priv_col_{fld_nm};\n    (void)_fk_{}_{ft_nm}_{fld_nm};",
+                ff.ty.c_type(),
+                ft_nm.len(),
+                ft_nm.len()
             );
         }
-
-        let _ = writeln!(
-            out,
-            "    assert({prefix}_req_{}({}));",
-            pr.name,
-            req_call_args.join(", ")
-        );
 
         let ps_opt = sched.find_proc_schedule(&pr.name);
         if matches!(ps_opt.map(|p| p.vectorize), Some(ProcVectorizeMode::Force)) {
@@ -1385,9 +1534,9 @@ pub fn emit_host_procs_c11(
             ProcRetTy::Void => {
                 if !matches!(pr.body.last(), Some(ProcStmt::Return(_))) {
                     if let Some(ens) = &pr.ensures {
-                        let ens_raw = emit_proc_expr_c(spec, ens, mode);
-                            let ens_c = strip_outer_parens(&ens_raw);
-                        let _ = writeln!(out, "    assert({ens_c});");
+                        let mut epre = String::new();
+                        let ens_raw = emit_proc_expr_c(spec, ens, mode, &mut epre, &mut seq, "        ");
+                        emit_debug_assert_with_prelude(out, "    ", &epre, &ens_raw);
                     }
                 }
             }

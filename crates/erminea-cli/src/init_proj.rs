@@ -9,49 +9,79 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn run_init_cmd(args: &[String]) -> i32 {
-    let Some(dir_str) = args.first().map(String::as_str) else {
-        eprintln!("Usage: erminea init <target_dir> [--name <module_name>] [--force]");
-        return 1;
-    };
-    if dir_str.starts_with('-') {
-        eprintln!("Usage: erminea init <target_dir> [--name <module_name>] [--force]");
-        return 1;
+    let (json_out, rest) = crate::split_json_flag(args);
+    if rest.iter().any(|a| *a == "-h" || *a == "--help") {
+        eprintln!("Usage: erminea init <target_dir> [--name <module_name>] [--force] [--json]");
+        return 0;
     }
 
+    let mut dir_opt: Option<&str> = None;
     let mut custom_name: Option<String> = None;
     let mut force = false;
-    let mut json_out = false;
-    let mut idx = 1usize;
-    while idx < args.len() {
-        match args[idx].as_str() {
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        match rest[idx] {
             "--name" => {
                 idx += 1;
-                let Some(v) = args.get(idx) else {
-                    eprintln!("missing `<module_name>` after `--name`");
+                let Some(v) = rest.get(idx) else {
+                    let msg = "missing `<module_name>` after `--name`";
+                    if json_out {
+                        crate::emit_cli_error(true, msg);
+                    } else {
+                        eprintln!("{msg}");
+                    }
                     return 1;
                 };
-                custom_name = Some(v.clone());
+                custom_name = Some((*v).to_string());
             }
             "--force" => {
                 force = true;
             }
-            "--json" => {
-                json_out = true;
-            }
-            other => {
-                eprintln!("unknown option `{other}` in `erminea init`");
+            other if other.starts_with('-') => {
+                let msg = format!("unknown option `{other}` in `erminea init`");
+                if json_out {
+                    crate::emit_cli_error(true, &msg);
+                } else {
+                    eprintln!("{msg}");
+                }
                 return 1;
+            }
+            pos => {
+                if dir_opt.is_some() {
+                    let msg = format!("unexpected extra positional argument `{pos}` in `erminea init`");
+                    if json_out {
+                        crate::emit_cli_error(true, &msg);
+                    } else {
+                        eprintln!("{msg}");
+                    }
+                    return 1;
+                }
+                dir_opt = Some(pos);
             }
         }
         idx += 1;
     }
+    let Some(dir_str) = dir_opt else {
+        let msg = "Usage: erminea init <target_dir> [--name <module_name>] [--force] [--json]";
+        if json_out {
+            crate::emit_cli_error(true, msg);
+        } else {
+            eprintln!("{msg}");
+        }
+        return 1;
+    };
 
     let target_dir = Path::new(dir_str);
     let mod_name = match custom_name {
         Some(n) => match sanitize_module_name(&n) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("invalid `--name`: {e}");
+                let msg = format!("invalid `--name`: {e}");
+                if json_out {
+                    crate::emit_cli_error(true, &msg);
+                } else {
+                    eprintln!("{msg}");
+                }
                 return 1;
             }
         },
@@ -108,6 +138,63 @@ pub fn run_init_cmd(args: &[String]) -> i32 {
     }
 }
 
+fn is_c11_keyword(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "alignas"
+            | "alignof"
+            | "auto"
+            | "bool"
+            | "break"
+            | "case"
+            | "char"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "register"
+            | "restrict"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "static_assert"
+            | "struct"
+            | "switch"
+            | "thread_local"
+            | "true"
+            | "typedef"
+            | "union"
+            | "unsigned"
+            | "void"
+            | "volatile"
+            | "while"
+            | "_alignas"
+            | "_alignof"
+            | "_atomic"
+            | "_bool"
+            | "_complex"
+            | "_generic"
+            | "_imaginary"
+            | "_noreturn"
+            | "_static_assert"
+            | "_thread_local"
+    )
+}
+
 fn sanitize_module_name(raw: &str) -> Result<String, String> {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -124,6 +211,9 @@ fn sanitize_module_name(raw: &str) -> Result<String, String> {
     let trimmed = out.trim_matches('_').to_string();
     if trimmed.is_empty() {
         return Err("module name cannot be empty".to_string());
+    }
+    if is_c11_keyword(&trimmed) {
+        return Err(format!("module name `{trimmed}` is a reserved C11 keyword"));
     }
     if trimmed.chars().next().unwrap().is_ascii_digit() {
         Ok(format!("m_{trimmed}"))
@@ -148,7 +238,7 @@ fn derive_module_name_from_path(p: &Path) -> String {
     let trimmed = out.trim_matches('_');
     if trimmed.is_empty() {
         "app_core".to_string()
-    } else if trimmed.chars().next().unwrap().is_ascii_digit() {
+    } else if is_c11_keyword(trimmed) || trimmed.chars().next().unwrap().is_ascii_digit() {
         format!("m_{trimmed}")
     } else {
         trimmed.to_string()
@@ -187,12 +277,14 @@ pub fn scaffold_erminea_project(
     let make_rel = PathBuf::from("Makefile");
     let gitignore_rel = PathBuf::from(".gitignore");
 
-    let spec_full = target_dir.join(&spec_rel);
-    if spec_full.exists() && !force {
-        return Err(format!(
-            "`{}` already exists (pass `--force` to overwrite)",
-            spec_full.display()
-        ));
+    for rel in [&spec_rel, &sched_rel, &main_rel, &make_rel, &gitignore_rel] {
+        let full = target_dir.join(rel);
+        if full.exists() && !force {
+            return Err(format!(
+                "`{}` already exists (pass `--force` to overwrite)",
+                full.display()
+            ));
+        }
     }
 
     fs::create_dir_all(target_dir.join("spec"))
@@ -206,7 +298,7 @@ pub fn scaffold_erminea_project(
     let sched_content = render_sched_template(&mod_name, &table_name);
     let main_content = render_main_c_template(&mod_name, &table_name);
     let make_content = render_makefile_template(&mod_name);
-    let gitignore_content = "build/\n.erminea-cache/\n*.o\n";
+    let gitignore_content = "build/\ngenerated/\n.erminea-cache/\n*.o\n";
 
     let files = [
         (target_dir.join(&spec_rel), spec_content),
@@ -371,6 +463,17 @@ static inline uint64_t now_ns(void) {{
 
 static {tbl} g_table;
 
+static uint32_t decode_untrusted_frame(const {tbl} *tbl, const void *raw, size_t raw_len, uint16_t *out_tag, uint32_t *out_val) {{
+    uint32_t n32 = 0u;
+    if (!erminea_u32_slice_len(raw, raw_len, &n32) ||
+        !{m}_req_decode_frame_u32(tbl, (const uint8_t *)raw, n32, 0u)) {{
+        *out_tag = 0u;
+        *out_val = 0u;
+        return 0u;
+    }}
+    return {m}_proc_decode_frame_u32(tbl, (const uint8_t *)raw, n32, 0u, out_tag, out_val);
+}}
+
 static void seed_table(void) {{
     {m}_init(&g_table);
     for (uint32_t i = 0u; i < 1024u; ++i) {{
@@ -421,21 +524,31 @@ int main(int argc, char **argv) {{
     const uint32_t target = 42u;
     const uint32_t kh = (target * 2654435761u) ^ 0xA5A55A5Au;
     const uint16_t tg = (uint16_t)(0x100u + (target & 7u));
+    assert({m}_req_probe_4way(&g_table, 40u, kh, tg));
+    assert(!{m}_req_probe_4way(&g_table, 1021u, kh, tg));
     const uint32_t slot = {m}_proc_probe_4way(&g_table, 40u, kh, tg, &found_val);
     assert(slot == 42u);
     assert(found_val == 427u);
 
     /* 2. Verify wire round-trip (`encode_frame_u32` -> `decode_frame_u32`) */
     uint8_t wire[8];
-    const uint32_t written = {m}_proc_encode_frame_u32(&g_table, wire, 8u, 0x2A01u, 0xDEADBEEFu);
+    uint32_t wire_cap = 0u;
+    assert(erminea_u32_mut_cap(wire, sizeof(wire), &wire_cap));
+    assert({m}_req_encode_frame_u32(&g_table, wire, wire_cap, 0x2A01u, 0xDEADBEEFu));
+    const uint32_t written = {m}_proc_encode_frame_u32(&g_table, wire, wire_cap, 0x2A01u, 0xDEADBEEFu);
     assert(written == 8u);
 
     uint16_t dec_tag = 0u;
     uint32_t dec_val = 0u;
-    const uint32_t next_pos = {m}_proc_decode_frame_u32(&g_table, wire, 8u, 0u, &dec_tag, &dec_val);
+    const uint32_t next_pos = decode_untrusted_frame(&g_table, wire, sizeof(wire), &dec_tag, &dec_val);
     assert(next_pos == 8u);
     assert(dec_tag == 0x2A01u);
     assert(dec_val == 0xDEADBEEFu);
+
+    uint16_t bad_tag = 0xFFFFu;
+    uint32_t bad_val = 0xFFFFFFFFu;
+    assert(decode_untrusted_frame(&g_table, NULL, 8u, &bad_tag, &bad_val) == 0u);
+    assert(bad_tag == 0u && bad_val == 0u);
 
     /* 3. Verify bulk decay */
     {m}_proc_decay_all_hits(&g_table, 1u);
@@ -453,7 +566,8 @@ fn render_makefile_template(m: &str) -> String {
     format!(
         r#"ERMINEA ?= erminea
 CC      ?= clang
-CFLAGS  ?= -std=c11 -O2 -march=native -Wall -Wextra -Werror
+CFLAGS       ?= -std=c11 -O2 -march=native -Wall -Wextra -Werror
+BENCH_CFLAGS ?= $(CFLAGS) -DNDEBUG
 
 SPEC    := spec/{m}.spec.ermn
 SCHED   := spec/{m}.sched.ermn
@@ -490,13 +604,13 @@ autotune:
 	$(ERMINEA) autotune-host $(SPEC) \
 		--out $(SCHED) \
 		--header-out $(GEN_HDR) \
-		--build-cmd "$(CC) $(CFLAGS) src/main.c -o $(BIN)" \
+		--build-cmd "$(CC) $(BENCH_CFLAGS) src/main.c -o $(BIN)" \
 		--bench-cmd "./$(BIN) --bench" \
 		--metric lookup_and_decay_us \
 		--trials 5
 
 clean:
-	rm -rf build .erminea-cache
+	rm -rf build generated .erminea-cache
 "#
     )
 }

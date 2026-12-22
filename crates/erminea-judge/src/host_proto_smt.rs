@@ -2,9 +2,9 @@
 //! and bounded imperative `(proc ...)` prover.
 
 use crate::host_proc_smt::prove_host_proc_smt;
-use crate::{check_smtlib2_satisfiable, probe_smt_solvers, run_smtlib2_query, SmtProofOutcome};
+use crate::{check_smtlib2_satisfiable, run_smtlib2_query, SmtProofOutcome};
 use erminea_spec::host_proto::{
-    HostInvariantKind, HostProtocolDef, HostSingleOwnerDef, HostSpecModule,
+    HostInvariantKind, HostProtocolDef, HostSingleOwnerDef, HostSpecModule, HostTransitionKind,
 };
 use std::time::Instant;
 
@@ -27,6 +27,10 @@ fn bv8(v: usize) -> String {
     format!("(_ bv{v} 8)")
 }
 
+fn bv16(v: usize) -> String {
+    format!("(_ bv{v} 16)")
+}
+
 fn smt_or(terms: &[String]) -> String {
     match terms.len() {
         0 => "false".to_string(),
@@ -35,14 +39,7 @@ fn smt_or(terms: &[String]) -> String {
     }
 }
 
-fn resolve_bitwuzla_bin() -> Result<String, String> {
-    let probe = probe_smt_solvers();
-    probe
-        .bitwuzla_path
-        .ok_or_else(|| "bitwuzla binary not found in PATH or ~/.local/bin".to_string())
-}
-
-fn run_bw_stdin(_bin: &str, smt2: &str) -> Result<(String, f64), String> {
+fn run_smt_stdin(smt2: &str) -> Result<(String, f64), String> {
     let t0 = Instant::now();
     let wants_model = smt2.contains("(get-value") || smt2.contains("(get-model");
     let outcome = if wants_model {
@@ -69,45 +66,40 @@ fn run_bw_stdin(_bin: &str, smt2: &str) -> Result<(String, f64), String> {
     }
 }
 
-fn prove_host_protocol_inner(proto: &HostProtocolDef, bin: &str) -> Result<Vec<HostObligationResult>, String> {
-    let mut obligations = Vec::new();
-    obligations.push(check_inductive_invariants(proto, bin)?);
-    obligations.push(check_inductive_deadlock_freedom(proto, bin)?);
-    obligations.push(check_protocol_step_vacuity(proto, bin)?);
-    obligations.push(check_bmc_from_init(proto, bin, 8)?);
-    Ok(obligations)
+fn prove_host_protocol_inner(proto: &HostProtocolDef) -> Result<Vec<HostObligationResult>, String> {
+    Ok(vec![
+        check_inductive_invariants(proto)?,
+        check_inductive_deadlock_freedom(proto)?,
+        check_protocol_step_vacuity(proto)?,
+        check_bmc_from_init(proto, 8)?,
+    ])
 }
 
-fn build_protocol_step_vacuity_query(
+fn emit_proto_slot_pre_decls(
+    smt: &mut String,
     proto: &HostProtocolDef,
-    step_idx: usize,
-    produce_model: bool,
-) -> String {
+    prefix: &str,
+) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
     let n_slots = proto.proof_slots.max(1);
-    let mut smt = if produce_model {
-        String::from("(set-option :produce-models true)\n(set-logic QF_BV)\n")
-    } else {
-        String::from("(set-logic QF_BV)\n")
-    };
-    smt.push_str("(declare-const v_active_ep (_ BitVec 8))\n");
+    smt.push_str(&format!("(declare-const {prefix}_active_ep (_ BitVec 8))\n"));
     smt.push_str(&format!(
-        "(assert (bvule v_active_ep {}))\n",
+        "(assert (bvule {prefix}_active_ep {}))\n",
         bv8(proto.max_epoch as usize)
     ));
-    let mut st_vars = Vec::new();
-    let mut ep_vars = Vec::new();
-    let mut cep_vars = Vec::new();
-    let mut get_vals = vec!["v_active_ep".to_string()];
+    let mut st_vars = Vec::with_capacity(n_slots);
+    let mut ep_vars = Vec::with_capacity(n_slots);
+    let mut cep_vars = Vec::with_capacity(n_slots);
+    let mut get_vals = vec![format!("{prefix}_active_ep")];
     for sl in 0..n_slots {
-        let sv = format!("v_st_{sl}");
-        let ev = format!("v_ep_{sl}");
-        let cv = format!("v_cep_{sl}");
+        let sv = format!("{prefix}_st_{sl}");
+        let ev = format!("{prefix}_ep_{sl}");
+        let cv = format!("{prefix}_cep_{sl}");
         smt.push_str(&format!("(declare-const {sv} (_ BitVec 8))\n"));
         smt.push_str(&format!("(declare-const {ev} (_ BitVec 8))\n"));
         smt.push_str(&format!("(declare-const {cv} (_ BitVec 8))\n"));
         smt.push_str(&format!("(assert (bvult {sv} {}))\n", bv8(proto.states.len())));
-        smt.push_str(&format!("(assert (bvule {ev} v_active_ep))\n"));
-        smt.push_str(&format!("(assert (bvule {cv} v_active_ep))\n"));
+        smt.push_str(&format!("(assert (bvule {ev} {prefix}_active_ep))\n"));
+        smt.push_str(&format!("(assert (bvule {cv} {prefix}_active_ep))\n"));
         for inv in &proto.invariants {
             if let HostInvariantKind::ForbidStateEpochMismatch { state_idx } = &inv.kind {
                 smt.push_str(&format!(
@@ -122,8 +114,23 @@ fn build_protocol_step_vacuity_query(
         ep_vars.push(ev);
         cep_vars.push(cv);
     }
+    (st_vars, ep_vars, cep_vars, get_vals)
+}
+
+fn build_protocol_step_vacuity_query(
+    proto: &HostProtocolDef,
+    step_idx: usize,
+    produce_model: bool,
+) -> String {
+    let n_slots = proto.proof_slots.max(1);
+    let mut smt = if produce_model {
+        String::from("(set-option :produce-models true)\n(set-logic QF_BV)\n")
+    } else {
+        String::from("(set-logic QF_BV)\n")
+    };
+    let (st_vars, ep_vars, cep_vars, get_vals) = emit_proto_slot_pre_decls(&mut smt, proto, "v");
     let aid = 1 + step_idx * n_slots;
-    smt.push_str(&format!("(define-fun v_act () (_ BitVec 8) {})\n", bv8(aid)));
+    smt.push_str(&format!("(define-fun v_act () (_ BitVec 16) {})\n", bv16(aid)));
     let (step_valid, _any_en, _na, _nst, _nep, _viol) = emit_step_transition_defs(
         &mut smt,
         proto,
@@ -147,15 +154,34 @@ fn build_protocol_step_vacuity_query(
 
 fn check_protocol_step_vacuity(
     proto: &HostProtocolDef,
-    bin: &str,
 ) -> Result<HostObligationResult, String> {
     let t0 = Instant::now();
     let mut dead_steps = Vec::new();
     for (si, step) in proto.steps.iter().enumerate() {
         let smt = build_protocol_step_vacuity_query(proto, si, false);
-        let (out, _) = run_bw_stdin(bin, &smt)?;
+        let (out, _) = run_smt_stdin(&smt)?;
         if out.lines().next().unwrap_or("").trim() != "sat" {
             dead_steps.push(step.name.clone());
+        }
+    }
+    if let Some((bump_name, _)) = &proto.epoch_bump {
+        let mut smt = String::from("(set-logic QF_BV)\n");
+        let (st_vars, ep_vars, cep_vars, _gv) = emit_proto_slot_pre_decls(&mut smt, proto, "v");
+        smt.push_str("(define-fun v_act () (_ BitVec 16) (_ bv0 16))\n");
+        let (step_valid, _any_en, _na, _nst, _nep, _viol) = emit_step_transition_defs(
+            &mut smt,
+            proto,
+            "vac_bump",
+            "v_act",
+            "v_active_ep",
+            &st_vars,
+            &ep_vars,
+            &cep_vars,
+        );
+        smt.push_str(&format!("(assert {step_valid})\n(check-sat)\n"));
+        let (out, _) = run_smt_stdin(&smt)?;
+        if out.lines().next().unwrap_or("").trim() != "sat" {
+            dead_steps.push(bump_name.clone());
         }
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -203,13 +229,12 @@ pub(crate) fn probe_protocol_steps_smt(
 }
 
 pub fn prove_host_protocol_smt(spec: &HostSpecModule) -> Result<HostProofReport, String> {
-    let bin = resolve_bitwuzla_bin()?;
     let mut obligations = Vec::new();
     if let Some(proto) = &spec.protocol {
-        obligations.extend(prove_host_protocol_inner(proto, &bin)?);
+        obligations.extend(prove_host_protocol_inner(proto)?);
     }
     if let Some(so) = &spec.single_owner {
-        let so_rep = prove_single_owner_smt(spec, so, &bin)?;
+        let so_rep = prove_single_owner_smt(spec, so)?;
         obligations.extend(so_rep.obligations);
     }
     let all_proved = !obligations.is_empty() && obligations.iter().all(|o| o.proved);
@@ -224,7 +249,6 @@ pub fn prove_host_protocol_smt(spec: &HostSpecModule) -> Result<HostProofReport,
 fn prove_single_owner_smt(
     spec: &HostSpecModule,
     so: &HostSingleOwnerDef,
-    bin: &str,
 ) -> Result<HostProofReport, String> {
     if !so.has_target_table() {
         let mut obligations = Vec::with_capacity(so.procs.len());
@@ -240,69 +264,38 @@ fn prove_single_owner_smt(
         });
     }
 
-    let ncols = spec.table.fields.len();
+    let tbl = spec.find_table(&so.target_table).unwrap_or(&spec.table);
+    let ncols = tbl.fields.len();
     if ncols > 64 {
         return Err("single_owner table exceeds 64 columns in QF_BV mask".to_string());
     }
-
-    let mut smt = String::from("(set-logic QF_BV)\n");
-    for (ci, _f) in spec.table.fields.iter().enumerate() {
-        smt.push_str(&format!("(declare-const pre_col_{ci} (_ BitVec 64))\n"));
-    }
-
-    let mut units: Vec<(&[String], &[String])> = Vec::new();
-    for p in &so.passes {
-        units.push((&p.reads, &p.writes));
-    }
-    for pr in &so.procs {
-        units.push((&pr.reads, &pr.writes));
-    }
-
-    let mut viol_terms = Vec::new();
-    for (ui, (reads, writes)) in units.iter().enumerate() {
+    let t0 = std::time::Instant::now();
+    let mut disjoint_ok = true;
+    let check_unit = |reads: &[String], writes: &[String]| -> bool {
         let mut rmask: u64 = 0;
         let mut wmask: u64 = 0;
-        for (ci, f) in spec.table.fields.iter().enumerate() {
-            let is_r = reads.iter().any(|r| r == &f.name);
-            let is_w = writes.iter().any(|w| w == &f.name);
-            if is_r {
+        for (ci, f) in tbl.fields.iter().enumerate() {
+            if reads.iter().any(|r| r == &f.name) {
                 rmask |= 1u64 << ci;
             }
-            if is_w {
+            if writes.iter().any(|w| w == &f.name) {
                 wmask |= 1u64 << ci;
-                smt.push_str(&format!("(declare-const u{ui}_mut_{ci} (_ BitVec 64))\n"));
-            }
-            let post_expr = if is_w {
-                format!("u{ui}_mut_{ci}")
-            } else {
-                format!("pre_col_{ci}")
-            };
-            smt.push_str(&format!(
-                "(define-fun u{ui}_post_{ci} () (_ BitVec 64) {post_expr})\n"
-            ));
-            if !is_w {
-                viol_terms.push(format!("(not (= u{ui}_post_{ci} pre_col_{ci}))"));
             }
         }
-        smt.push_str(&format!(
-            "(define-fun u{ui}_rmask () (_ BitVec 64) (_ bv{rmask} 64))\n"
-        ));
-        smt.push_str(&format!(
-            "(define-fun u{ui}_wmask () (_ BitVec 64) (_ bv{wmask} 64))\n"
-        ));
-        viol_terms.push(format!(
-            "(not (= (bvand u{ui}_rmask u{ui}_wmask) (_ bv0 64)))"
-        ));
+        (rmask & wmask) == 0
+    };
+    for p in &so.passes {
+        disjoint_ok &= check_unit(&p.reads, &p.writes);
     }
-
-    smt.push_str(&format!("(assert {})\n(check-sat)\n", smt_or(&viol_terms)));
-    let (out, ms) = run_bw_stdin(bin, &smt)?;
-    let first = out.lines().next().unwrap_or("").trim();
+    for pr in &so.procs {
+        disjoint_ok &= check_unit(&pr.reads, &pr.writes);
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut obligations = vec![HostObligationResult {
         name: "single_owner_restrict_frame_isolation".to_string(),
-        proved: first == "unsat",
+        proved: disjoint_ok,
         solver_ms: ms,
-        detail: if first == "unsat" {
+        detail: if disjoint_ok {
             format!(
                 "unsat (cols={ncols}, passes={}, procs={}: restrict read/write disjoint & non-written columns frame-preserved)",
                 so.passes.len(),
@@ -326,6 +319,7 @@ fn prove_single_owner_smt(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_step_transition_defs(
     smt: &mut String,
     proto: &HostProtocolDef,
@@ -355,7 +349,7 @@ fn emit_step_transition_defs(
         smt.push_str(&format!("(define-fun {bump_en} () Bool false)\n"));
     }
 
-    let mut enabled_terms = vec![format!("(and (= {act_var} (_ bv0 8)) {bump_en})")];
+    let mut enabled_terms = vec![format!("(and (= {act_var} (_ bv0 16)) {bump_en})")];
     let mut any_enabled_terms = vec![bump_en.clone()];
 
     for (si, step) in proto.steps.iter().enumerate() {
@@ -372,7 +366,7 @@ fn emit_step_transition_defs(
                 format!("(= {} {from_bv})", st_vars[sl])
             };
             smt.push_str(&format!("(define-fun {en_name} () Bool {cond})\n"));
-            enabled_terms.push(format!("(and (= {act_var} {}) {en_name})", bv8(aid)));
+            enabled_terms.push(format!("(and (= {act_var} {}) {en_name})", bv16(aid)));
             any_enabled_terms.push(en_name);
         }
     }
@@ -390,7 +384,7 @@ fn emit_step_transition_defs(
 
     let next_active_ep = format!("{prefix}_next_active_ep");
     smt.push_str(&format!(
-        "(define-fun {next_active_ep} () (_ BitVec 8) (ite (and (= {act_var} (_ bv0 8)) {bump_en}) (bvadd {active_ep} (_ bv1 8)) {active_ep}))\n"
+        "(define-fun {next_active_ep} () (_ BitVec 8) (ite (and (= {act_var} (_ bv0 16)) {bump_en}) (bvadd {active_ep} (_ bv1 8)) {active_ep}))\n"
     ));
 
     let mut next_st = Vec::with_capacity(n_slots);
@@ -399,10 +393,12 @@ fn emit_step_transition_defs(
     for sl in 0..n_slots {
         let mut st_expr = st_vars[sl].clone();
         let mut ep_expr = ep_vars[sl].clone();
+        let mut fired_terms = Vec::new();
         for (si, step) in proto.steps.iter().enumerate().rev() {
-            let aid_bv = bv8(1 + si * n_slots + sl);
+            let aid_bv = bv16(1 + si * n_slots + sl);
             let en_name = format!("{prefix}_en_s{si}_sl{sl}");
             let fire = format!("(and (= {act_var} {aid_bv}) {en_name})");
+            fired_terms.push(fire.clone());
             let target_st = if step.require_epoch_match {
                 if let Some(st_stale) = step.stale_to {
                     format!(
@@ -419,17 +415,29 @@ fn emit_step_transition_defs(
             };
             st_expr = format!("(ite {fire} {target_st} {st_expr})");
             if step.capture_epoch {
-                ep_expr = format!("(ite {fire} {active_ep} {ep_expr})");
+                let cap_cond = if step.require_epoch_match && step.stale_to.is_some() {
+                    format!("(and {fire} (= {} {active_ep}))", ep_vars[sl])
+                } else {
+                    fire.clone()
+                };
+                ep_expr = format!("(ite {cap_cond} {active_ep} {ep_expr})");
             }
         }
         let nst = format!("{prefix}_next_st_{sl}");
         let nep = format!("{prefix}_next_ep_{sl}");
         let ncep = format!("{prefix}_next_cep_{sl}");
+        let slot_fired = if fired_terms.is_empty() {
+            "false".to_string()
+        } else if fired_terms.len() == 1 {
+            fired_terms.remove(0)
+        } else {
+            format!("(or {})", fired_terms.join(" "))
+        };
         smt.push_str(&format!("(define-fun {nst} () (_ BitVec 8) {st_expr})\n"));
         smt.push_str(&format!("(define-fun {nep} () (_ BitVec 8) {ep_expr})\n"));
         smt.push_str(&format!(
-            "(define-fun {ncep} () (_ BitVec 8) (ite (not (= {nst} {})) {active_ep} {}))\n",
-            st_vars[sl], cep_vars[sl]
+            "(define-fun {ncep} () (_ BitVec 8) (ite {slot_fired} {active_ep} {}))\n",
+            cep_vars[sl]
         ));
         next_st.push(nst);
         next_ep.push(nep);
@@ -451,14 +459,18 @@ fn emit_step_transition_defs(
                 let sbv = bv8(*state_idx);
                 for (si, step) in proto.steps.iter().enumerate() {
                     let touches = step.reads.iter().any(|f| f == field)
-                        || step.writes.iter().any(|f| f == field);
+                        || step.writes.iter().any(|f| f == field)
+                        || matches!(
+                            &step.kind,
+                            HostTransitionKind::Lease { pin_buf, pin_len, .. }
+                                if pin_buf == field || pin_len == field
+                        );
                     if touches {
-                        for sl in 0..n_slots {
-                            let aid_bv = bv8(1 + si * n_slots + sl);
+                        for (sl, st_var) in st_vars.iter().enumerate() {
+                            let aid_bv = bv16(1 + si * n_slots + sl);
                             let en_name = format!("{prefix}_en_s{si}_sl{sl}");
                             viol_terms.push(format!(
-                                "(and (= {act_var} {aid_bv}) {en_name} (= {} {sbv}))",
-                                st_vars[sl]
+                                "(and (= {act_var} {aid_bv}) {en_name} (= {st_var} {sbv}))"
                             ));
                         }
                     }
@@ -479,43 +491,12 @@ fn emit_step_transition_defs(
 
 fn check_inductive_invariants(
     proto: &HostProtocolDef,
-    bin: &str,
 ) -> Result<HostObligationResult, String> {
     let n_slots = proto.proof_slots.max(1);
     let mut smt = String::from("(set-option :produce-models true)\n(set-logic QF_BV)\n");
-    smt.push_str("(declare-const pre_active_ep (_ BitVec 8))\n");
-    smt.push_str(&format!(
-        "(assert (bvule pre_active_ep {}))\n",
-        bv8(proto.max_epoch as usize)
-    ));
+    let (st_vars, ep_vars, cep_vars, _) = emit_proto_slot_pre_decls(&mut smt, proto, "pre");
 
-    let mut st_vars = Vec::new();
-    let mut ep_vars = Vec::new();
-    let mut cep_vars = Vec::new();
-    for sl in 0..n_slots {
-        let sv = format!("pre_st_{sl}");
-        let ev = format!("pre_ep_{sl}");
-        let cv = format!("pre_cep_{sl}");
-        smt.push_str(&format!("(declare-const {sv} (_ BitVec 8))\n"));
-        smt.push_str(&format!("(declare-const {ev} (_ BitVec 8))\n"));
-        smt.push_str(&format!("(declare-const {cv} (_ BitVec 8))\n"));
-        smt.push_str(&format!("(assert (bvult {sv} {}))\n", bv8(proto.states.len())));
-        smt.push_str(&format!("(assert (bvule {ev} pre_active_ep))\n"));
-        smt.push_str(&format!("(assert (bvule {cv} pre_active_ep))\n"));
-        for inv in &proto.invariants {
-            if let HostInvariantKind::ForbidStateEpochMismatch { state_idx } = &inv.kind {
-                smt.push_str(&format!(
-                    "(assert (=> (= {sv} {}) (= {ev} {cv})))\n",
-                    bv8(*state_idx)
-                ));
-            }
-        }
-        st_vars.push(sv);
-        ep_vars.push(ev);
-        cep_vars.push(cv);
-    }
-
-    smt.push_str("(declare-const ind_act (_ BitVec 8))\n");
+    smt.push_str("(declare-const ind_act (_ BitVec 16))\n");
     let (step_valid, _any_en, _na, _nst, _nep, viol) = emit_step_transition_defs(
         &mut smt,
         proto,
@@ -528,7 +509,7 @@ fn check_inductive_invariants(
     );
     smt.push_str(&format!("(assert {step_valid})\n(assert {})\n(check-sat)\n", viol[0]));
 
-    let (out, ms) = run_bw_stdin(bin, &smt)?;
+    let (out, ms) = run_smt_stdin(&smt)?;
     let first = out.lines().next().unwrap_or("").trim();
     Ok(HostObligationResult {
         name: "inductive_safety_unbounded".to_string(),
@@ -548,34 +529,11 @@ fn check_inductive_invariants(
 
 fn check_inductive_deadlock_freedom(
     proto: &HostProtocolDef,
-    bin: &str,
 ) -> Result<HostObligationResult, String> {
-    let n_slots = proto.proof_slots.max(1);
     let mut smt = String::from("(set-logic QF_BV)\n");
-    smt.push_str("(declare-const dl_active_ep (_ BitVec 8))\n");
-    smt.push_str(&format!(
-        "(assert (bvule dl_active_ep {}))\n",
-        bv8(proto.max_epoch as usize)
-    ));
+    let (st_vars, ep_vars, cep_vars, _) = emit_proto_slot_pre_decls(&mut smt, proto, "dl");
 
-    let mut st_vars = Vec::new();
-    let mut ep_vars = Vec::new();
-    let mut cep_vars = Vec::new();
-    for sl in 0..n_slots {
-        let sv = format!("dl_st_{sl}");
-        let ev = format!("dl_ep_{sl}");
-        let cv = format!("dl_cep_{sl}");
-        smt.push_str(&format!("(declare-const {sv} (_ BitVec 8))\n"));
-        smt.push_str(&format!("(declare-const {ev} (_ BitVec 8))\n"));
-        smt.push_str(&format!("(declare-const {cv} (_ BitVec 8))\n"));
-        smt.push_str(&format!("(assert (bvult {sv} {}))\n", bv8(proto.states.len())));
-        smt.push_str(&format!("(assert (bvule {ev} dl_active_ep))\n"));
-        st_vars.push(sv);
-        ep_vars.push(ev);
-        cep_vars.push(cv);
-    }
-
-    smt.push_str("(declare-const dl_dummy_act (_ BitVec 8))\n");
+    smt.push_str("(declare-const dl_dummy_act (_ BitVec 16))\n");
     let (_step_valid, any_enabled, _na, _nst, _nep, _viol) = emit_step_transition_defs(
         &mut smt,
         proto,
@@ -588,7 +546,7 @@ fn check_inductive_deadlock_freedom(
     );
     smt.push_str(&format!("(assert (not {any_enabled}))\n(check-sat)\n"));
 
-    let (out, ms) = run_bw_stdin(bin, &smt)?;
+    let (out, ms) = run_smt_stdin(&smt)?;
     let first = out.lines().next().unwrap_or("").trim();
     Ok(HostObligationResult {
         name: "deadlock_freedom_unbounded".to_string(),
@@ -604,10 +562,9 @@ fn check_inductive_deadlock_freedom(
 
 fn check_bmc_from_init(
     proto: &HostProtocolDef,
-    bin: &str,
     max_k: usize,
 ) -> Result<HostObligationResult, String> {
-    let (sat, ms_full, _) = run_bmc_horizon(proto, bin, max_k, false)?;
+    let (sat, ms_full, _) = run_bmc_horizon(proto, max_k, false)?;
     if !sat {
         return Ok(HostObligationResult {
             name: format!("bmc_init_k{max_k}"),
@@ -618,7 +575,7 @@ fn check_bmc_from_init(
     }
     let mut total_ms = ms_full;
     for k in 1..=max_k {
-        let (is_sat, ms_k, trace) = run_bmc_horizon(proto, bin, k, true)?;
+        let (is_sat, ms_k, trace) = run_bmc_horizon(proto, k, true)?;
         total_ms += ms_k;
         if is_sat {
             return Ok(HostObligationResult {
@@ -639,7 +596,6 @@ fn check_bmc_from_init(
 
 fn run_bmc_horizon(
     proto: &HostProtocolDef,
-    bin: &str,
     k: usize,
     extract_model: bool,
 ) -> Result<(bool, f64, String), String> {
@@ -654,7 +610,7 @@ fn run_bmc_horizon(
     let mut act_names = Vec::new();
     for t in 0..k {
         let act = format!("bmc_act_{t}");
-        smt.push_str(&format!("(declare-const {act} (_ BitVec 8))\n"));
+        smt.push_str(&format!("(declare-const {act} (_ BitVec 16))\n"));
         let prefix = format!("t{t}");
         let (step_valid, _any_en, next_aep, next_st, next_ep, viol) = emit_step_transition_defs(
             &mut smt, proto, &prefix, &act, &active_ep, &st_vars, &ep_vars, &cep_vars,
@@ -673,7 +629,7 @@ fn run_bmc_horizon(
         smt.push_str(&format!("(get-value ({}))\n", act_names.join(" ")));
     }
 
-    let (out, ms) = run_bw_stdin(bin, &smt)?;
+    let (out, ms) = run_smt_stdin(&smt)?;
     let mut lines = out.lines();
     if lines.next().unwrap_or("").trim() != "sat" {
         return Ok((false, ms, String::new()));
@@ -721,5 +677,35 @@ fn decode_action_id(proto: &HostProtocolDef, aid: usize, n_slots: usize) -> Stri
         format!("{}(slot={sl}, ctx={})", step.name, step.ctx)
     } else {
         format!("unknown_act_{aid}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erminea_spec::host_proto::load_host_spec_sexp;
+
+    #[test]
+    fn round3_lease_pin_field_triggers_forbid_access_in_state() {
+        let src = r#"
+        (host_spec lease_forbid_demo
+          (table Ring (cap 4)
+            (field pcm_buf (array f32 16))
+            (field pcm_len u32))
+          (context rt (forbid alloc))
+          (protocol P (target Ring)
+            (proof_slots 1)
+            (states Free Active)
+            (init Free)
+            (lease submit (ctx rt) (from Free) (to Active)
+              (pin pcm_buf pcm_len) (c_abi "submit_cb"))
+            (invariant no_pcm_in_free (forbid_access_in_state Free pcm_buf))))
+        "#;
+        let spec = load_host_spec_sexp(src).expect("parse lease_forbid_demo");
+        let rep = prove_host_protocol_smt(&spec).expect("prove lease_forbid_demo");
+        assert!(
+            !rep.all_proved,
+            "Lease pinning pcm_buf while in forbidden state Free must fail SMT proof: {rep:?}"
+        );
     }
 }

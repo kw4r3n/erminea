@@ -18,5 +18,5 @@ mkdir -p "$INSTALL_DIR"
 ln -sfn "$BIN_SRC" "$INSTALL_DIR/erminea"
 
 echo "[3/3] Verifying installation..."
-"$INSTALL_DIR/erminea" doctor
+"$INSTALL_DIR/erminea" doctor || echo "warning: erminea doctor reported missing optional tools" >&2
 echo "[INSTALLED] $INSTALL_DIR/erminea -> $BIN_SRC"

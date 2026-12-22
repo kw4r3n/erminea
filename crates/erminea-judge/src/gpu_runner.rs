@@ -661,28 +661,35 @@ fn open_vulkan_loader_and_instance() -> Result<(DynLib, PfnGetInstanceProcAddr, 
         }
     }
 
-    let ifns = unsafe {
-        VkInstanceFns {
-            destroy_instance: load_proc(gipa, inst, c"vkDestroyInstance")?,
-            enumerate_physical_devices: load_proc(gipa, inst, c"vkEnumeratePhysicalDevices")?,
-            get_physical_device_properties: load_proc(
-                gipa,
-                inst,
-                c"vkGetPhysicalDeviceProperties",
-            )?,
-            get_physical_device_queue_family_properties: load_proc(
-                gipa,
-                inst,
-                c"vkGetPhysicalDeviceQueueFamilyProperties",
-            )?,
-            get_physical_device_memory_properties: load_proc(
-                gipa,
-                inst,
-                c"vkGetPhysicalDeviceMemoryProperties",
-            )?,
-            create_device: load_proc(gipa, inst, c"vkCreateDevice")?,
+    let destroy_instance: unsafe extern "C" fn(VkHandle, *const c_void) =
+        unsafe { load_proc(gipa, inst, c"vkDestroyInstance")? };
+    let ifns = (|| -> Result<VkInstanceFns, String> {
+        unsafe {
+            Ok(VkInstanceFns {
+                destroy_instance,
+                enumerate_physical_devices: load_proc(gipa, inst, c"vkEnumeratePhysicalDevices")?,
+                get_physical_device_properties: load_proc(
+                    gipa,
+                    inst,
+                    c"vkGetPhysicalDeviceProperties",
+                )?,
+                get_physical_device_queue_family_properties: load_proc(
+                    gipa,
+                    inst,
+                    c"vkGetPhysicalDeviceQueueFamilyProperties",
+                )?,
+                get_physical_device_memory_properties: load_proc(
+                    gipa,
+                    inst,
+                    c"vkGetPhysicalDeviceMemoryProperties",
+                )?,
+                create_device: load_proc(gipa, inst, c"vkCreateDevice")?,
+            })
         }
-    };
+    })()
+    .inspect_err(|_| {
+        unsafe { destroy_instance(inst, null()) };
+    })?;
 
     Ok((lib, gipa, inst, ifns))
 }
@@ -1192,7 +1199,6 @@ pub struct VulkanComputeRunner {
 }
 
 unsafe impl Send for VulkanComputeRunner {}
-unsafe impl Sync for VulkanComputeRunner {}
 
 impl VulkanComputeRunner {
     pub fn new() -> Result<Self, String> {
@@ -1326,7 +1332,11 @@ impl VulkanComputeRunner {
                 query_count: 4,
                 pipeline_statistics: 0,
             };
-            let _ = unsafe { (dfns.create_query_pool)(device, &qpci, null(), &mut query_pool) };
+            if unsafe { (dfns.create_query_pool)(device, &qpci, null(), &mut query_pool) }
+                != VK_SUCCESS
+            {
+                query_pool = 0;
+            }
         }
 
         Ok(Self {
@@ -1359,43 +1369,6 @@ impl VulkanComputeRunner {
         };
         let ticks = t_end.wrapping_sub(t_start) & mask;
         (ticks as f64) * (self.timestamp_period_ns as f64)
-    }
-
-    pub fn run_f32_storage_kernel(
-        &self,
-        spv_words: &[u32],
-        entry_name: &str,
-        workgroups_x: u32,
-        buffers: &mut [&mut [f32]],
-        bench_iterations: u32,
-    ) -> Result<GpuPerfMetrics, String> {
-        self.run_typed_storage_kernel_ext(
-            spv_words,
-            entry_name,
-            workgroups_x,
-            buffers,
-            bench_iterations,
-            true,
-        )
-    }
-
-    pub fn run_f32_storage_kernel_ext(
-        &self,
-        spv_words: &[u32],
-        entry_name: &str,
-        workgroups_x: u32,
-        buffers: &mut [&mut [f32]],
-        bench_iterations: u32,
-        request_device_local: bool,
-    ) -> Result<GpuPerfMetrics, String> {
-        self.run_typed_storage_kernel_ext(
-            spv_words,
-            entry_name,
-            workgroups_x,
-            buffers,
-            bench_iterations,
-            request_device_local,
-        )
     }
 
     pub fn run_word_storage_kernel_ext(
@@ -1447,7 +1420,21 @@ impl VulkanComputeRunner {
                 request_device_local,
             )?);
         }
-        let vram_device_local = gpu_slots.iter().all(|s| s.is_device_local());
+        let mut vram_device_local = gpu_slots.iter().all(|s| s.is_device_local());
+        if request_device_local && !vram_device_local {
+            // Roll back partial DEVICE_LOCAL allocations so all slots bind host-visible staging uniformly.
+            gpu_slots.clear();
+            for snap in &initial_snapshots {
+                gpu_slots.push(GpuStorageSlot::create(
+                    self.device,
+                    &self.dfns,
+                    &self.mem_props,
+                    snap,
+                    false,
+                )?);
+            }
+            vram_device_local = false;
+        }
 
         let smci = VkShaderModuleCreateInfo {
             s_type: STYPE_SHADER_MODULE_CREATE_INFO,
@@ -1813,9 +1800,11 @@ impl VulkanComputeRunner {
                     FENCE_TIMEOUT_NS,
                 );
                 if wait_rc == VK_TIMEOUT {
+                    let _ = (self.dfns.device_wait_idle)(self.device);
                     return Err("vkWaitForFences timed out after 5s".to_string());
                 }
                 if wait_rc != VK_SUCCESS {
+                    let _ = (self.dfns.device_wait_idle)(self.device);
                     return Err(format!("vkWaitForFences failed (code {wait_rc})"));
                 }
             }
@@ -1966,6 +1955,11 @@ impl VulkanComputeRunner {
             let mut trial_records: Vec<(f64, u64, Option<u64>, Option<f64>)> =
                 Vec::with_capacity(trials);
             for _ in 0..trials {
+                if !vram_device_local {
+                    for (gs, snap) in gpu_slots.iter().zip(initial_snapshots.iter()) {
+                        gs.write_slice(snap);
+                    }
+                }
                 let t0 = Instant::now();
                 unsafe {
                     if (self.dfns.reset_fences)(self.device, 1, &self.fence) != VK_SUCCESS {
@@ -1982,9 +1976,11 @@ impl VulkanComputeRunner {
                         FENCE_TIMEOUT_NS,
                     );
                     if wait_rc == VK_TIMEOUT {
+                        let _ = (self.dfns.device_wait_idle)(self.device);
                         return Err("vkWaitForFences (bench) timed out after 5s".to_string());
                     }
                     if wait_rc != VK_SUCCESS {
+                        let _ = (self.dfns.device_wait_idle)(self.device);
                         return Err(format!("vkWaitForFences (bench) failed (code {wait_rc})"));
                     }
                 }

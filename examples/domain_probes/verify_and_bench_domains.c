@@ -229,6 +229,10 @@ static uint32_t erminea_proved_parse_packet(
     uint32_t max_attrs,
     uint32_t *out_tlv_acc
 ) {
+    if (!byte_slice_parser_req_parse_fixed_header_zero_branch(stats, pkt, pkt_len, prev_cnt)) {
+        *out_tlv_acc = 0u;
+        return 0u;
+    }
     uint32_t total = byte_slice_parser_proc_parse_fixed_header_zero_branch(stats, pkt, pkt_len, prev_cnt);
     if (total == 0u) {
         *out_tlv_acc = 0u;
@@ -266,6 +270,13 @@ int main(void) {
     if (ParsedPacketStats_get_last_seq(&st_ermn, 19u) != 0x12345678u) return 13;
     if (erminea_proved_parse_packet(&st_ermn, wire_pkt, 11u, 0u, 4u, &acc_a) != 0u) return 1;
     if (erminea_proved_parse_packet(&st_ermn, wire_pkt, 30u, 0u, 4u, &acc_a) != 0u) return 1;
+    if (erminea_proved_parse_packet(&st_ermn, NULL, 44u, 0u, 4u, &acc_a) != 0u) return 1;
+    uint32_t checked_n = 99u;
+    if (erminea_u32_slice_len(NULL, 44u, &checked_n) || checked_n != 0u) return 1;
+    checked_n = 99u;
+    if (erminea_u32_mut_cap(NULL, 44u, &checked_n) || checked_n != 0u) return 1;
+    if (wire_codec_writer_req_encode_wire_packet_zero_branch(&tx_ermn, wire_pkt, 10u, 19u, 0u, 0u, 0u, blob8, 8u)) return 1;
+    if (byte_slice_parser_req_dissect_framed_record_zero_branch(&st_ermn, wire_pkt, 64u, 48u, 0u, 0u)) return 1;
 
     /* 3C: Zero-Branch Proved Wire Serializer (44B) vs Per-Write Bounds-Checked ByteCursor */
     const uint32_t N_SER = 5000000u;
@@ -371,6 +382,13 @@ int main(void) {
     }
     for (uint32_t r = 0u; r < MODROUTES_CAP; ++r) {
         if ((r & 3u) != 3u) {
+            if (!dsp_mod_graph_req_connect_route_proved(
+                    &routes,
+                    r,
+                    (r * 7u) % LFOBANK_CAP,
+                    (r * 13u) % VOICEPARAMS_CAP,
+                    (uint8_t)(r % 3u),
+                    0.25f + (float)(r & 15u) * 0.05f)) return 3;
             uint32_t ok = dsp_mod_graph_proc_connect_route_proved(
                 &routes,
                 r,

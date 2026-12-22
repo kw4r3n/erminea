@@ -11,11 +11,13 @@
 //!                                         QF_BVFP SAT counterexample model]
 //!      + |Spec(witness) - Impl(witness)| [exact Bitwuzla QF_BVFP symbolic bit-vector/FP proof]
 
+mod interval;
+use interval::*;
+
 use crate::{run_smtlib2_query, EquivalencePolicy, SmtProofOutcome};
 use erminea_ir::{
-    lower_quadrant_fold, lower_typed_expr_with_monoid_for_smt,
-    lower_typed_expr_with_witnesses_for_smt, ExecutionTarget, FloatCmpPred, IntCmpPred, IrType,
-    KernelSchedule, LoweredExpr, SmtLookupRecord, SmtWitnessCollector,
+    lower_quadrant_fold, lower_typed_expr_with_witnesses_for_smt, ExecutionTarget, FloatCmpPred,
+    IntCmpPred, IrType, KernelSchedule, LoweredExpr, SmtLookupRecord, SmtWitnessCollector,
 };
 use erminea_spec::{
     eval_exp2_poly_f32, eval_exp_neg_poly_f32, eval_log2_poly_f32, BinIntOp, ColumnSpec, Expr,
@@ -90,6 +92,7 @@ fn emit_bitcast_witness_decls(
     is_impl: bool,
     mode: &WitnessBindingMode<'_>,
     bcast_map: &mut HashMap<*const LoweredExpr, String>,
+    active_lets: &mut Vec<(String, String)>,
 ) {
     let ptr = expr as *const LoweredExpr;
     if bcast_map.contains_key(&ptr) {
@@ -97,38 +100,46 @@ fn emit_bitcast_witness_decls(
     }
     match expr {
         LoweredExpr::BitcastI32FromF32(a) => {
-            emit_bitcast_witness_decls(q, a, is_impl, mode, bcast_map);
+            emit_bitcast_witness_decls(q, a, is_impl, mode, bcast_map, active_lets);
             let inner = lowered_to_smt_with_bcast(a, is_impl, mode, Some(bcast_map));
             let sym = format!("_bcast_i32_{}", bcast_map.len());
             let _ = writeln!(q, "(declare-const {sym} (_ BitVec 32))");
-            let _ = writeln!(
-                q,
-                "(assert (ite (fp.isNaN {inner}) (= {sym} #x7fc00000) (= ((_ to_fp 8 24) {sym}) {inner})))"
+            let mut assertion = format!(
+                "(ite (fp.isNaN {inner}) (= {sym} #x7fc00000) (= ((_ to_fp 8 24) {sym}) {inner}))"
             );
+            for (v, ve_s) in active_lets.iter().rev() {
+                assertion = format!("(let ((col_{v} {ve_s})) {assertion})");
+            }
+            let _ = writeln!(q, "(assert {assertion})");
             bcast_map.insert(ptr, sym);
         }
         LoweredExpr::UnpackU8(w, _) => {
-            emit_bitcast_witness_decls(q, w, is_impl, mode, bcast_map);
+            emit_bitcast_witness_decls(q, w, is_impl, mode, bcast_map, active_lets);
         }
         LoweredExpr::PackU8x4(lanes) => {
             for l in lanes {
-                emit_bitcast_witness_decls(q, l, is_impl, mode, bcast_map);
+                emit_bitcast_witness_decls(q, l, is_impl, mode, bcast_map, active_lets);
             }
         }
         LoweredExpr::Let(bs, body) => {
-            for (_, _, ve) in bs {
-                emit_bitcast_witness_decls(q, ve, is_impl, mode, bcast_map);
+            let saved_len = active_lets.len();
+            for (v, _, ve) in bs {
+                emit_bitcast_witness_decls(q, ve, is_impl, mode, bcast_map, active_lets);
+                let ve_s = lowered_to_smt_with_bcast(ve, is_impl, mode, Some(bcast_map));
+                active_lets.push((v.clone(), ve_s));
             }
-            emit_bitcast_witness_decls(q, body, is_impl, mode, bcast_map);
+            emit_bitcast_witness_decls(q, body, is_impl, mode, bcast_map, active_lets);
+            active_lets.truncate(saved_len);
         }
         LoweredExpr::Lookup1d { idx, .. } => {
-            emit_bitcast_witness_decls(q, idx, is_impl, mode, bcast_map);
+            emit_bitcast_witness_decls(q, idx, is_impl, mode, bcast_map, active_lets);
         }
         LoweredExpr::Lookup2d { x, y, .. } => {
-            emit_bitcast_witness_decls(q, x, is_impl, mode, bcast_map);
-            emit_bitcast_witness_decls(q, y, is_impl, mode, bcast_map);
+            emit_bitcast_witness_decls(q, x, is_impl, mode, bcast_map, active_lets);
+            emit_bitcast_witness_decls(q, y, is_impl, mode, bcast_map, active_lets);
         }
         LoweredExpr::Sqrt(a)
+        | LoweredExpr::AbsF32(a)
         | LoweredExpr::Neg(_, a)
         | LoweredExpr::Not(a)
         | LoweredExpr::ToF32(a)
@@ -136,9 +147,9 @@ fn emit_bitcast_witness_decls(
         | LoweredExpr::ToU32(a)
         | LoweredExpr::BitcastF32FromI32(a)
         | LoweredExpr::FmaMulWitness { a, .. } => {
-            emit_bitcast_witness_decls(q, a, is_impl, mode, bcast_map);
+            emit_bitcast_witness_decls(q, a, is_impl, mode, bcast_map, active_lets);
             if let LoweredExpr::FmaMulWitness { b, .. } = expr {
-                emit_bitcast_witness_decls(q, b, is_impl, mode, bcast_map);
+                emit_bitcast_witness_decls(q, b, is_impl, mode, bcast_map, active_lets);
             }
         }
         LoweredExpr::Add(_, a, b)
@@ -149,13 +160,13 @@ fn emit_bitcast_witness_decls(
         | LoweredExpr::CmpFloat(_, a, b)
         | LoweredExpr::CmpInt(_, a, b)
         | LoweredExpr::Logic(_, a, b) => {
-            emit_bitcast_witness_decls(q, a, is_impl, mode, bcast_map);
-            emit_bitcast_witness_decls(q, b, is_impl, mode, bcast_map);
+            emit_bitcast_witness_decls(q, a, is_impl, mode, bcast_map, active_lets);
+            emit_bitcast_witness_decls(q, b, is_impl, mode, bcast_map, active_lets);
         }
         LoweredExpr::Fma(a, b, c) => {
-            emit_bitcast_witness_decls(q, a, is_impl, mode, bcast_map);
-            emit_bitcast_witness_decls(q, b, is_impl, mode, bcast_map);
-            emit_bitcast_witness_decls(q, c, is_impl, mode, bcast_map);
+            emit_bitcast_witness_decls(q, a, is_impl, mode, bcast_map, active_lets);
+            emit_bitcast_witness_decls(q, b, is_impl, mode, bcast_map, active_lets);
+            emit_bitcast_witness_decls(q, c, is_impl, mode, bcast_map, active_lets);
         }
         LoweredExpr::Select {
             cond,
@@ -163,9 +174,9 @@ fn emit_bitcast_witness_decls(
             else_e,
             ..
         } => {
-            emit_bitcast_witness_decls(q, cond, is_impl, mode, bcast_map);
-            emit_bitcast_witness_decls(q, then_e, is_impl, mode, bcast_map);
-            emit_bitcast_witness_decls(q, else_e, is_impl, mode, bcast_map);
+            emit_bitcast_witness_decls(q, cond, is_impl, mode, bcast_map, active_lets);
+            emit_bitcast_witness_decls(q, then_e, is_impl, mode, bcast_map, active_lets);
+            emit_bitcast_witness_decls(q, else_e, is_impl, mode, bcast_map, active_lets);
         }
         _ => {}
     }
@@ -235,16 +246,15 @@ fn lowered_to_smt_with_bcast(
             )
         }
         LoweredExpr::Div(ty, a, b) => {
-            let op = match ty {
-                IrType::F32 => "fp.div RNE",
-                IrType::I32 => "bvsdiv",
-                _ => "bvudiv",
-            };
-            format!(
-                "({op} {} {})",
-                lowered_to_smt(a, is_impl, mode),
-                lowered_to_smt(b, is_impl, mode)
-            )
+            let la = lowered_to_smt(a, is_impl, mode);
+            let lb = lowered_to_smt(b, is_impl, mode);
+            match ty {
+                IrType::F32 => format!("(fp.div RNE {la} {lb})"),
+                IrType::I32 => format!(
+                    "(ite (= {lb} #x00000000) #x00000000 (ite (and (= {la} #x80000000) (= {lb} #xffffffff)) #x80000000 (bvsdiv {la} {lb})))"
+                ),
+                _ => format!("(ite (= {lb} #x00000000) #x00000000 (bvudiv {la} {lb}))"),
+            }
         }
         LoweredExpr::Neg(ty, a) => {
             let op = if *ty == IrType::F32 {
@@ -280,8 +290,8 @@ fn lowered_to_smt_with_bcast(
             let sb = lowered_to_smt(b, is_impl, mode);
             match pred {
                 FloatCmpPred::Oeq => format!("(fp.eq {sa} {sb})"),
-                FloatCmpPred::One => {
-                    format!("(and (not (fp.isNaN {sa})) (not (fp.isNaN {sb})) (not (fp.eq {sa} {sb})))")
+                FloatCmpPred::Une => {
+                    format!("(or (fp.isNaN {sa}) (fp.isNaN {sb}) (not (fp.eq {sa} {sb})))")
                 }
                 FloatCmpPred::Olt => format!("(fp.lt {sa} {sb})"),
                 FloatCmpPred::Ole => format!("(fp.leq {sa} {sb})"),
@@ -341,7 +351,9 @@ fn lowered_to_smt_with_bcast(
             let sa = lowered_to_smt(a, is_impl, mode);
             match a.ty() {
                 IrType::I32 | IrType::U32 => sa,
-                IrType::F32 => format!("((_ fp.to_sbv 32) RTZ {sa})"),
+                IrType::F32 => format!(
+                    "(ite (fp.isNaN {sa}) #x00000000 (ite (fp.leq {sa} (fp_from_u32 #xcf000000)) #x80000000 (ite (fp.geq {sa} (fp_from_u32 #x4f000000)) #x7fffffff ((_ fp.to_sbv 32) RTZ {sa}))))"
+                ),
                 IrType::Bool => format!("(ite {sa} #x00000001 #x00000000)"),
             }
         }
@@ -349,12 +361,17 @@ fn lowered_to_smt_with_bcast(
             let sa = lowered_to_smt(a, is_impl, mode);
             match a.ty() {
                 IrType::I32 | IrType::U32 => sa,
-                IrType::F32 => format!("((_ fp.to_ubv 32) RTZ {sa})"),
+                IrType::F32 => format!(
+                    "(ite (or (fp.isNaN {sa}) (fp.leq {sa} (fp_from_u32 #x00000000))) #x00000000 (ite (fp.geq {sa} (fp_from_u32 #x4f800000)) #xffffffff ((_ fp.to_ubv 32) RTZ {sa})))"
+                ),
                 IrType::Bool => format!("(ite {sa} #x00000001 #x00000000)"),
             }
         }
         LoweredExpr::Sqrt(a) => {
             format!("(fp.sqrt RNE {})", lowered_to_smt(a, is_impl, mode))
+        }
+        LoweredExpr::AbsF32(a) => {
+            format!("(fp.abs {})", lowered_to_smt(a, is_impl, mode))
         }
         LoweredExpr::BitcastF32FromI32(a) => {
             format!("(fp_from_u32 {})", lowered_to_smt(a, is_impl, mode))
@@ -471,561 +488,6 @@ fn lowered_to_smt_with_bcast(
     }
 }
 
-fn expr_has_approx_witness(e: &LoweredExpr) -> bool {
-    match e {
-        LoweredExpr::SinWitness { .. }
-        | LoweredExpr::ExpWitness { .. }
-        | LoweredExpr::Log2Witness { .. }
-        | LoweredExpr::Exp2Witness { .. }
-        | LoweredExpr::FmaMulWitness { .. } => true,
-        LoweredExpr::Let(bs, body) => {
-            bs.iter().any(|(_, _, ve)| expr_has_approx_witness(ve))
-                || expr_has_approx_witness(body)
-        }
-        LoweredExpr::Col(_, _)
-        | LoweredExpr::RowId(_)
-        | LoweredExpr::LookupWitness { .. }
-        | LoweredExpr::LitF32(_)
-        | LoweredExpr::LitI32(_)
-        | LoweredExpr::LitU32(_)
-        | LoweredExpr::LitBool(_) => false,
-        LoweredExpr::Lookup1d { idx, .. } => expr_has_approx_witness(idx),
-        LoweredExpr::Lookup2d { x, y, .. } => {
-            expr_has_approx_witness(x) || expr_has_approx_witness(y)
-        }
-        LoweredExpr::Sqrt(a)
-        | LoweredExpr::Neg(_, a)
-        | LoweredExpr::Not(a)
-        | LoweredExpr::ToF32(a)
-        | LoweredExpr::ToI32(a)
-        | LoweredExpr::ToU32(a)
-        | LoweredExpr::BitcastF32FromI32(a)
-        | LoweredExpr::BitcastI32FromF32(a)
-        | LoweredExpr::UnpackU8(a, _) => expr_has_approx_witness(a),
-        LoweredExpr::PackU8x4(lanes) => lanes.iter().any(|l| expr_has_approx_witness(l)),
-        LoweredExpr::Add(_, a, b)
-        | LoweredExpr::Sub(_, a, b)
-        | LoweredExpr::Mul(_, a, b)
-        | LoweredExpr::Div(_, a, b)
-        | LoweredExpr::BitOp(_, _, a, b)
-        | LoweredExpr::CmpFloat(_, a, b)
-        | LoweredExpr::CmpInt(_, a, b)
-        | LoweredExpr::Logic(_, a, b) => expr_has_approx_witness(a) || expr_has_approx_witness(b),
-        LoweredExpr::Fma(a, b, c) => {
-            expr_has_approx_witness(a) || expr_has_approx_witness(b) || expr_has_approx_witness(c)
-        }
-        LoweredExpr::Select {
-            cond,
-            then_e,
-            else_e,
-            ..
-        } => {
-            expr_has_approx_witness(cond)
-                || expr_has_approx_witness(then_e)
-                || expr_has_approx_witness(else_e)
-        }
-    }
-}
-
-fn is_continuous_min_or_max_select(
-    cond: &LoweredExpr,
-    then_e: &LoweredExpr,
-    else_e: &LoweredExpr,
-) -> bool {
-    match cond {
-        LoweredExpr::CmpFloat(
-            FloatCmpPred::Olt | FloatCmpPred::Ole | FloatCmpPred::Ogt | FloatCmpPred::Oge,
-            lhs,
-            rhs,
-        ) => lhs.as_ref() == then_e && rhs.as_ref() == else_e,
-        _ => false,
-    }
-}
-
-/// Sound interval + perturbation bound `(lo, hi, max_abs_err)` propagating both `eps_sin`
-/// (`SinWitness`) and IEEE-754 single-rounding FMA contraction deltas (`FmaMulWitness`).
-fn lookup_symbol_spec(
-    table: &TableSpec,
-    extra: &HashMap<String, ColumnSpec>,
-    c_name: &str,
-) -> Option<ColumnSpec> {
-    if let Some(cs) = extra.get(c_name) {
-        return Some(cs.clone());
-    }
-    if let Some(nb_col) = c_name.strip_prefix("__nb__") {
-        return table.find_column(nb_col).cloned();
-    }
-    if let Some((_, ps)) = table.find_param(c_name) {
-        return Some(ps.as_column_spec());
-    }
-    if let Some(cs) = table.find_column(c_name) {
-        return Some(cs.clone());
-    }
-    if c_name == table.key_name {
-        return Some(ColumnSpec {
-            name: table.key_name.clone(),
-            ty: ScalarType::U32,
-            range: None,
-            int_range: Some((0, (table.capacity.saturating_sub(1)) as i64)),
-            domain: None,
-        });
-    }
-    None
-}
-
-#[derive(Clone, Default)]
-struct ApproxEnv {
-    eps_sin: f64,
-    eps_exp: f64,
-    eps_log2: f64,
-    eps_exp2_rel: f64,
-    log2_intervals: Vec<(f64, f64, f64)>,
-    exp2_intervals: Vec<(f64, f64, f64)>,
-}
-
-fn propagate_approx_error_interval(
-    expr: &LoweredExpr,
-    table: &TableSpec,
-    eps_sin: f64,
-) -> (f64, f64, f64) {
-    let env = ApproxEnv {
-        eps_sin,
-        ..ApproxEnv::default()
-    };
-    propagate_approx_error_interval_env(expr, table, &HashMap::new(), &env)
-}
-
-fn propagate_approx_error_interval_env(
-    expr: &LoweredExpr,
-    table: &TableSpec,
-    extra: &HashMap<String, ColumnSpec>,
-    aenv: &ApproxEnv,
-) -> (f64, f64, f64) {
-    let f32_eps = f32::EPSILON as f64;
-    match expr {
-        LoweredExpr::RowId(name) => {
-            let cs = lookup_symbol_spec(table, extra, name);
-            let (lo, hi) = cs.and_then(|c| c.int_range).unwrap_or((0, 1_000_000));
-            (lo.max(0) as f64, hi.max(0) as f64, 0.0)
-        }
-        LoweredExpr::Col(name, ir_ty) => {
-            let cs = lookup_symbol_spec(table, extra, name);
-            match ir_ty {
-                IrType::F32 => {
-                    let (lo, hi) = cs.and_then(|c| c.range).unwrap_or((-1.0e3, 1.0e3));
-                    (lo as f64, hi as f64, 0.0)
-                }
-                IrType::I32 => {
-                    let (lo, hi) = cs.and_then(|c| c.int_range).unwrap_or((-1_000_000, 1_000_000));
-                    (lo as f64, hi as f64, 0.0)
-                }
-                IrType::U32 => {
-                    let (lo, hi) = cs.and_then(|c| c.int_range).unwrap_or((0, 1_000_000));
-                    (lo.max(0) as f64, hi.max(0) as f64, 0.0)
-                }
-                IrType::Bool => (0.0, 1.0, 0.0),
-            }
-        }
-        LoweredExpr::Let(bs, body) => {
-            let mut local_extra = extra.clone();
-            let mut max_let_err = 0.0f64;
-            for (var, vty, ve) in bs {
-                let (l, h, e) = propagate_approx_error_interval_env(ve, table, &local_extra, aenv);
-                max_let_err = max_let_err.max(e);
-                let sty = match vty {
-                    IrType::F32 => ScalarType::F32,
-                    IrType::I32 => ScalarType::I32,
-                    IrType::U32 => ScalarType::U32,
-                    IrType::Bool => ScalarType::Bool,
-                };
-                let lf = l.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32;
-                let hf = h.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32;
-                let li = l.clamp(i32::MIN as f64, i32::MAX as f64) as i64;
-                let hi = h.clamp(i32::MIN as f64, i32::MAX as f64) as i64;
-                local_extra.insert(
-                    var.clone(),
-                    ColumnSpec {
-                        name: var.clone(),
-                        ty: sty,
-                        range: Some((lf.min(hf), hf.max(lf))),
-                        int_range: Some((li.min(hi), hi.max(li))),
-                        domain: None,
-                    },
-                );
-            }
-            let (bl, bh, be) = propagate_approx_error_interval_env(body, table, &local_extra, aenv);
-            (bl, bh, be.max(max_let_err))
-        }
-        LoweredExpr::BitcastF32FromI32(_) => (0.0, 1.0, 0.0),
-        LoweredExpr::BitcastI32FromF32(_) => (i32::MIN as f64, i32::MAX as f64, 0.0),
-        LoweredExpr::UnpackU8(_, _) => (0.0, 255.0, 0.0),
-        LoweredExpr::PackU8x4(_) => (0.0, u32::MAX as f64, 0.0),
-        LoweredExpr::Sqrt(a) => {
-            let (la, ha, ea) = propagate_approx_error_interval_env(a, table, extra, aenv);
-            let lo = la.max(0.0).sqrt();
-            let hi = ha.max(0.0).sqrt();
-            let err = if ea == 0.0 {
-                0.0
-            } else if la > ea {
-                ea / (2.0 * (la - ea).sqrt()) + 0.5 * f32_eps * hi
-            } else {
-                ea.sqrt() + 0.5 * f32_eps * hi
-            };
-            (lo, hi, err)
-        }
-        LoweredExpr::Lookup1d { col, elem_ty, .. }
-        | LoweredExpr::Lookup2d { col, elem_ty, .. }
-        | LoweredExpr::LookupWitness { col, elem_ty, .. } => {
-            let cs = lookup_symbol_spec(table, extra, col);
-            match elem_ty {
-                IrType::F32 => {
-                    let (lo, hi) = cs.and_then(|c| c.range).unwrap_or((-1.0e3, 1.0e3));
-                    (lo as f64, hi as f64, 0.0)
-                }
-                IrType::I32 => {
-                    let (lo, hi) = cs.and_then(|c| c.int_range).unwrap_or((-1_000_000, 1_000_000));
-                    (lo as f64, hi as f64, 0.0)
-                }
-                IrType::U32 => {
-                    let (lo, hi) = cs.and_then(|c| c.int_range).unwrap_or((0, 1_000_000));
-                    (lo.max(0) as f64, hi.max(0) as f64, 0.0)
-                }
-                IrType::Bool => (0.0, 1.0, 0.0),
-            }
-        }
-        LoweredExpr::ExpWitness { .. } => (0.0, 1.0, aenv.eps_exp),
-        LoweredExpr::Log2Witness { id } => aenv
-            .log2_intervals
-            .get(*id)
-            .copied()
-            .unwrap_or((-126.0, 128.0, aenv.eps_log2)),
-        LoweredExpr::Exp2Witness { id } => aenv
-            .exp2_intervals
-            .get(*id)
-            .copied()
-            .unwrap_or((0.0, 1.0e6, aenv.eps_exp2_rel)),
-        LoweredExpr::LitF32(v) => (*v as f64, *v as f64, 0.0),
-        LoweredExpr::LitI32(v) => (*v as f64, *v as f64, 0.0),
-        LoweredExpr::LitU32(v) => (*v as f64, *v as f64, 0.0),
-        LoweredExpr::LitBool(b) => {
-            let x = if *b { 1.0 } else { 0.0 };
-            (x, x, 0.0)
-        }
-        LoweredExpr::SinWitness { .. } => (-1.0, 1.0, aenv.eps_sin),
-        LoweredExpr::FmaMulWitness { a, b, .. } => {
-            let (la, ha, ea) = propagate_approx_error_interval_env(a, table, extra, aenv);
-            let (lb, hb, eb) = propagate_approx_error_interval_env(b, table, extra, aenv);
-            let corners = [la * lb, la * hb, ha * lb, ha * hb];
-            let lo = corners.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = corners.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let mag_a = la.abs().max(ha.abs());
-            let mag_b = lb.abs().max(hb.abs());
-            let out_mag = lo.abs().max(hi.abs());
-            if !out_mag.is_finite() || out_mag > (f32::MAX as f64) {
-                return (f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
-            }
-            let input_err = if ea == 0.0 && eb == 0.0 {
-                0.0
-            } else {
-                mag_a * eb + mag_b * ea + ea * eb
-            };
-            let fma_round_delta = 0.5 * f32_eps * out_mag + 1.0e-38;
-            (lo, hi, input_err + fma_round_delta)
-        }
-        LoweredExpr::Neg(_, a) => {
-            let (lo, hi, e) = propagate_approx_error_interval_env(a, table, extra, aenv);
-            (-hi, -lo, e)
-        }
-        LoweredExpr::Add(ty, a, b) => {
-            let (la, ha, ea) = propagate_approx_error_interval_env(a, table, extra, aenv);
-            let (lb, hb, eb) = propagate_approx_error_interval_env(b, table, extra, aenv);
-            let lo = la + lb;
-            let hi = ha + hb;
-            if *ty != IrType::F32 {
-                return (lo, hi, 0.0);
-            }
-            let mag = lo.abs().max(hi.abs());
-            let round = if ea > 0.0 || eb > 0.0 {
-                0.5 * f32_eps * mag
-            } else {
-                0.0
-            };
-            (lo, hi, ea + eb + round)
-        }
-        LoweredExpr::Sub(ty, a, b) => {
-            let (la, ha, ea) = propagate_approx_error_interval_env(a, table, extra, aenv);
-            let (lb, hb, eb) = propagate_approx_error_interval_env(b, table, extra, aenv);
-            let lo = la - hb;
-            let hi = ha - lb;
-            if *ty != IrType::F32 {
-                return (lo, hi, 0.0);
-            }
-            let mag = lo.abs().max(hi.abs());
-            let round = if ea > 0.0 || eb > 0.0 {
-                0.5 * f32_eps * mag
-            } else {
-                0.0
-            };
-            (lo, hi, ea + eb + round)
-        }
-        LoweredExpr::Mul(ty, a, b) => {
-            let (la, ha, ea) = propagate_approx_error_interval_env(a, table, extra, aenv);
-            let (lb, hb, eb) = propagate_approx_error_interval_env(b, table, extra, aenv);
-            let corners = [la * lb, la * hb, ha * lb, ha * hb];
-            let lo = corners.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = corners.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            if *ty != IrType::F32 {
-                return (lo, hi, 0.0);
-            }
-            let mag_a = la.abs().max(ha.abs());
-            let mag_b = lb.abs().max(hb.abs());
-            let out_mag = lo.abs().max(hi.abs());
-            let err = if ea == 0.0 && eb == 0.0 {
-                0.0
-            } else {
-                mag_a * eb + mag_b * ea + ea * eb + 0.5 * f32_eps * out_mag
-            };
-            (lo, hi, err)
-        }
-        LoweredExpr::Fma(a, b, c) => {
-            let (lp, hp, ep) = propagate_approx_error_interval_env(
-                &LoweredExpr::Mul(IrType::F32, a.clone(), b.clone()),
-                table,
-                extra,
-                aenv,
-            );
-            let (lc, hc, ec) = propagate_approx_error_interval_env(c, table, extra, aenv);
-            let lo = lp + lc;
-            let hi = hp + hc;
-            let out_mag = lo.abs().max(hi.abs());
-            let err = if ep == 0.0 && ec == 0.0 {
-                0.0
-            } else {
-                ep + ec + 0.5 * f32_eps * out_mag
-            };
-            (lo, hi, err)
-        }
-        LoweredExpr::Div(ty, a, b) => {
-            let (la, ha, ea) = propagate_approx_error_interval_env(a, table, extra, aenv);
-            let (lb, hb, eb) = propagate_approx_error_interval_env(b, table, extra, aenv);
-            if lb <= 0.0 && hb >= 0.0 {
-                return (f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
-            }
-            let corners = [la / lb, la / hb, ha / lb, ha / hb];
-            let lo = corners.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = corners.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            if *ty != IrType::F32 {
-                return (lo.trunc(), hi.trunc(), 0.0);
-            }
-            let mag_a = la.abs().max(ha.abs());
-            let min_b = lb.abs().min(hb.abs());
-            let denom = (min_b * (min_b - eb).max(1.0e-12)).max(1.0e-24);
-            let err = if ea == 0.0 && eb == 0.0 {
-                0.0
-            } else {
-                (mag_a * eb + min_b * ea) / denom
-            };
-            (lo, hi, err)
-        }
-        LoweredExpr::BitOp(ty, op, a, b) => {
-            let (la, ha, _) = propagate_approx_error_interval_env(a, table, extra, aenv);
-            let (lb, hb, _) = propagate_approx_error_interval_env(b, table, extra, aenv);
-            if *op == BinIntOp::BitAnd && la >= 0.0 && lb >= 0.0 {
-                return (0.0, ha.min(hb), 0.0);
-            }
-            match ty {
-                IrType::I32 => (i32::MIN as f64, i32::MAX as f64, 0.0),
-                _ => (0.0, u32::MAX as f64, 0.0),
-            }
-        }
-        LoweredExpr::CmpFloat(_, _, _)
-        | LoweredExpr::CmpInt(_, _, _)
-        | LoweredExpr::Logic(_, _, _)
-        | LoweredExpr::Not(_) => (0.0, 1.0, 0.0),
-        LoweredExpr::ToF32(a) => {
-            let (la, ha, ea) = propagate_approx_error_interval_env(a, table, extra, aenv);
-            (la, ha, ea)
-        }
-        LoweredExpr::ToI32(a) | LoweredExpr::ToU32(a) => {
-            let (la, ha, _) = propagate_approx_error_interval_env(a, table, extra, aenv);
-            (la.trunc(), ha.trunc(), 0.0)
-        }
-        LoweredExpr::Select {
-            cond,
-            then_e,
-            else_e,
-            ..
-        } => {
-            let (lt, ht, et) = propagate_approx_error_interval_env(then_e, table, extra, aenv);
-            let (le, he, ee) = propagate_approx_error_interval_env(else_e, table, extra, aenv);
-            let base_err = et.max(ee);
-            let err = if expr_has_approx_witness(cond)
-                && !is_continuous_min_or_max_select(cond, then_e, else_e)
-            {
-                let jump = (ht - le).abs().max((he - lt).abs());
-                base_err.max(jump)
-            } else {
-                base_err
-            };
-            // Avoid polluting downstream range bounds when `else_e` is a `±FLT_MAX` filter identity sentinel.
-            if le.abs() >= 1.0e38 && ee == 0.0 {
-                (lt, ht, err)
-            } else {
-                (lt.min(le), ht.max(he), err)
-            }
-        }
-    }
-}
-
-struct FmaWitnessMeta {
-    id: usize,
-    lo: f32,
-    hi: f32,
-    a_expr: LoweredExpr,
-    b_expr: LoweredExpr,
-}
-
-fn collect_fma_witnesses(
-    expr: &LoweredExpr,
-    table: &TableSpec,
-    extra: &HashMap<String, ColumnSpec>,
-    aenv: &ApproxEnv,
-    out: &mut Vec<FmaWitnessMeta>,
-) {
-    let mut active_lets = Vec::new();
-    collect_fma_witnesses_scoped(expr, table, extra, &mut active_lets, aenv, out);
-}
-
-fn collect_fma_witnesses_scoped(
-    expr: &LoweredExpr,
-    table: &TableSpec,
-    extra: &HashMap<String, ColumnSpec>,
-    active_lets: &mut Vec<(String, IrType, LoweredExpr)>,
-    aenv: &ApproxEnv,
-    out: &mut Vec<FmaWitnessMeta>,
-) {
-    match expr {
-        LoweredExpr::FmaMulWitness { id, a, b } => {
-            collect_fma_witnesses_scoped(a, table, extra, active_lets, aenv, out);
-            collect_fma_witnesses_scoped(b, table, extra, active_lets, aenv, out);
-            if !out.iter().any(|w| w.id == *id) {
-                let (lo, hi, _) = propagate_approx_error_interval_env(expr, table, extra, aenv);
-                let lo_f = (lo.clamp(-(f32::MAX as f64), f32::MAX as f64)) as f32;
-                let hi_f = (hi.clamp(-(f32::MAX as f64), f32::MAX as f64)) as f32;
-                let wrap = |sub: LoweredExpr| -> LoweredExpr {
-                    if active_lets.is_empty() {
-                        sub
-                    } else {
-                        LoweredExpr::Let(active_lets.clone(), Box::new(sub))
-                    }
-                };
-                out.push(FmaWitnessMeta {
-                    id: *id,
-                    lo: lo_f.min(hi_f),
-                    hi: hi_f.max(lo_f),
-                    a_expr: wrap((**a).clone()),
-                    b_expr: wrap((**b).clone()),
-                });
-            }
-        }
-        LoweredExpr::Col(_, _)
-        | LoweredExpr::RowId(_)
-        | LoweredExpr::LitF32(_)
-        | LoweredExpr::LitI32(_)
-        | LoweredExpr::LitU32(_)
-        | LoweredExpr::LitBool(_)
-        | LoweredExpr::SinWitness { .. }
-        | LoweredExpr::ExpWitness { .. }
-        | LoweredExpr::Log2Witness { .. }
-        | LoweredExpr::Exp2Witness { .. }
-        | LoweredExpr::LookupWitness { .. } => {}
-        LoweredExpr::Lookup1d { idx, .. } => {
-            collect_fma_witnesses_scoped(idx, table, extra, active_lets, aenv, out)
-        }
-        LoweredExpr::Lookup2d { x, y, .. } => {
-            collect_fma_witnesses_scoped(x, table, extra, active_lets, aenv, out);
-            collect_fma_witnesses_scoped(y, table, extra, active_lets, aenv, out);
-        }
-        LoweredExpr::Let(bs, body) => {
-            let mut local_extra = extra.clone();
-            let saved_len = active_lets.len();
-            for (var, vty, ve) in bs {
-                collect_fma_witnesses_scoped(ve, table, &local_extra, active_lets, aenv, out);
-                let (l, h, _) = propagate_approx_error_interval_env(ve, table, &local_extra, aenv);
-                let sty = match vty {
-                    IrType::F32 => ScalarType::F32,
-                    IrType::I32 => ScalarType::I32,
-                    IrType::U32 => ScalarType::U32,
-                    IrType::Bool => ScalarType::Bool,
-                };
-                let lf = l.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32;
-                let hf = h.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32;
-                let li = l.clamp(i32::MIN as f64, i32::MAX as f64) as i64;
-                let hi = h.clamp(i32::MIN as f64, i32::MAX as f64) as i64;
-                local_extra.insert(
-                    var.clone(),
-                    ColumnSpec {
-                        name: var.clone(),
-                        ty: sty,
-                        range: Some((lf.min(hf), hf.max(lf))),
-                        int_range: Some((li.min(hi), hi.max(li))),
-                        domain: None,
-                    },
-                );
-                active_lets.push((var.clone(), *vty, ve.clone()));
-            }
-            collect_fma_witnesses_scoped(body, table, &local_extra, active_lets, aenv, out);
-            active_lets.truncate(saved_len);
-        }
-        LoweredExpr::Sqrt(a)
-        | LoweredExpr::Neg(_, a)
-        | LoweredExpr::Not(a)
-        | LoweredExpr::ToF32(a)
-        | LoweredExpr::ToI32(a)
-        | LoweredExpr::ToU32(a)
-        | LoweredExpr::BitcastF32FromI32(a)
-        | LoweredExpr::BitcastI32FromF32(a)
-        | LoweredExpr::UnpackU8(a, _) => {
-            collect_fma_witnesses_scoped(a, table, extra, active_lets, aenv, out)
-        }
-        LoweredExpr::PackU8x4(lanes) => {
-            for l in lanes {
-                collect_fma_witnesses_scoped(l, table, extra, active_lets, aenv, out);
-            }
-        }
-        LoweredExpr::Add(_, a, b)
-        | LoweredExpr::Sub(_, a, b)
-        | LoweredExpr::Mul(_, a, b)
-        | LoweredExpr::Div(_, a, b)
-        | LoweredExpr::BitOp(_, _, a, b)
-        | LoweredExpr::CmpFloat(_, a, b)
-        | LoweredExpr::CmpInt(_, a, b)
-        | LoweredExpr::Logic(_, a, b) => {
-            collect_fma_witnesses_scoped(a, table, extra, active_lets, aenv, out);
-            collect_fma_witnesses_scoped(b, table, extra, active_lets, aenv, out);
-        }
-        LoweredExpr::Fma(a, b, c) => {
-            collect_fma_witnesses_scoped(a, table, extra, active_lets, aenv, out);
-            collect_fma_witnesses_scoped(b, table, extra, active_lets, aenv, out);
-            collect_fma_witnesses_scoped(c, table, extra, active_lets, aenv, out);
-        }
-        LoweredExpr::Select {
-            cond,
-            then_e,
-            else_e,
-            ..
-        } => {
-            collect_fma_witnesses_scoped(cond, table, extra, active_lets, aenv, out);
-            collect_fma_witnesses_scoped(then_e, table, extra, active_lets, aenv, out);
-            collect_fma_witnesses_scoped(else_e, table, extra, active_lets, aenv, out);
-        }
-    }
-}
-
-fn emit_column_decls(buf: &mut String, table: &TableSpec, cols: &[String]) {
-    emit_column_decls_ext(buf, table, &HashMap::new(), cols);
-}
-
 fn emit_column_decls_ext(
     buf: &mut String,
     table: &TableSpec,
@@ -1043,16 +505,17 @@ fn emit_column_decls_ext(
         let ty = col_spec.as_ref().map(|c| c.ty).unwrap_or(ScalarType::F32);
         match ty {
             ScalarType::F32 => {
-                let (lo, hi) = col_spec.as_ref().and_then(|c| c.range).unwrap_or((-1.0e3, 1.0e3));
-                assert!(
-                    lo <= hi && !lo.is_nan() && !hi.is_nan(),
-                    "VACUOUS_RANGE: column `{c_name}` has invalid f32 range ({lo}, {hi})"
-                );
                 let _ = writeln!(buf, "(declare-const col_{c_name} Float32)");
                 let _ = writeln!(buf, "(assert (not (fp.isNaN col_{c_name})))");
                 let _ = writeln!(buf, "(assert (not (fp.isInfinite col_{c_name})))");
-                let _ = writeln!(buf, "(assert (fp.geq col_{c_name} {}))", fp_hex(lo));
-                let _ = writeln!(buf, "(assert (fp.leq col_{c_name} {}))", fp_hex(hi));
+                if let Some((lo, hi)) = col_spec.as_ref().and_then(|c| c.range) {
+                    assert!(
+                        lo <= hi && !lo.is_nan() && !hi.is_nan(),
+                        "VACUOUS_RANGE: column `{c_name}` has invalid f32 range ({lo}, {hi})"
+                    );
+                    let _ = writeln!(buf, "(assert (fp.geq col_{c_name} {}))", fp_hex(lo));
+                    let _ = writeln!(buf, "(assert (fp.leq col_{c_name} {}))", fp_hex(hi));
+                }
             }
             ScalarType::U8 => {
                 let (lo, hi) = col_spec
@@ -1103,7 +566,7 @@ fn emit_column_decls_ext(
                 let (lo, hi) = col_spec
                     .as_ref()
                     .and_then(|c| c.int_range)
-                    .unwrap_or((-1_000_000, 1_000_000));
+                    .unwrap_or((i32::MIN as i64, i32::MAX as i64));
                 let lo_i = lo.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                 let hi_i = hi.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                 assert!(
@@ -1111,14 +574,18 @@ fn emit_column_decls_ext(
                     "VACUOUS_RANGE: column `{c_name}` has invalid i32 range ({lo_i}, {hi_i})"
                 );
                 let _ = writeln!(buf, "(declare-const col_{c_name} (_ BitVec 32))");
-                let _ = writeln!(buf, "(assert (bvsge col_{c_name} {}))", bv_hex(lo_i as u32));
-                let _ = writeln!(buf, "(assert (bvsle col_{c_name} {}))", bv_hex(hi_i as u32));
+                if lo_i > i32::MIN {
+                    let _ = writeln!(buf, "(assert (bvsge col_{c_name} {}))", bv_hex(lo_i as u32));
+                }
+                if hi_i < i32::MAX {
+                    let _ = writeln!(buf, "(assert (bvsle col_{c_name} {}))", bv_hex(hi_i as u32));
+                }
             }
             ScalarType::U32 => {
                 let (lo, hi) = col_spec
                     .as_ref()
                     .and_then(|c| c.int_range)
-                    .unwrap_or((0, 1_000_000));
+                    .unwrap_or((0, u32::MAX as i64));
                 let lo_u = lo.clamp(0, u32::MAX as i64) as u32;
                 let hi_u = hi.clamp(0, u32::MAX as i64) as u32;
                 assert!(
@@ -1126,32 +593,58 @@ fn emit_column_decls_ext(
                     "VACUOUS_RANGE: column `{c_name}` has invalid u32 range ({lo_u}, {hi_u})"
                 );
                 let _ = writeln!(buf, "(declare-const col_{c_name} (_ BitVec 32))");
-                let _ = writeln!(buf, "(assert (bvuge col_{c_name} {}))", bv_hex(lo_u));
-                let _ = writeln!(buf, "(assert (bvule col_{c_name} {}))", bv_hex(hi_u));
+                if lo_u > 0 {
+                    let _ = writeln!(buf, "(assert (bvuge col_{c_name} {}))", bv_hex(lo_u));
+                }
+                if hi_u < u32::MAX {
+                    let _ = writeln!(buf, "(assert (bvule col_{c_name} {}))", bv_hex(hi_u));
+                }
+            }
+            ScalarType::Bool => {
+                let _ = writeln!(buf, "(declare-const col_{c_name} Bool)");
             }
             _ => {}
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_quadrant_fold_safety_query(
     table: &TableSpec,
+    extra: &HashMap<String, ColumnSpec>,
     cols: &[String],
+    lookups: &[SmtLookupRecord],
+    sin_witness_count: usize,
+    exp_witness_count: usize,
+    log2_bounds: &[(f32, f32)],
+    exp2_bounds: &[(f32, f32)],
+    fma_witnesses: &[FmaWitnessMeta],
     arg_expr: &LoweredExpr,
 ) -> String {
     let mut q = String::new();
-    emit_column_decls(&mut q, table, cols);
+    emit_column_decls_ext(&mut q, table, extra, cols);
+    emit_lookup_witness_decls(&mut q, table, extra, lookups);
+    let extra_nan_checks = emit_approx_witness_decls(
+        &mut q,
+        sin_witness_count,
+        exp_witness_count,
+        log2_bounds,
+        exp2_bounds,
+        fma_witnesses,
+    );
     let folded = lower_quadrant_fold(arg_expr.clone());
     let mut bcast_map = HashMap::new();
-    emit_bitcast_witness_decls(&mut q, &folded, true, &WitnessBindingMode::SharedSymbolic, &mut bcast_map);
+    emit_bitcast_witness_decls(&mut q, &folded, true, &WitnessBindingMode::SharedSymbolic, &mut bcast_map, &mut Vec::new());
     let z_smt = lowered_to_smt_with_bcast(&folded, true, &WitnessBindingMode::SharedSymbolic, Some(&bcast_map));
     let _ = writeln!(q, "(define-fun z_val () Float32 {z_smt})");
-    let _ = writeln!(
-        q,
-        "(assert (or (fp.isNaN z_val) (fp.isInfinite z_val) (fp.lt z_val {}) (fp.gt z_val {})))",
-        fp_hex(-0.5),
-        fp_hex(0.5)
-    );
+    let mut disj = vec![
+        "(fp.isNaN z_val)".to_string(),
+        "(fp.isInfinite z_val)".to_string(),
+        format!("(fp.lt z_val {})", fp_hex(-0.5)),
+        format!("(fp.gt z_val {})", fp_hex(0.5)),
+    ];
+    disj.extend(extra_nan_checks);
+    let _ = writeln!(q, "(assert (or {}))", disj.join(" "));
     let _ = writeln!(q, "(check-sat)");
     let _ = writeln!(q, "(get-model)");
     q
@@ -1167,12 +660,13 @@ fn emit_lookup_witness_decls(
         let cs = lookup_symbol_spec(table, extra, &rec.col);
         match rec.elem_ty {
             IrType::F32 => {
-                let (lo, hi) = cs.and_then(|c| c.range).unwrap_or((-1.0e3, 1.0e3));
                 let _ = writeln!(q, "(declare-const lkp_w_{id} Float32)");
                 let _ = writeln!(q, "(assert (not (fp.isNaN lkp_w_{id})))");
                 let _ = writeln!(q, "(assert (not (fp.isInfinite lkp_w_{id})))");
-                let _ = writeln!(q, "(assert (fp.geq lkp_w_{id} {}))", fp_hex(lo));
-                let _ = writeln!(q, "(assert (fp.leq lkp_w_{id} {}))", fp_hex(hi));
+                if let Some((lo, hi)) = cs.and_then(|c| c.range) {
+                    let _ = writeln!(q, "(assert (fp.geq lkp_w_{id} {}))", fp_hex(lo));
+                    let _ = writeln!(q, "(assert (fp.leq lkp_w_{id} {}))", fp_hex(hi));
+                }
             }
             IrType::I32 => {
                 let (min_bound, max_bound, def_lo, def_hi) = match cs.as_ref().map(|c| c.ty) {
@@ -1182,7 +676,12 @@ fn emit_lookup_witness_decls(
                         i16::MIN as i64,
                         i16::MAX as i64,
                     ),
-                    _ => (i32::MIN as i64, i32::MAX as i64, -1_000_000, 1_000_000),
+                    _ => (
+                        i32::MIN as i64,
+                        i32::MAX as i64,
+                        i32::MIN as i64,
+                        i32::MAX as i64,
+                    ),
                 };
                 let (lo, hi) = cs
                     .and_then(|c| c.int_range.or_else(|| c.ty.default_int_range()))
@@ -1190,14 +689,18 @@ fn emit_lookup_witness_decls(
                 let lo_i = lo.clamp(min_bound, max_bound) as i32;
                 let hi_i = hi.clamp(min_bound, max_bound) as i32;
                 let _ = writeln!(q, "(declare-const lkp_w_{id} (_ BitVec 32))");
-                let _ = writeln!(q, "(assert (bvsge lkp_w_{id} {}))", bv_hex(lo_i as u32));
-                let _ = writeln!(q, "(assert (bvsle lkp_w_{id} {}))", bv_hex(hi_i as u32));
+                if lo_i > i32::MIN {
+                    let _ = writeln!(q, "(assert (bvsge lkp_w_{id} {}))", bv_hex(lo_i as u32));
+                }
+                if hi_i < i32::MAX {
+                    let _ = writeln!(q, "(assert (bvsle lkp_w_{id} {}))", bv_hex(hi_i as u32));
+                }
             }
             IrType::U32 => {
                 let (max_bound, def_hi) = match cs.as_ref().map(|c| c.ty) {
                     Some(ScalarType::U8) => (u8::MAX as i64, u8::MAX as i64),
                     Some(ScalarType::U16) => (u16::MAX as i64, u16::MAX as i64),
-                    _ => (u32::MAX as i64, 1_000_000),
+                    _ => (u32::MAX as i64, u32::MAX as i64),
                 };
                 let (lo, hi) = cs
                     .and_then(|c| c.int_range.or_else(|| c.ty.default_int_range()))
@@ -1205,8 +708,12 @@ fn emit_lookup_witness_decls(
                 let lo_u = lo.clamp(0, max_bound) as u32;
                 let hi_u = hi.clamp(0, max_bound) as u32;
                 let _ = writeln!(q, "(declare-const lkp_w_{id} (_ BitVec 32))");
-                let _ = writeln!(q, "(assert (bvuge lkp_w_{id} {}))", bv_hex(lo_u));
-                let _ = writeln!(q, "(assert (bvule lkp_w_{id} {}))", bv_hex(hi_u));
+                if lo_u > 0 {
+                    let _ = writeln!(q, "(assert (bvuge lkp_w_{id} {}))", bv_hex(lo_u));
+                }
+                if hi_u < u32::MAX {
+                    let _ = writeln!(q, "(assert (bvule lkp_w_{id} {}))", bv_hex(hi_u));
+                }
             }
             IrType::Bool => {
                 let _ = writeln!(q, "(declare-const lkp_w_{id} Bool)");
@@ -1215,51 +722,95 @@ fn emit_lookup_witness_decls(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_integer_exact_equiv_query_ext(
     table: &TableSpec,
     extra: &HashMap<String, ColumnSpec>,
     cols: &[String],
     lookups: &[SmtLookupRecord],
+    sin_witness_count: usize,
+    exp_witness_count: usize,
+    log2_bounds: &[(f32, f32)],
+    exp2_bounds: &[(f32, f32)],
+    fma_witnesses: &[FmaWitnessMeta],
     spec_expr: &LoweredExpr,
     impl_expr: &LoweredExpr,
 ) -> String {
     let mut q = String::new();
     emit_column_decls_ext(&mut q, table, extra, cols);
     emit_lookup_witness_decls(&mut q, table, extra, lookups);
+    let extra_nan_checks = emit_approx_witness_decls(
+        &mut q,
+        sin_witness_count,
+        exp_witness_count,
+        log2_bounds,
+        exp2_bounds,
+        fma_witnesses,
+    );
     let mode = WitnessBindingMode::SharedSymbolic;
     let mut bcast_map = HashMap::new();
-    emit_bitcast_witness_decls(&mut q, spec_expr, false, &mode, &mut bcast_map);
-    emit_bitcast_witness_decls(&mut q, impl_expr, true, &mode, &mut bcast_map);
+    emit_bitcast_witness_decls(&mut q, spec_expr, false, &mode, &mut bcast_map, &mut Vec::new());
+    emit_bitcast_witness_decls(&mut q, impl_expr, true, &mode, &mut bcast_map, &mut Vec::new());
     let s_smt = lowered_to_smt_with_bcast(spec_expr, false, &mode, Some(&bcast_map));
     let i_smt = lowered_to_smt_with_bcast(impl_expr, true, &mode, Some(&bcast_map));
     let _ = writeln!(q, "(define-fun spec_val () (_ BitVec 32) {s_smt})");
     let _ = writeln!(q, "(define-fun impl_val () (_ BitVec 32) {i_smt})");
-    let _ = writeln!(q, "(assert (not (= spec_val impl_val)))");
+    if extra_nan_checks.is_empty() {
+        let _ = writeln!(q, "(assert (not (= spec_val impl_val)))");
+    } else {
+        let _ = writeln!(
+            q,
+            "(assert (or (not (= spec_val impl_val)) {}))",
+            extra_nan_checks.join(" ")
+        );
+    }
     let _ = writeln!(q, "(check-sat)");
     let _ = writeln!(q, "(get-model)");
     q
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_bool_exact_equiv_query_ext(
     table: &TableSpec,
     extra: &HashMap<String, ColumnSpec>,
     cols: &[String],
     lookups: &[SmtLookupRecord],
+    sin_witness_count: usize,
+    exp_witness_count: usize,
+    log2_bounds: &[(f32, f32)],
+    exp2_bounds: &[(f32, f32)],
+    fma_witnesses: &[FmaWitnessMeta],
     spec_expr: &LoweredExpr,
     impl_expr: &LoweredExpr,
 ) -> String {
     let mut q = String::new();
     emit_column_decls_ext(&mut q, table, extra, cols);
     emit_lookup_witness_decls(&mut q, table, extra, lookups);
+    let extra_nan_checks = emit_approx_witness_decls(
+        &mut q,
+        sin_witness_count,
+        exp_witness_count,
+        log2_bounds,
+        exp2_bounds,
+        fma_witnesses,
+    );
     let mode = WitnessBindingMode::SharedSymbolic;
     let mut bcast_map = HashMap::new();
-    emit_bitcast_witness_decls(&mut q, spec_expr, false, &mode, &mut bcast_map);
-    emit_bitcast_witness_decls(&mut q, impl_expr, true, &mode, &mut bcast_map);
+    emit_bitcast_witness_decls(&mut q, spec_expr, false, &mode, &mut bcast_map, &mut Vec::new());
+    emit_bitcast_witness_decls(&mut q, impl_expr, true, &mode, &mut bcast_map, &mut Vec::new());
     let s_smt = lowered_to_smt_with_bcast(spec_expr, false, &mode, Some(&bcast_map));
     let i_smt = lowered_to_smt_with_bcast(impl_expr, true, &mode, Some(&bcast_map));
     let _ = writeln!(q, "(define-fun spec_pred () Bool {s_smt})");
     let _ = writeln!(q, "(define-fun impl_pred () Bool {i_smt})");
-    let _ = writeln!(q, "(assert (not (= spec_pred impl_pred)))");
+    if extra_nan_checks.is_empty() {
+        let _ = writeln!(q, "(assert (not (= spec_pred impl_pred)))");
+    } else {
+        let _ = writeln!(
+            q,
+            "(assert (or (not (= spec_pred impl_pred)) {}))",
+            extra_nan_checks.join(" ")
+        );
+    }
     let _ = writeln!(q, "(check-sat)");
     let _ = writeln!(q, "(get-model)");
     q
@@ -1268,6 +819,7 @@ fn build_bool_exact_equiv_query_ext(
 /// Builds a symbolic `W = 4` `QF_BVFP` equivalence query proving that the two-stage ping-pong
 /// Hillis-Steele workgroup parallel prefix scan + cross-tile carry propagation matches the
 /// sequential `Exclusive` / `Inclusive` prefix specification across all inputs and carry states.
+#[allow(clippy::too_many_arguments)]
 fn build_parallel_scan_circuit_query(
     table: &TableSpec,
     scan: &ScanSpec,
@@ -1275,7 +827,8 @@ fn build_parallel_scan_circuit_query(
     is_gpu_parallel: bool,
     kernel_tol_abs: f32,
     forbid_nan_inf: bool,
-) -> Result<(String, f32), String> {
+    certs: TransCerts,
+) -> Result<(String, f32, Option<String>), String> {
     let mut q = String::new();
     let _ = writeln!(q, "(set-option :produce-models true)");
     let _ = writeln!(q, "(set-logic QF_BVFP)");
@@ -1286,10 +839,14 @@ fn build_parallel_scan_circuit_query(
 
     match dst_ty {
         IrType::I32 | IrType::U32 => {
+            let decl_ty = table
+                .find_column(&scan.dst_col)
+                .map(|c| c.ty)
+                .unwrap_or(ScalarType::I32);
             let ident_bv = if dst_ty == IrType::I32 {
-                bv_hex(scan.op.identity_i32() as u32)
+                bv_hex(scan.op.identity_i32_for(decl_ty) as u32)
             } else {
-                bv_hex(scan.op.identity_u32())
+                bv_hex(scan.op.identity_u32_for(decl_ty))
             };
             let comb_body = match (scan.op, dst_ty) {
                 (ReduceOp::Add | ReduceOp::Count, _) => "(bvadd a b)",
@@ -1305,6 +862,25 @@ fn build_parallel_scan_circuit_query(
             let _ = writeln!(q, "(declare-const carry (_ BitVec 32))");
             for k in 0..4 {
                 let _ = writeln!(q, "(declare-const x_{k} (_ BitVec 32))");
+            }
+            if matches!(scan.op, ReduceOp::Min | ReduceOp::Max) {
+                for v in ["carry", "x_0", "x_1", "x_2", "x_3"] {
+                    match decl_ty {
+                        ScalarType::U8 => {
+                            let _ = writeln!(q, "(assert (bvule {v} #x000000ff))");
+                        }
+                        ScalarType::U16 => {
+                            let _ = writeln!(q, "(assert (bvule {v} #x0000ffff))");
+                        }
+                        ScalarType::I16 => {
+                            let _ = writeln!(
+                                q,
+                                "(assert (and (bvsge {v} #xffff8000) (bvsle {v} #x00007fff)))"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
             }
             // Sequential Spec
             let _ = writeln!(q, "(define-fun seq_a0 () (_ BitVec 32) carry)");
@@ -1341,26 +917,63 @@ fn build_parallel_scan_circuit_query(
             );
             let _ = writeln!(q, "(check-sat)");
             let _ = writeln!(q, "(get-model)");
-            Ok((q, 0.0))
+            Ok((q, 0.0, None))
         }
         IrType::F32 => {
-            let mut dummy_sin = Vec::new();
-            let mut dummy_fma = 0usize;
-            let spec_low = lower_typed_expr_with_monoid_for_smt(
+            let mut wc = SmtWitnessCollector::default();
+            let empty_locals = HashMap::new();
+            let empty_specs = HashMap::new();
+            let spec_low = lower_typed_expr_with_witnesses_for_smt(
                 table,
                 &scan.expr,
                 IrType::F32,
                 false,
                 scan.op.identity_f32(),
                 Some(scan.op),
-                &mut dummy_sin,
-                &mut dummy_fma,
+                &empty_locals,
+                false,
+                &mut wc,
             )?;
-            let (ilo, ihi, _) = propagate_approx_error_interval(&spec_low, table, 0.0);
-            let lo = (ilo as f32).clamp(-1.0e20, 1.0e20);
-            let hi = (ihi as f32).clamp(lo, 1.0e20);
-            let carry_lo = (4.0 * lo.min(0.0)).clamp(-1.0e20, 1.0e20);
-            let carry_hi = (4.0 * hi.max(0.0)).clamp(carry_lo, 1.0e20);
+            let ApproxEnvBounds {
+                env: aenv,
+                exp2_overflow,
+                ..
+            } = compute_approx_env(table, &empty_specs, &wc, certs);
+            let (ilo, ihi) = if exp2_overflow {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            } else {
+                let (l, h, e) =
+                    propagate_approx_error_interval_env(&spec_low, table, &empty_specs, &aenv);
+                if l.is_finite() && h.is_finite() && e.is_finite() {
+                    (l - e, h + e)
+                } else {
+                    (f64::NEG_INFINITY, f64::INFINITY)
+                }
+            };
+            let lo_f64 = ilo.min(ihi);
+            let hi_f64 = ihi.max(ilo);
+            let carry_lo_f64 = 4.0 * lo_f64.min(0.0);
+            let carry_hi_f64 = 4.0 * hi_f64.max(0.0);
+            let lo = if lo_f64.is_finite() && lo_f64.abs() <= f32::MAX as f64 {
+                lo_f64 as f32
+            } else {
+                -f32::MAX
+            };
+            let hi = if hi_f64.is_finite() && hi_f64.abs() <= f32::MAX as f64 {
+                (hi_f64 as f32).max(lo)
+            } else {
+                f32::MAX
+            };
+            let carry_lo = if carry_lo_f64.is_finite() && carry_lo_f64.abs() <= f32::MAX as f64 {
+                carry_lo_f64 as f32
+            } else {
+                -f32::MAX
+            };
+            let carry_hi = if carry_hi_f64.is_finite() && carry_hi_f64.abs() <= f32::MAX as f64 {
+                (carry_hi_f64 as f32).max(carry_lo)
+            } else {
+                f32::MAX
+            };
             let ident_fp = fp_hex(scan.op.identity_f32());
 
             let is_exact_minmax = matches!(scan.op, ReduceOp::Min | ReduceOp::Max);
@@ -1415,7 +1028,7 @@ fn build_parallel_scan_circuit_query(
                 );
                 let _ = writeln!(q, "(check-sat)");
                 let _ = writeln!(q, "(get-model)");
-                return Ok((q, 0.0));
+                return Ok((q, 0.0, None));
             }
 
             // Compositional Triangle-Inequality decomposition for `Float32` `Add`/`Count` scan:
@@ -1440,13 +1053,51 @@ fn build_parallel_scan_circuit_query(
             } else {
                 0.0f32
             };
+            let per_elem_tol: f64 = match certs.policy {
+                EquivalencePolicy::ExactBits => 0.0,
+                EquivalencePolicy::MaxAbsErr { max_abs_err, .. } => max_abs_err,
+                EquivalencePolicy::MaxUlp { max_ulp, .. } => {
+                    let scan_min_abs = if lo_f64 > 0.0 {
+                        lo_f64
+                    } else if hi_f64 < 0.0 {
+                        -hi_f64
+                    } else {
+                        0.0
+                    };
+                    (max_ulp as f64) * f32_ulp_size_at(scan_min_abs)
+                }
+            };
             let eff_tol = if is_gpu_parallel {
-                kernel_tol_abs * 4.0
+                (per_elem_tol * 4.0) as f32
             } else {
                 0.0f32
             };
 
-            if cert_reassoc_err > eff_tol {
+            let full_lo = (table.capacity as f64) * lo_f64.min(0.0);
+            let full_hi = (table.capacity as f64) * hi_f64.max(0.0);
+            let full_mag = full_lo.abs().max(full_hi.abs());
+            let red_scale =
+                (table.capacity as f64).sqrt().max(1.0) + 0.15 * (table.capacity as f64) + 1.0;
+            let multi_row_budget = per_elem_tol * red_scale;
+            let full_cap_reassoc_err = if is_gpu_parallel && table.capacity > 4 && full_mag > 0.0 {
+                2.0 * f32_ulp_size_at(full_mag)
+            } else {
+                0.0
+            };
+            let cap_overflow = !full_lo.is_finite()
+                || !full_hi.is_finite()
+                || full_lo.abs() > (f32::MAX as f64)
+                || full_hi.abs() > (f32::MAX as f64);
+            if forbid_nan_inf && cap_overflow {
+                let _ = writeln!(q, "(declare-const ovf_acc Float32)");
+                let _ = writeln!(q, "(assert (fp.isInfinite (fp.add RNE {} {})))", fp_hex(f32::MAX), fp_hex(f32::MAX));
+                let _ = writeln!(q, "(check-sat)");
+                let _ = writeln!(q, "(get-model)");
+                return Ok((q, kernel_tol_abs, None));
+            }
+            if (cert_reassoc_err as f64) > (eff_tol as f64)
+                || (is_gpu_parallel && full_cap_reassoc_err > multi_row_budget)
+            {
                 let _ = writeln!(q, "(declare-const a Float32)");
                 let _ = writeln!(q, "(declare-const b Float32)");
                 let _ = writeln!(q, "(declare-const c Float32)");
@@ -1468,12 +1119,15 @@ fn build_parallel_scan_circuit_query(
                     let _ = writeln!(
                         q,
                         "(assert (fp.gt (fp.abs (fp.sub RNE lhs rhs)) {}))",
-                        fp_hex(kernel_tol_abs)
+                        fp_hex(eff_tol)
                     );
                 }
                 let _ = writeln!(q, "(check-sat)");
                 let _ = writeln!(q, "(get-model)");
-                return Ok((q, eff_tol));
+                let reason = format!(
+                    "parallel scan reassociation error (tile={cert_reassoc_err:.3e}, full_cap={full_cap_reassoc_err:.3e}) exceeds Spec budget (tile={eff_tol:.3e}, multi_row={multi_row_budget:.3e})"
+                );
+                return Ok((q, eff_tol, Some(reason)));
             }
 
             // Combined `QF_BVFP` proof:
@@ -1575,7 +1229,7 @@ fn build_parallel_scan_circuit_query(
             let _ = writeln!(q, "(assert (or {}))", disj.join(" "));
             let _ = writeln!(q, "(check-sat)");
             let _ = writeln!(q, "(get-model)");
-            Ok((q, eff_tol))
+            Ok((q, eff_tol, None))
         }
         IrType::Bool => Err("scan destination cannot be raw Bool".to_string()),
     }
@@ -1716,8 +1370,8 @@ fn build_concrete_counterexample_query(
         impl_exp2_vals,
     };
     let mut bcast_map = HashMap::new();
-    emit_bitcast_witness_decls(&mut q, spec_expr, false, &mode, &mut bcast_map);
-    emit_bitcast_witness_decls(&mut q, impl_expr, true, &mode, &mut bcast_map);
+    emit_bitcast_witness_decls(&mut q, spec_expr, false, &mode, &mut bcast_map, &mut Vec::new());
+    emit_bitcast_witness_decls(&mut q, impl_expr, true, &mode, &mut bcast_map, &mut Vec::new());
     let s_smt = lowered_to_smt_with_bcast(spec_expr, false, &mode, Some(&bcast_map));
     let i_smt = lowered_to_smt_with_bcast(impl_expr, true, &mode, Some(&bcast_map));
     let _ = writeln!(q, "(define-fun spec_val () Float32 {s_smt})");
@@ -1729,37 +1383,29 @@ fn build_concrete_counterexample_query(
     if forbid_nan_inf {
         let _ = writeln!(
             q,
-            "(assert (or (fp.isNaN impl_val) (fp.isInfinite impl_val) (fp.gt diff_val {})))",
+            "(assert (or (fp.isNaN spec_val) (fp.isInfinite spec_val) (fp.isNaN impl_val) (fp.isInfinite impl_val) (fp.gt diff_val {})))",
             fp_hex(tol_abs)
         );
     } else {
-        let _ = writeln!(q, "(assert (fp.gt diff_val {}))", fp_hex(tol_abs));
+        let _ = writeln!(
+            q,
+            "(assert (or (not (= (fp.isNaN spec_val) (fp.isNaN impl_val))) (and (not (fp.isNaN spec_val)) (not (fp.isNaN impl_val)) (or (not (= (fp.isInfinite spec_val) (fp.isInfinite impl_val))) (and (fp.isInfinite spec_val) (not (= (fp.isNegative spec_val) (fp.isNegative impl_val)))) (and (not (fp.isInfinite spec_val)) (fp.gt diff_val {}))))))",
+            fp_hex(tol_abs)
+        );
     }
     let _ = writeln!(q, "(check-sat)");
     let _ = writeln!(q, "(get-model)");
     q
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_shared_symbolic_lowering_query(
-    table: &TableSpec,
-    extra: &HashMap<String, ColumnSpec>,
-    cols: &[String],
-    spec_expr: &LoweredExpr,
-    impl_expr: &LoweredExpr,
+fn emit_approx_witness_decls(
+    q: &mut String,
     sin_witness_count: usize,
     exp_witness_count: usize,
     log2_bounds: &[(f32, f32)],
     exp2_bounds: &[(f32, f32)],
-    lookups: &[SmtLookupRecord],
     fma_witnesses: &[FmaWitnessMeta],
-    rem_tol_abs: f32,
-    forbid_nan_inf: bool,
-) -> String {
-    let mut q = String::new();
-    emit_column_decls_ext(&mut q, table, extra, cols);
-    emit_lookup_witness_decls(&mut q, table, extra, lookups);
-
+) -> Vec<String> {
     for id in 0..sin_witness_count {
         let _ = writeln!(q, "(declare-const sin_w_{id} Float32)");
         let _ = writeln!(q, "(assert (not (fp.isNaN sin_w_{id})))");
@@ -1800,8 +1446,8 @@ fn build_shared_symbolic_lowering_query(
         let _ = writeln!(q, "(assert (fp.leq fma_w_{id} {}))", fp_hex(fw.hi));
 
         let mut bcast_map = HashMap::new();
-        emit_bitcast_witness_decls(&mut q, &fw.a_expr, true, &mode, &mut bcast_map);
-        emit_bitcast_witness_decls(&mut q, &fw.b_expr, true, &mode, &mut bcast_map);
+        emit_bitcast_witness_decls(q, &fw.a_expr, true, &mode, &mut bcast_map, &mut Vec::new());
+        emit_bitcast_witness_decls(q, &fw.b_expr, true, &mode, &mut bcast_map, &mut Vec::new());
         let sa = lowered_to_smt_with_bcast(&fw.a_expr, true, &mode, Some(&bcast_map));
         let sb = lowered_to_smt_with_bcast(&fw.b_expr, true, &mode, Some(&bcast_map));
         let _ = writeln!(q, "(define-fun fma_a_{id} () Float32 {sa})");
@@ -1811,10 +1457,43 @@ fn build_shared_symbolic_lowering_query(
         extra_nan_checks.push(format!("(fp.isNaN fma_b_{id})"));
         extra_nan_checks.push(format!("(fp.isInfinite fma_b_{id})"));
     }
+    extra_nan_checks
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_shared_symbolic_lowering_query(
+    table: &TableSpec,
+    extra: &HashMap<String, ColumnSpec>,
+    cols: &[String],
+    spec_expr: &LoweredExpr,
+    impl_expr: &LoweredExpr,
+    sin_witness_count: usize,
+    exp_witness_count: usize,
+    log2_bounds: &[(f32, f32)],
+    exp2_bounds: &[(f32, f32)],
+    lookups: &[SmtLookupRecord],
+    fma_witnesses: &[FmaWitnessMeta],
+    rem_tol_abs: f32,
+    forbid_nan_inf: bool,
+    exact_bits: bool,
+    max_ulp_opt: Option<u32>,
+) -> String {
+    let mut q = String::new();
+    emit_column_decls_ext(&mut q, table, extra, cols);
+    emit_lookup_witness_decls(&mut q, table, extra, lookups);
+    let extra_nan_checks = emit_approx_witness_decls(
+        &mut q,
+        sin_witness_count,
+        exp_witness_count,
+        log2_bounds,
+        exp2_bounds,
+        fma_witnesses,
+    );
+    let mode = WitnessBindingMode::SharedSymbolic;
 
     let mut bcast_map = HashMap::new();
-    emit_bitcast_witness_decls(&mut q, spec_expr, false, &mode, &mut bcast_map);
-    emit_bitcast_witness_decls(&mut q, impl_expr, true, &mode, &mut bcast_map);
+    emit_bitcast_witness_decls(&mut q, spec_expr, false, &mode, &mut bcast_map, &mut Vec::new());
+    emit_bitcast_witness_decls(&mut q, impl_expr, true, &mode, &mut bcast_map, &mut Vec::new());
     let s_smt = lowered_to_smt_with_bcast(spec_expr, false, &mode, Some(&bcast_map));
     let i_smt = lowered_to_smt_with_bcast(impl_expr, true, &mode, Some(&bcast_map));
     let _ = writeln!(q, "(define-fun spec_val () Float32 {s_smt})");
@@ -1824,16 +1503,46 @@ fn build_shared_symbolic_lowering_query(
         "(define-fun diff_val () Float32 (fp.abs (fp.sub RNE spec_val impl_val)))"
     );
 
+    let val_mismatch = if let Some(max_ulp) = max_ulp_opt {
+        let _ = writeln!(q, "(declare-const spec_bits (_ BitVec 32))");
+        let _ = writeln!(q, "(declare-const impl_bits (_ BitVec 32))");
+        let _ = writeln!(q, "(assert (= ((_ to_fp 8 24) spec_bits) spec_val))");
+        let _ = writeln!(q, "(assert (= ((_ to_fp 8 24) impl_bits) impl_val))");
+        let _ = writeln!(q, "(assert (= (= ((_ extract 31 31) spec_bits) #b1) (fp.isNegative spec_val)))");
+        let _ = writeln!(q, "(assert (= (= ((_ extract 31 31) impl_bits) #b1) (fp.isNegative impl_val)))");
+        let _ = writeln!(
+            q,
+            "(define-fun f32_ord ((b (_ BitVec 32))) (_ BitVec 32) (ite (= ((_ extract 31 31) b) #b1) (bvsub #x80000000 b) b))"
+        );
+        let _ = writeln!(
+            q,
+            "(define-fun f32_ulp_dist ((a (_ BitVec 32)) (b (_ BitVec 32))) (_ BitVec 32) (let ((oa (f32_ord a)) (ob (f32_ord b))) (ite (bvsge oa ob) (bvsub oa ob) (bvsub ob oa))))"
+        );
+        format!("(and (not (and (fp.isZero spec_val) (fp.isZero impl_val))) (bvugt (f32_ulp_dist spec_bits impl_bits) {}))", bv_hex(max_ulp))
+    } else if exact_bits {
+        format!(
+            "(or (fp.gt diff_val {}) (and (fp.isZero spec_val) (fp.isZero impl_val) (not (= (fp.isNegative spec_val) (fp.isNegative impl_val)))))",
+            fp_hex(rem_tol_abs)
+        )
+    } else {
+        format!("(fp.gt diff_val {})", fp_hex(rem_tol_abs))
+    };
+
     if forbid_nan_inf {
         let mut disj = vec![
+            "(fp.isNaN spec_val)".to_string(),
+            "(fp.isInfinite spec_val)".to_string(),
             "(fp.isNaN impl_val)".to_string(),
             "(fp.isInfinite impl_val)".to_string(),
         ];
         disj.extend(extra_nan_checks);
-        disj.push(format!("(fp.gt diff_val {})", fp_hex(rem_tol_abs)));
+        disj.push(val_mismatch);
         let _ = writeln!(q, "(assert (or {}))", disj.join(" "));
     } else {
-        let _ = writeln!(q, "(assert (fp.gt diff_val {}))", fp_hex(rem_tol_abs));
+        let _ = writeln!(
+            q,
+            "(assert (or (not (= (fp.isNaN spec_val) (fp.isNaN impl_val))) (and (not (fp.isNaN spec_val)) (not (fp.isNaN impl_val)) (or (not (= (fp.isInfinite spec_val) (fp.isInfinite impl_val))) (and (fp.isInfinite spec_val) (not (= (fp.isNegative spec_val) (fp.isNegative impl_val)))) (and (not (fp.isInfinite spec_val)) {val_mismatch})))))"
+        );
     }
     let _ = writeln!(q, "(check-sat)");
     let _ = writeln!(q, "(get-model)");
@@ -2397,6 +2106,19 @@ fn build_stencil2d_simd_and_border_safety_query(
     q
 }
 
+fn f32_ulp_size_at(mag: f64) -> f64 {
+    let a = mag.abs();
+    if !a.is_finite() {
+        return f64::INFINITY;
+    }
+    if a < (f32::MIN_POSITIVE as f64) {
+        2.0_f64.powi(-149)
+    } else {
+        let exp = a.log2().floor() as i32;
+        2.0_f64.powi(exp - 23)
+    }
+}
+
 fn policy_abs_tol_and_nan(policy: EquivalencePolicy) -> (f32, bool) {
     match policy {
         EquivalencePolicy::ExactBits => (0.0, true),
@@ -2411,12 +2133,410 @@ fn policy_abs_tol_and_nan(policy: EquivalencePolicy) -> (f32, bool) {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct TransCerts {
     sin: Option<(f32, f32)>,
     exp: Option<(f32, f32)>,
     log2: Option<(f32, f32)>,
     exp2_rel: Option<(f32, f32)>,
+    policy: EquivalencePolicy,
+}
+
+fn materialize_exact_fma(e: &LoweredExpr) -> LoweredExpr {
+    match e {
+        LoweredExpr::Add(IrType::F32, a, b) => {
+            if let LoweredExpr::FmaMulWitness { a: ma, b: mb, .. } = a.as_ref() {
+                return LoweredExpr::Fma(
+                    Box::new(materialize_exact_fma(ma)),
+                    Box::new(materialize_exact_fma(mb)),
+                    Box::new(materialize_exact_fma(b)),
+                );
+            }
+            LoweredExpr::Add(
+                IrType::F32,
+                Box::new(materialize_exact_fma(a)),
+                Box::new(materialize_exact_fma(b)),
+            )
+        }
+        LoweredExpr::FmaMulWitness { a, b, .. } => LoweredExpr::Mul(
+            IrType::F32,
+            Box::new(materialize_exact_fma(a)),
+            Box::new(materialize_exact_fma(b)),
+        ),
+        LoweredExpr::Add(ty, a, b) => LoweredExpr::Add(
+            *ty,
+            Box::new(materialize_exact_fma(a)),
+            Box::new(materialize_exact_fma(b)),
+        ),
+        LoweredExpr::Sub(ty, a, b) => LoweredExpr::Sub(
+            *ty,
+            Box::new(materialize_exact_fma(a)),
+            Box::new(materialize_exact_fma(b)),
+        ),
+        LoweredExpr::Mul(ty, a, b) => LoweredExpr::Mul(
+            *ty,
+            Box::new(materialize_exact_fma(a)),
+            Box::new(materialize_exact_fma(b)),
+        ),
+        LoweredExpr::Div(ty, a, b) => LoweredExpr::Div(
+            *ty,
+            Box::new(materialize_exact_fma(a)),
+            Box::new(materialize_exact_fma(b)),
+        ),
+        LoweredExpr::Neg(ty, a) => LoweredExpr::Neg(*ty, Box::new(materialize_exact_fma(a))),
+        LoweredExpr::Fma(a, b, c) => LoweredExpr::Fma(
+            Box::new(materialize_exact_fma(a)),
+            Box::new(materialize_exact_fma(b)),
+            Box::new(materialize_exact_fma(c)),
+        ),
+        LoweredExpr::BitOp(ty, op, a, b) => LoweredExpr::BitOp(
+            *ty,
+            *op,
+            Box::new(materialize_exact_fma(a)),
+            Box::new(materialize_exact_fma(b)),
+        ),
+        LoweredExpr::CmpFloat(p, a, b) => LoweredExpr::CmpFloat(
+            *p,
+            Box::new(materialize_exact_fma(a)),
+            Box::new(materialize_exact_fma(b)),
+        ),
+        LoweredExpr::CmpInt(p, a, b) => LoweredExpr::CmpInt(
+            *p,
+            Box::new(materialize_exact_fma(a)),
+            Box::new(materialize_exact_fma(b)),
+        ),
+        LoweredExpr::Logic(op, a, b) => LoweredExpr::Logic(
+            *op,
+            Box::new(materialize_exact_fma(a)),
+            Box::new(materialize_exact_fma(b)),
+        ),
+        LoweredExpr::Not(a) => LoweredExpr::Not(Box::new(materialize_exact_fma(a))),
+        LoweredExpr::Select {
+            ty,
+            cond,
+            then_e,
+            else_e,
+            filter_identity,
+        } => LoweredExpr::Select {
+            ty: *ty,
+            cond: Box::new(materialize_exact_fma(cond)),
+            then_e: Box::new(materialize_exact_fma(then_e)),
+            else_e: Box::new(materialize_exact_fma(else_e)),
+            filter_identity: *filter_identity,
+        },
+        LoweredExpr::Sqrt(a) => LoweredExpr::Sqrt(Box::new(materialize_exact_fma(a))),
+        LoweredExpr::AbsF32(a) => LoweredExpr::AbsF32(Box::new(materialize_exact_fma(a))),
+        LoweredExpr::ToF32(a) => LoweredExpr::ToF32(Box::new(materialize_exact_fma(a))),
+        LoweredExpr::ToI32(a) => LoweredExpr::ToI32(Box::new(materialize_exact_fma(a))),
+        LoweredExpr::ToU32(a) => LoweredExpr::ToU32(Box::new(materialize_exact_fma(a))),
+        LoweredExpr::UnpackU8(w, lane) => LoweredExpr::UnpackU8(Box::new(materialize_exact_fma(w)), *lane),
+        LoweredExpr::PackU8x4(lanes) => LoweredExpr::PackU8x4([
+            Box::new(materialize_exact_fma(&lanes[0])),
+            Box::new(materialize_exact_fma(&lanes[1])),
+            Box::new(materialize_exact_fma(&lanes[2])),
+            Box::new(materialize_exact_fma(&lanes[3])),
+        ]),
+        LoweredExpr::BitcastF32FromI32(a) => {
+            LoweredExpr::BitcastF32FromI32(Box::new(materialize_exact_fma(a)))
+        }
+        LoweredExpr::BitcastI32FromF32(a) => {
+            LoweredExpr::BitcastI32FromF32(Box::new(materialize_exact_fma(a)))
+        }
+        LoweredExpr::Lookup1d {
+            col,
+            elem_ty,
+            idx,
+            mode,
+        } => LoweredExpr::Lookup1d {
+            col: col.clone(),
+            elem_ty: *elem_ty,
+            idx: Box::new(materialize_exact_fma(idx)),
+            mode: *mode,
+        },
+        LoweredExpr::Lookup2d {
+            col,
+            elem_ty,
+            x,
+            y,
+            mode,
+            width_param,
+            height_param,
+        } => LoweredExpr::Lookup2d {
+            col: col.clone(),
+            elem_ty: *elem_ty,
+            x: Box::new(materialize_exact_fma(x)),
+            y: Box::new(materialize_exact_fma(y)),
+            mode: *mode,
+            width_param: width_param.clone(),
+            height_param: height_param.clone(),
+        },
+        LoweredExpr::Let(bs, body) => LoweredExpr::Let(
+            bs.iter()
+                .map(|(v, t, ve)| (v.clone(), *t, materialize_exact_fma(ve)))
+                .collect(),
+            Box::new(materialize_exact_fma(body)),
+        ),
+        other => other.clone(),
+    }
+}
+
+struct ApproxEnvBounds {
+    env: ApproxEnv,
+    log2_smt: Vec<(f32, f32)>,
+    exp2_smt: Vec<(f32, f32)>,
+    exp2_overflow: bool,
+}
+
+fn compute_approx_env(
+    table: &TableSpec,
+    extra_specs: &HashMap<String, ColumnSpec>,
+    impl_wc: &SmtWitnessCollector,
+    certs: TransCerts,
+) -> ApproxEnvBounds {
+    let w_sin = impl_wc.sin_args.len();
+    let w_exp = impl_wc.exp_args.len();
+    let w_log2 = impl_wc.log2_args.len();
+    let w_exp2 = impl_wc.exp2_args.len();
+
+    let (cert_sin, _) = certs.sin.unwrap_or((0.0, 0.0));
+    let (cert_exp, _) = certs.exp.unwrap_or((0.0, 0.0));
+    let (cert_log2, _) = certs.log2.unwrap_or((0.0, 1.0));
+    let (cert_exp2_rel, _) = certs.exp2_rel.unwrap_or((0.0, 0.5));
+
+    let mut aenv = ApproxEnv {
+        eps_sin: cert_sin as f64,
+        eps_exp: cert_exp as f64,
+        eps_log2: cert_log2 as f64,
+        eps_exp2_rel: cert_exp2_rel as f64,
+        sin_intervals: Vec::new(),
+        exp_intervals: Vec::new(),
+        log2_intervals: Vec::new(),
+        exp2_intervals: Vec::new(),
+    };
+    let mut log2_smt_bounds = Vec::with_capacity(w_log2);
+    let mut exp2_smt_bounds = Vec::with_capacity(w_exp2);
+    let mut exp2_overflow = false;
+    let passes = (w_sin + w_exp + w_log2 + w_exp2).max(1);
+    for _ in 0..passes {
+        let mut next_sin = Vec::with_capacity(w_sin);
+        for arg_e in &impl_wc.sin_args {
+            let (alo, ahi, aerr) =
+                propagate_approx_error_interval_env(arg_e, table, extra_specs, &aenv);
+            let out_err = if !alo.is_finite() || !ahi.is_finite() || !aerr.is_finite() {
+                f64::INFINITY
+            } else {
+                (cert_sin as f64) + aerr * std::f64::consts::TAU
+            };
+            next_sin.push((-1.0, 1.0, out_err));
+        }
+        let mut next_exp = Vec::with_capacity(w_exp);
+        for arg_e in &impl_wc.exp_args {
+            let (alo, ahi, aerr) =
+                propagate_approx_error_interval_env(arg_e, table, extra_specs, &aenv);
+            let in_prop = if !alo.is_finite() || !ahi.is_finite() || !aerr.is_finite() {
+                f64::INFINITY
+            } else if aerr > 0.0 {
+                let d = (-(alo - aerr)).exp();
+                if d.is_finite() {
+                    aerr * d
+                } else {
+                    f64::INFINITY
+                }
+            } else {
+                0.0
+            };
+            next_exp.push((0.0, 1.0, (cert_exp as f64) + in_prop));
+        }
+        let mut next_log2 = Vec::with_capacity(w_log2);
+        let mut next_log2_smt = Vec::with_capacity(w_log2);
+        for arg_e in &impl_wc.log2_args {
+            let (alo, ahi, aerr) =
+                propagate_approx_error_interval_env(arg_e, table, extra_specs, &aenv);
+            let lo_pos = alo.max(LOG2_MIN_NORM as f64);
+            let hi_pos = ahi.max(lo_pos);
+            let out_lo = lo_pos.log2().clamp(-126.5, 128.0);
+            let out_hi = hi_pos.log2().clamp(out_lo, 128.0);
+            let in_prop = if !alo.is_finite() || !ahi.is_finite() || !aerr.is_finite() {
+                f64::INFINITY
+            } else if aerr > 0.0 {
+                let lo_pert = (alo - aerr).max(LOG2_MIN_NORM as f64);
+                aerr * std::f64::consts::LOG2_E / lo_pert
+            } else {
+                0.0
+            };
+            next_log2.push((out_lo, out_hi, (cert_log2 as f64) + in_prop));
+            next_log2_smt.push((out_lo as f32, out_hi as f32));
+        }
+        let mut next_exp2 = Vec::with_capacity(w_exp2);
+        let mut next_exp2_smt = Vec::with_capacity(w_exp2);
+        let mut next_overflow = false;
+        for arg_e in &impl_wc.exp2_args {
+            let (alo, ahi, aerr) =
+                propagate_approx_error_interval_env(arg_e, table, extra_specs, &aenv);
+            let cl_lo = alo.clamp(-126.0, 126.0);
+            let cl_hi = ahi.clamp(cl_lo, 126.0);
+            let out_lo = cl_lo.exp2();
+            let out_hi = cl_hi.exp2();
+            if !alo.is_finite()
+                || !ahi.is_finite()
+                || !aerr.is_finite()
+                || ahi + aerr > 128.0
+                || !out_hi.is_finite()
+                || out_hi > (f32::MAX as f64)
+            {
+                next_overflow = true;
+            }
+            let rel_in = (aerr * std::f64::consts::LN_2).exp_m1();
+            let err = out_hi * ((cert_exp2_rel as f64) + rel_in + (cert_exp2_rel as f64) * rel_in);
+            next_exp2.push((out_lo, out_hi, err));
+            next_exp2_smt.push((
+                out_lo.min(f32::MAX as f64) as f32,
+                out_hi.min(f32::MAX as f64) as f32,
+            ));
+        }
+        let changed = next_sin != aenv.sin_intervals
+            || next_exp != aenv.exp_intervals
+            || next_log2 != aenv.log2_intervals
+            || next_exp2 != aenv.exp2_intervals;
+        aenv.sin_intervals = next_sin;
+        aenv.exp_intervals = next_exp;
+        aenv.log2_intervals = next_log2;
+        aenv.exp2_intervals = next_exp2;
+        log2_smt_bounds = next_log2_smt;
+        exp2_smt_bounds = next_exp2_smt;
+        exp2_overflow = next_overflow;
+        if !changed {
+            break;
+        }
+    }
+    ApproxEnvBounds {
+        env: aenv,
+        log2_smt: log2_smt_bounds,
+        exp2_smt: exp2_smt_bounds,
+        exp2_overflow,
+    }
+}
+
+fn expr_collect_nb_cols(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Nb(c) => {
+            if !out.iter().any(|x| x == c) {
+                out.push(c.clone());
+            }
+        }
+        Expr::Col(_) | Expr::LitF32(_) | Expr::LitInt(_) | Expr::LitBool(_) => {}
+        Expr::Let(bs, body) => {
+            for (_, ve) in bs {
+                expr_collect_nb_cols(ve, out);
+            }
+            expr_collect_nb_cols(body, out);
+        }
+        Expr::Lookup { idx, .. } => expr_collect_nb_cols(idx, out),
+        Expr::Lookup2d { x, y, .. } => {
+            expr_collect_nb_cols(x, out);
+            expr_collect_nb_cols(y, out);
+        }
+        Expr::Neg(a)
+        | Expr::Abs(a)
+        | Expr::Sin2Pi(a)
+        | Expr::ExpNeg(a)
+        | Expr::Sqrt(a)
+        | Expr::Log2(a)
+        | Expr::Exp2(a)
+        | Expr::FractUnit(a)
+        | Expr::Not(a)
+        | Expr::ToF32(a)
+        | Expr::ToI32(a)
+        | Expr::ToU32(a)
+        | Expr::UnpackU8(a, _) => expr_collect_nb_cols(a, out),
+        Expr::PackU8x4(lanes) => {
+            for l in lanes {
+                expr_collect_nb_cols(l, out);
+            }
+        }
+        Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::Div(a, b)
+        | Expr::Min(a, b)
+        | Expr::Max(a, b)
+        | Expr::BitOp(_, a, b)
+        | Expr::Cmp(_, a, b)
+        | Expr::Logic(_, a, b)
+        | Expr::Where(a, b) => {
+            expr_collect_nb_cols(a, out);
+            expr_collect_nb_cols(b, out);
+        }
+        Expr::Fma(a, b, c) | Expr::Clamp(a, b, c) | Expr::If(a, b, c) => {
+            expr_collect_nb_cols(a, out);
+            expr_collect_nb_cols(b, out);
+            expr_collect_nb_cols(c, out);
+        }
+        Expr::SelectGe(a, b, t, f) => {
+            expr_collect_nb_cols(a, out);
+            expr_collect_nb_cols(b, out);
+            expr_collect_nb_cols(t, out);
+            expr_collect_nb_cols(f, out);
+        }
+    }
+}
+
+fn expr_mentions_any_ident(e: &Expr, names: &[String]) -> bool {
+    fn go(e: &Expr, names: &[String], shadowed: &mut Vec<String>) -> bool {
+        match e {
+            Expr::Col(c) => !shadowed.contains(c) && names.iter().any(|n| n == c),
+            Expr::Nb(_) | Expr::LitF32(_) | Expr::LitInt(_) | Expr::LitBool(_) => false,
+            Expr::Let(bs, body) => {
+                let saved = shadowed.len();
+                for (v, ve) in bs {
+                    if go(ve, names, shadowed) {
+                        shadowed.truncate(saved);
+                        return true;
+                    }
+                    shadowed.push(v.clone());
+                }
+                let hit = go(body, names, shadowed);
+                shadowed.truncate(saved);
+                hit
+            }
+            Expr::Lookup { idx, .. } => go(idx, names, shadowed),
+            Expr::Lookup2d { x, y, .. } => go(x, names, shadowed) || go(y, names, shadowed),
+            Expr::Neg(a)
+            | Expr::Abs(a)
+            | Expr::Sin2Pi(a)
+            | Expr::ExpNeg(a)
+            | Expr::Sqrt(a)
+            | Expr::Log2(a)
+            | Expr::Exp2(a)
+            | Expr::FractUnit(a)
+            | Expr::Not(a)
+            | Expr::ToF32(a)
+            | Expr::ToI32(a)
+            | Expr::ToU32(a)
+            | Expr::UnpackU8(a, _) => go(a, names, shadowed),
+            Expr::PackU8x4(lanes) => lanes.iter().any(|l| go(l, names, shadowed)),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Min(a, b)
+            | Expr::Max(a, b)
+            | Expr::BitOp(_, a, b)
+            | Expr::Cmp(_, a, b)
+            | Expr::Logic(_, a, b)
+            | Expr::Where(a, b) => go(a, names, shadowed) || go(b, names, shadowed),
+            Expr::Fma(a, b, c) | Expr::Clamp(a, b, c) | Expr::If(a, b, c) => {
+                go(a, names, shadowed) || go(b, names, shadowed) || go(c, names, shadowed)
+            }
+            Expr::SelectGe(a, b, t, f) => {
+                go(a, names, shadowed)
+                    || go(b, names, shadowed)
+                    || go(t, names, shadowed)
+                    || go(f, names, shadowed)
+            }
+        }
+    }
+    go(e, names, &mut Vec::new())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2506,78 +2626,37 @@ fn verify_one_expr_obligations_ext(
         }
     };
 
-    // Prove bit-exact index equivalence for every read-only `lookup` / `lookup_2d` site.
-    for (li, (s_lkp, i_lkp)) in spec_wc.lookups.iter().zip(impl_wc.lookups.iter()).enumerate() {
-        let qx = build_integer_exact_equiv_query_ext(
-            table,
-            extra_specs,
-            &cols,
-            &impl_wc.lookups,
-            &s_lkp.idx_x,
-            &i_lkp.idx_x,
-        );
-        obligations.push(SmtObligationResult {
-            name: format!("{label_prefix}_lookup_{li}_idx_equiv"),
-            tolerance_abs: 0.0,
-            outcome: run_smtlib2_query(&qx),
-        });
-        if let (Some(ref sy), Some(ref iy)) = (&s_lkp.idx_y, &i_lkp.idx_y) {
-            let qy = build_integer_exact_equiv_query_ext(
-                table,
-                extra_specs,
-                &cols,
-                &impl_wc.lookups,
-                sy,
-                iy,
-            );
-            obligations.push(SmtObligationResult {
-                name: format!("{label_prefix}_lookup2d_{li}_idy_equiv"),
-                tolerance_abs: 0.0,
-                outcome: run_smtlib2_query(&qy),
-            });
-        }
-    }
-
-    if expected_ty == IrType::Bool {
-        let b_q = build_bool_exact_equiv_query_ext(
-            table,
-            extra_specs,
-            &cols,
-            &impl_wc.lookups,
-            &spec_low,
-            &impl_low,
-        );
-        obligations.push(SmtObligationResult {
-            name: format!("{label_prefix}_bool_pred_exact_equiv"),
-            tolerance_abs: 0.0,
-            outcome: run_smtlib2_query(&b_q),
-        });
-        return;
-    }
-
-    if matches!(expected_ty, IrType::I32 | IrType::U32) {
-        let bv_q = build_integer_exact_equiv_query_ext(
-            table,
-            extra_specs,
-            &cols,
-            &impl_wc.lookups,
-            &spec_low,
-            &impl_low,
-        );
-        obligations.push(SmtObligationResult {
-            name: format!("{label_prefix}_bv32_exact_equiv"),
-            tolerance_abs: 0.0,
-            outcome: run_smtlib2_query(&bv_q),
-        });
-        return;
-    }
-
     let w_sin = impl_wc.sin_args.len();
     let w_exp = impl_wc.exp_args.len();
     let w_log2 = impl_wc.log2_args.len();
     let w_exp2 = impl_wc.exp2_args.len();
+
+    let (_, worst_sin_x) = certs.sin.unwrap_or((0.0, 0.0));
+    let (_, worst_exp_x) = certs.exp.unwrap_or((0.0, 0.0));
+    let (_, worst_log2_x) = certs.log2.unwrap_or((0.0, 1.0));
+    let (_, worst_exp2_x) = certs.exp2_rel.unwrap_or((0.0, 0.5));
+
+    let ApproxEnvBounds {
+        env: aenv,
+        log2_smt: log2_smt_bounds,
+        exp2_smt: exp2_smt_bounds,
+        exp2_overflow,
+    } = compute_approx_env(table, extra_specs, &impl_wc, certs);
+
     for (idx, arg_low) in impl_wc.sin_args.iter().enumerate() {
-        let fold_q = build_quadrant_fold_safety_query(table, &cols, arg_low);
+        let arg_exact = materialize_exact_fma(arg_low);
+        let fold_q = build_quadrant_fold_safety_query(
+            table,
+            extra_specs,
+            &cols,
+            &impl_wc.lookups,
+            w_sin,
+            w_exp,
+            &log2_smt_bounds,
+            &exp2_smt_bounds,
+            &[],
+            &arg_exact,
+        );
         obligations.push(SmtObligationResult {
             name: format!("{label_prefix}_sin_arg_domain_{idx}"),
             tolerance_abs: 0.5,
@@ -2585,7 +2664,164 @@ fn verify_one_expr_obligations_ext(
         });
     }
 
+    if exp2_overflow && w_exp2 > 0 {
+        obligations.push(SmtObligationResult {
+            name: format!("{label_prefix}_exp2_overflow"),
+            tolerance_abs: 0.0,
+            outcome: SmtProofOutcome::SatCounterexample {
+                solver: "interval_certifier".to_string(),
+                model: "exp2 argument interval may overflow float32 range".to_string(),
+            },
+        });
+        return;
+    }
+
+    // Prove bit-exact index equivalence for every read-only `lookup` / `lookup_2d` site.
+    for (li, (s_lkp, i_lkp)) in spec_wc.lookups.iter().zip(impl_wc.lookups.iter()).enumerate() {
+        let ix_exact = materialize_exact_fma(&i_lkp.idx_x);
+        let ix_err = propagate_approx_error_interval_env(&ix_exact, table, extra_specs, &aenv).2;
+        let ox = if !ix_err.is_finite() || ix_err > 0.0 {
+            SmtProofOutcome::SatCounterexample {
+                solver: "interval_certifier".to_string(),
+                model: format!(
+                    "lookup index may diverge due to approximation error {ix_err:.3e}"
+                ),
+            }
+        } else {
+            let qx = build_integer_exact_equiv_query_ext(
+                table,
+                extra_specs,
+                &cols,
+                &impl_wc.lookups,
+                w_sin,
+                w_exp,
+                &log2_smt_bounds,
+                &exp2_smt_bounds,
+                &[],
+                &s_lkp.idx_x,
+                &ix_exact,
+            );
+            run_smtlib2_query(&qx)
+        };
+        obligations.push(SmtObligationResult {
+            name: format!("{label_prefix}_lookup_{li}_idx_equiv"),
+            tolerance_abs: 0.0,
+            outcome: ox,
+        });
+        if let (Some(ref sy), Some(ref iy)) = (&s_lkp.idx_y, &i_lkp.idx_y) {
+            let iy_exact = materialize_exact_fma(iy);
+            let iy_err =
+                propagate_approx_error_interval_env(&iy_exact, table, extra_specs, &aenv).2;
+            let oy = if !iy_err.is_finite() || iy_err > 0.0 {
+                SmtProofOutcome::SatCounterexample {
+                    solver: "interval_certifier".to_string(),
+                    model: format!(
+                        "lookup_2d y-index may diverge due to approximation error {iy_err:.3e}"
+                    ),
+                }
+            } else {
+                let qy = build_integer_exact_equiv_query_ext(
+                    table,
+                    extra_specs,
+                    &cols,
+                    &impl_wc.lookups,
+                    w_sin,
+                    w_exp,
+                    &log2_smt_bounds,
+                    &exp2_smt_bounds,
+                    &[],
+                    sy,
+                    &iy_exact,
+                );
+                run_smtlib2_query(&qy)
+            };
+            obligations.push(SmtObligationResult {
+                name: format!("{label_prefix}_lookup2d_{li}_idy_equiv"),
+                tolerance_abs: 0.0,
+                outcome: oy,
+            });
+        }
+    }
+
+    if expected_ty == IrType::Bool {
+        let impl_exact = materialize_exact_fma(&impl_low);
+        let disc_err =
+            propagate_approx_error_interval_env(&impl_exact, table, extra_specs, &aenv).2;
+        let outcome = if !disc_err.is_finite() || disc_err > 0.0 {
+            SmtProofOutcome::SatCounterexample {
+                solver: "interval_certifier".to_string(),
+                model: format!(
+                    "bool predicate may diverge due to approximation error {disc_err:.3e}"
+                ),
+            }
+        } else {
+            let b_q = build_bool_exact_equiv_query_ext(
+                table,
+                extra_specs,
+                &cols,
+                &impl_wc.lookups,
+                w_sin,
+                w_exp,
+                &log2_smt_bounds,
+                &exp2_smt_bounds,
+                &[],
+                &spec_low,
+                &impl_exact,
+            );
+            run_smtlib2_query(&b_q)
+        };
+        obligations.push(SmtObligationResult {
+            name: format!("{label_prefix}_bool_pred_exact_equiv"),
+            tolerance_abs: 0.0,
+            outcome,
+        });
+        return;
+    }
+
+    if matches!(expected_ty, IrType::I32 | IrType::U32) {
+        let impl_exact = materialize_exact_fma(&impl_low);
+        let disc_err =
+            propagate_approx_error_interval_env(&impl_exact, table, extra_specs, &aenv).2;
+        let outcome = if !disc_err.is_finite() || disc_err > 0.0 {
+            SmtProofOutcome::SatCounterexample {
+                solver: "interval_certifier".to_string(),
+                model: format!(
+                    "integer expression may diverge due to approximation error {disc_err:.3e}"
+                ),
+            }
+        } else {
+            let bv_q = build_integer_exact_equiv_query_ext(
+                table,
+                extra_specs,
+                &cols,
+                &impl_wc.lookups,
+                w_sin,
+                w_exp,
+                &log2_smt_bounds,
+                &exp2_smt_bounds,
+                &[],
+                &spec_low,
+                &impl_exact,
+            );
+            run_smtlib2_query(&bv_q)
+        };
+        obligations.push(SmtObligationResult {
+            name: format!("{label_prefix}_bv32_exact_equiv"),
+            tolerance_abs: 0.0,
+            outcome,
+        });
+        return;
+    }
+
+    let mut fma_witnesses = Vec::new();
+    collect_fma_witnesses(&impl_low, table, extra_specs, &aenv, &mut fma_witnesses);
+
     if w_sin == 0 && w_exp == 0 && w_log2 == 0 && w_exp2 == 0 && impl_wc.fma_witness_count == 0 {
+        let is_exact_bits = matches!(certs.policy, EquivalencePolicy::ExactBits);
+        let max_ulp_opt = match certs.policy {
+            EquivalencePolicy::MaxUlp { max_ulp, .. } => Some(max_ulp),
+            _ => None,
+        };
         let eq_q = build_shared_symbolic_lowering_query(
             table,
             extra_specs,
@@ -2600,6 +2836,8 @@ fn verify_one_expr_obligations_ext(
             &[],
             0.0,
             forbid_nan,
+            is_exact_bits,
+            max_ulp_opt,
         );
         obligations.push(SmtObligationResult {
             name: format!("{label_prefix}_exact_fp32_equiv"),
@@ -2609,51 +2847,25 @@ fn verify_one_expr_obligations_ext(
         return;
     }
 
-    let (cert_sin, worst_sin_x) = certs.sin.unwrap_or((0.0, 0.0));
-    let (cert_exp, worst_exp_x) = certs.exp.unwrap_or((0.0, 0.0));
-    let (cert_log2, worst_log2_x) = certs.log2.unwrap_or((0.0, 1.0));
-    let (cert_exp2_rel, worst_exp2_x) = certs.exp2_rel.unwrap_or((0.0, 0.5));
-
-    let mut aenv = ApproxEnv {
-        eps_sin: cert_sin as f64,
-        eps_exp: cert_exp as f64,
-        eps_log2: cert_log2 as f64,
-        eps_exp2_rel: cert_exp2_rel as f64,
-        log2_intervals: Vec::with_capacity(w_log2),
-        exp2_intervals: Vec::with_capacity(w_exp2),
-    };
-    let mut log2_smt_bounds = Vec::with_capacity(w_log2);
-    for arg_e in &impl_wc.log2_args {
-        let (alo, ahi, aerr) = propagate_approx_error_interval_env(arg_e, table, extra_specs, &aenv);
-        let lo_pos = alo.max(LOG2_MIN_NORM as f64);
-        let hi_pos = ahi.max(lo_pos);
-        let out_lo = lo_pos.log2().clamp(-126.5, 128.0);
-        let out_hi = hi_pos.log2().clamp(out_lo, 128.0);
-        let in_prop = if aerr > 0.0 {
-            aerr * 1.4426950408889634 / lo_pos.max(1.0e-12)
-        } else {
-            0.0
-        };
-        aenv.log2_intervals
-            .push((out_lo, out_hi, (cert_log2 as f64) + in_prop));
-        log2_smt_bounds.push((out_lo as f32, out_hi as f32));
-    }
-    let mut exp2_smt_bounds = Vec::with_capacity(w_exp2);
-    for arg_e in &impl_wc.exp2_args {
-        let (alo, ahi, aerr) = propagate_approx_error_interval_env(arg_e, table, extra_specs, &aenv);
-        let cl_lo = alo.clamp(-126.0, 88.0);
-        let cl_hi = ahi.clamp(cl_lo, 88.0);
-        let out_lo = cl_lo.exp2();
-        let out_hi = cl_hi.exp2();
-        let err = out_hi * ((cert_exp2_rel as f64) + aerr * std::f64::consts::LN_2);
-        aenv.exp2_intervals.push((out_lo, out_hi, err));
-        exp2_smt_bounds.push((out_lo as f32, out_hi as f32));
-    }
-
-    let (_, _, prop_err) =
+    let (out_lo, out_hi, prop_err) =
         propagate_approx_error_interval_env(&impl_low, table, extra_specs, &aenv);
+    let eff_tol_abs: f64 = match certs.policy {
+        EquivalencePolicy::MaxUlp { max_ulp, .. } => {
+            let plo = out_lo - prop_err;
+            let phi = out_hi + prop_err;
+            let min_abs = if plo > 0.0 {
+                plo
+            } else if phi < 0.0 {
+                -phi
+            } else {
+                0.0
+            };
+            (max_ulp as f64) * f32_ulp_size_at(min_abs)
+        }
+        _ => kernel_tol_abs as f64,
+    };
 
-    if prop_err > (kernel_tol_abs as f64) {
+    if exp2_overflow || !prop_err.is_finite() || prop_err > eff_tol_abs {
         let exact_s = (std::f64::consts::TAU * (worst_sin_x as f64)).sin() as f32;
         let poly_s = sched.sin_approx.eval_f32(worst_sin_x, sched.contract_fma);
         let exact_e = (-(worst_exp_x as f64)).exp() as f32;
@@ -2697,9 +2909,7 @@ fn verify_one_expr_obligations_ext(
         return;
     }
 
-    let mut fma_witnesses = Vec::new();
-    collect_fma_witnesses(&impl_low, table, extra_specs, &aenv, &mut fma_witnesses);
-    let rem_tol = ((kernel_tol_abs as f64) - prop_err).max(0.0) as f32;
+    let rem_tol = (eff_tol_abs - prop_err).max(0.0) as f32;
 
     let fma_q = build_shared_symbolic_lowering_query(
         table,
@@ -2715,6 +2925,8 @@ fn verify_one_expr_obligations_ext(
         &fma_witnesses,
         rem_tol,
         forbid_nan,
+        matches!(certs.policy, EquivalencePolicy::ExactBits),
+        None,
     );
     obligations.push(SmtObligationResult {
         name: format!("{label_prefix}_qf_bvfp_equiv"),
@@ -2779,6 +2991,7 @@ pub fn prove_kernel_schedule_smt(
         exp: exp_cert,
         log2: log2_cert,
         exp2_rel: exp2_rel_cert,
+        policy: kernel.equivalence,
     };
 
     let (kernel_tol, forbid_nan) = policy_abs_tol_and_nan(kernel.equivalence);
@@ -2902,12 +3115,23 @@ pub fn prove_kernel_schedule_smt(
             is_gpu_target,
             kernel_tol,
             forbid_nan,
+            certs,
         ) {
-            Ok((scan_q, scan_tol)) => {
+            Ok((scan_q, scan_tol, cex_fallback)) => {
+                let outcome = if let Some(reason) = cex_fallback {
+                    try_fast_bitwuzla_counterexample(&scan_q, 700).unwrap_or_else(|| {
+                        SmtProofOutcome::SatCounterexample {
+                            solver: "interval_certifier".to_string(),
+                            model: reason,
+                        }
+                    })
+                } else {
+                    run_smtlib2_query(&scan_q)
+                };
                 obligations.push(SmtObligationResult {
                     name: format!("{prefix_label}_parallel_circuit_equiv"),
                     tolerance_abs: scan_tol,
-                    outcome: run_smtlib2_query(&scan_q),
+                    outcome,
                 });
             }
             Err(detail) => {
@@ -3006,10 +3230,12 @@ pub fn prove_kernel_schedule_smt(
                 forbid_nan,
             );
             locals.insert(sv.name.clone(), ir_ty);
-            specs.insert(
-                sv.name.clone(),
-                mk_col_spec(&sv.name, sv.ty, 0, 65_535, -65_535.0, 65_535.0),
-            );
+            let full_state_spec = match sv.ty {
+                ScalarType::F32 => mk_col_spec(&sv.name, sv.ty, i32::MIN as i64, i32::MAX as i64, -f32::MAX, f32::MAX),
+                ScalarType::U32 => mk_col_spec(&sv.name, sv.ty, 0, u32::MAX as i64, 0.0, u32::MAX as f32),
+                _ => mk_col_spec(&sv.name, sv.ty, i32::MIN as i64, i32::MAX as i64, i32::MIN as f32, i32::MAX as f32),
+            };
+            specs.insert(sv.name.clone(), full_state_spec);
         }
 
         let mut pass_locals = locals.clone();
@@ -3029,9 +3255,90 @@ pub fn prove_kernel_schedule_smt(
             );
         }
 
+        let mr = st.max_radius.max(0) as i64;
+        let num_taps = match st.axis {
+            StencilAxis::X | StencilAxis::Y => (2 * mr + 1) as f64,
+            StencilAxis::XY => ((2 * mr + 1) * (2 * mr + 1)) as f64,
+        };
+        let mut zero_border_nb_specs: Vec<(String, ColumnSpec)> = Vec::new();
+        if st.border == StencilBorder::Zero {
+            let mut nb_cols = Vec::new();
+            for (_, le) in &st.step_lets {
+                expr_collect_nb_cols(le, &mut nb_cols);
+            }
+            for (_, ne) in &st.step_next {
+                expr_collect_nb_cols(ne, &mut nb_cols);
+            }
+            for c in nb_cols {
+                if let Some(cs) = table.find_column(&c) {
+                    let key = format!("__nb__{c}");
+                    zero_border_nb_specs.push((
+                        key.clone(),
+                        ColumnSpec {
+                            name: key,
+                            ty: cs.ty,
+                            range: cs.range.map(|(lo, hi)| (lo.min(0.0), hi.max(0.0))),
+                            int_range: cs.int_range.map(|(lo, hi)| (lo.min(0), hi.max(0))),
+                            domain: cs.domain.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        let mut tap_specs = pass_specs.clone();
+        for (k, v) in &zero_border_nb_specs {
+            tap_specs.insert(k.clone(), v.clone());
+        }
+        tap_specs.insert("dx".to_string(), mk_col_spec("dx", ScalarType::I32, -mr, mr, -(mr as f32), mr as f32));
+        tap_specs.insert("dy".to_string(), mk_col_spec("dy", ScalarType::I32, -mr, mr, -(mr as f32), mr as f32));
+        let mut tap_locals = pass_locals.clone();
+        tap_locals.insert("dx".to_string(), IrType::I32);
+        tap_locals.insert("dy".to_string(), IrType::I32);
+        let expr_interval_with_lets = |e: &Expr,
+                                       lets: &[(String, Expr)],
+                                       target_ty: IrType,
+                                       locs: &HashMap<String, IrType>,
+                                       allow_nb: bool,
+                                       sps: &HashMap<String, ColumnSpec>|
+         -> (f64, f64, f64) {
+            let wrapped = if lets.is_empty() {
+                e.clone()
+            } else {
+                Expr::Let(lets.to_vec(), Box::new(e.clone()))
+            };
+            let mut wc = SmtWitnessCollector::default();
+            if let Ok(low) = lower_typed_expr_with_witnesses_for_smt(
+                table,
+                &wrapped,
+                target_ty,
+                false,
+                0.0,
+                None,
+                locs,
+                allow_nb,
+                &mut wc,
+            ) {
+                let ApproxEnvBounds {
+                    env: env_eval,
+                    exp2_overflow: overflow,
+                    ..
+                } = compute_approx_env(table, sps, &wc, certs);
+                if overflow {
+                    return (f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+                }
+                let (lo, hi, err) =
+                    propagate_approx_error_interval_env(&low, table, sps, &env_eval);
+                if lo.is_finite() && hi.is_finite() && err.is_finite() {
+                    return (lo, hi, err);
+                }
+            }
+            (f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY)
+        };
+
+        let all_acc_names: Vec<String> = st.accs.iter().map(|a| a.name.clone()).collect();
         let mut acc_locals = pass_locals.clone();
         let mut acc_specs = pass_specs.clone();
-        for av in &st.accs {
+        for (av, (_an, ne)) in st.accs.iter().zip(st.step_next.iter()) {
             let ir_ty = IrType::from_scalar(av.ty).unwrap_or(IrType::F32);
             verify_one_expr_obligations_ext(
                 &mut obligations,
@@ -3049,18 +3356,68 @@ pub fn prove_kernel_schedule_smt(
                 kernel_tol,
                 forbid_nan,
             );
+            // Derive sound T-tap additive recurrence bounds; fall back to full finite sort domain on non-additive or overflow.
+            let add_term: Option<Expr> = match ne {
+                Expr::Add(a, b) if matches!(a.as_ref(), Expr::Col(c) if c == &av.name) => Some((**b).clone()),
+                Expr::Add(a, b) if matches!(b.as_ref(), Expr::Col(c) if c == &av.name) => Some((**a).clone()),
+                Expr::Fma(a, b, c) if matches!(c.as_ref(), Expr::Col(nm) if nm == &av.name) => {
+                    Some(Expr::Mul(a.clone(), b.clone()))
+                }
+                _ => None,
+            }
+            .filter(|t| {
+                let wrapped_t = if st.step_lets.is_empty() {
+                    t.clone()
+                } else {
+                    Expr::Let(st.step_lets.clone(), Box::new(t.clone()))
+                };
+                !expr_mentions_any_ident(&wrapped_t, &all_acc_names)
+            });
+            let derived_spec = if let Some(ref term) = add_term {
+                let (il, ih, ie) = expr_interval_with_lets(&av.init, &[], ir_ty, &pass_locals, false, &pass_specs);
+                let (tl, th, te) = expr_interval_with_lets(term, &st.step_lets, ir_ty, &tap_locals, true, &tap_specs);
+                let (ilo, ihi) = (il - ie, ih + ie);
+                let (tlo, thi) = (tl - te, th + te);
+                let fin_lo = ilo + num_taps * tlo.min(0.0);
+                let fin_hi = ihi + num_taps * thi.max(0.0);
+                match av.ty {
+                    ScalarType::F32 if fin_lo.is_finite() && fin_hi.is_finite() && fin_lo.abs().max(fin_hi.abs()) <= (f32::MAX as f64) * 0.99 => {
+                        let lo_f = (fin_lo * if fin_lo < 0.0 { 1.001 } else { 0.999 }) as f32;
+                        let hi_f = (fin_hi * if fin_hi > 0.0 { 1.001 } else { 0.999 }) as f32;
+                        mk_col_spec(&av.name, av.ty, i32::MIN as i64, i32::MAX as i64, lo_f, hi_f.max(lo_f))
+                    }
+                    ScalarType::I32 if fin_lo.is_finite() && fin_hi.is_finite() && fin_lo >= i32::MIN as f64 && fin_hi <= i32::MAX as f64 => {
+                        let lo_i = fin_lo.floor() as i64;
+                        let hi_i = fin_hi.ceil() as i64;
+                        mk_col_spec(&av.name, av.ty, lo_i, hi_i, lo_i as f32, hi_i as f32)
+                    }
+                    ScalarType::U32 if fin_lo.is_finite() && fin_hi.is_finite() && fin_lo >= 0.0 && fin_hi <= u32::MAX as f64 => {
+                        let lo_i = fin_lo.floor() as i64;
+                        let hi_i = fin_hi.ceil() as i64;
+                        mk_col_spec(&av.name, av.ty, lo_i, hi_i, lo_i as f32, hi_i as f32)
+                    }
+                    ScalarType::F32 => mk_col_spec(&av.name, av.ty, i32::MIN as i64, i32::MAX as i64, -f32::MAX, f32::MAX),
+                    ScalarType::U32 => mk_col_spec(&av.name, av.ty, 0, u32::MAX as i64, 0.0, u32::MAX as f32),
+                    _ => mk_col_spec(&av.name, av.ty, i32::MIN as i64, i32::MAX as i64, i32::MIN as f32, i32::MAX as f32),
+                }
+            } else {
+                match av.ty {
+                    ScalarType::F32 => mk_col_spec(&av.name, av.ty, i32::MIN as i64, i32::MAX as i64, -f32::MAX, f32::MAX),
+                    ScalarType::U32 => mk_col_spec(&av.name, av.ty, 0, u32::MAX as i64, 0.0, u32::MAX as f32),
+                    _ => mk_col_spec(&av.name, av.ty, i32::MIN as i64, i32::MAX as i64, i32::MIN as f32, i32::MAX as f32),
+                }
+            };
             acc_locals.insert(av.name.clone(), ir_ty);
-            acc_specs.insert(
-                av.name.clone(),
-                mk_col_spec(&av.name, av.ty, 0, 65_535, 0.0, 65_535.0),
-            );
+            acc_specs.insert(av.name.clone(), derived_spec);
         }
 
         // Convert sequential `step_lets` into nested `Expr::Let` around each `step_next` expression
         // so Bitwuzla verifies the complete coupled `(dx, dy, nb)` step transition DAG in one obligation!
         let mut step_locals = acc_locals.clone();
         let mut step_specs = acc_specs.clone();
-        let mr = st.max_radius.max(0) as i64;
+        for (k, v) in &zero_border_nb_specs {
+            step_specs.insert(k.clone(), v.clone());
+        }
         step_locals.insert("dx".to_string(), IrType::I32);
         step_locals.insert("dy".to_string(), IrType::I32);
         step_specs.insert(
@@ -3122,13 +3479,186 @@ pub fn prove_kernel_schedule_smt(
         } else {
             (locals, specs)
         };
-        // Avoid zero-divisor spuriously failing non-empty normalized weights (`ws >= 1.0` since center tap `dx=0, dy=0` has `exp_neg(0) == 1.0`!)
-        for av in &st.accs {
-            if av.ty == ScalarType::F32 && (av.name.contains("w") || av.name.contains("sum_w")) {
-                commit_specs.insert(
-                    av.name.clone(),
-                    mk_col_spec(&av.name, ScalarType::F32, 1, 65_535, 1.0, 65_535.0),
+        if st.passes == 1 {
+            fn is_nonneg(
+                e: &Expr,
+                table: &TableSpec,
+                step_lets: &[(String, Expr)],
+                step_specs: &HashMap<String, ColumnSpec>,
+            ) -> bool {
+                match e {
+                    Expr::LitF32(v) => v.is_finite() && *v >= 0.0,
+                    Expr::LitInt(v) => *v >= 0,
+                    Expr::ExpNeg(_) | Expr::Exp2(_) | Expr::Sqrt(_) | Expr::Abs(_) => true,
+                    Expr::ToF32(inner) => is_nonneg(inner, table, step_lets, step_specs),
+                    Expr::Col(nm) => {
+                        if let Some((idx, (_, le))) = step_lets
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, (k, _))| k == nm)
+                        {
+                            is_nonneg(le, table, &step_lets[..idx], step_specs)
+                        } else {
+                            lookup_symbol_spec(table, step_specs, nm).is_some_and(|c| {
+                                c.range.is_some_and(|(lo, hi)| lo >= 0.0 && hi.is_finite())
+                                    || c.int_range.is_some_and(|(lo, _)| lo >= 0)
+                            })
+                        }
+                    }
+                    Expr::Add(a, b) | Expr::Mul(a, b) => {
+                        is_nonneg(a, table, step_lets, step_specs)
+                            && is_nonneg(b, table, step_lets, step_specs)
+                    }
+                    _ => false,
+                }
+            }
+            let is_bounded_finite =
+                |e: &Expr, step_lets: &[(String, Expr)], step_specs: &HashMap<String, ColumnSpec>| {
+                    for cand_ty in [IrType::F32, IrType::I32, IrType::U32] {
+                        let (bl, bh, be) = expr_interval_with_lets(
+                            e,
+                            step_lets,
+                            cand_ty,
+                            &step_locals,
+                            true,
+                            step_specs,
+                        );
+                        let (blo, bhi) = (bl - be, bh + be);
+                        if blo.is_finite() && bhi.is_finite() {
+                            return blo.abs().max(bhi.abs()) <= (f32::MAX as f64) * 0.5;
+                        }
+                    }
+                    false
+                };
+            let is_zero_at_center =
+                |e: &Expr, step_lets: &[(String, Expr)], step_specs: &HashMap<String, ColumnSpec>| {
+                    type BfFn<'a> = dyn Fn(&Expr, &[(String, Expr)]) -> bool + 'a;
+                    fn go(e: &Expr, step_lets: &[(String, Expr)], is_bf: &BfFn<'_>) -> bool {
+                        match e {
+                            Expr::LitF32(v) => *v == 0.0,
+                            Expr::LitInt(0) => true,
+                            Expr::Col(nm) if nm == "dx" || nm == "dy" => true,
+                            Expr::Col(nm) => {
+                                if let Some((idx, (_, le))) = step_lets
+                                    .iter()
+                                    .enumerate()
+                                    .rev()
+                                    .find(|(_, (k, _))| k == nm)
+                                {
+                                    go(le, &step_lets[..idx], is_bf)
+                                } else {
+                                    false
+                                }
+                            }
+                            Expr::ToF32(inner) | Expr::Neg(inner) | Expr::Abs(inner) => {
+                                go(inner, step_lets, is_bf)
+                            }
+                            Expr::Add(a, b) | Expr::Sub(a, b) => {
+                                go(a, step_lets, is_bf) && go(b, step_lets, is_bf)
+                            }
+                            Expr::Mul(a, b) => {
+                                (go(a, step_lets, is_bf) && is_bf(b, step_lets))
+                                    || (go(b, step_lets, is_bf) && is_bf(a, step_lets))
+                            }
+                            _ => false,
+                        }
+                    }
+                    let bf = |ex: &Expr, ls: &[(String, Expr)]| is_bounded_finite(ex, ls, step_specs);
+                    go(e, step_lets, &bf)
+                };
+            type ZcFn<'a> =
+                dyn Fn(&Expr, &[(String, Expr)], &HashMap<String, ColumnSpec>) -> bool + 'a;
+            fn is_ge_one_at_center(
+                e: &Expr,
+                table: &TableSpec,
+                step_lets: &[(String, Expr)],
+                step_specs: &HashMap<String, ColumnSpec>,
+                is_zc: &ZcFn<'_>,
+            ) -> bool {
+                match e {
+                    Expr::LitF32(v) => v.is_finite() && *v >= 1.0,
+                    Expr::ExpNeg(arg) | Expr::Exp2(arg) => is_zc(arg, step_lets, step_specs),
+                    Expr::Col(nm) => {
+                        if let Some((idx, (_, le))) = step_lets
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, (k, _))| k == nm)
+                        {
+                            is_ge_one_at_center(le, table, &step_lets[..idx], step_specs, is_zc)
+                        } else {
+                            false
+                        }
+                    }
+                    Expr::Add(a, b) => {
+                        (is_ge_one_at_center(a, table, step_lets, step_specs, is_zc)
+                            && is_nonneg(b, table, step_lets, step_specs))
+                            || (is_nonneg(a, table, step_lets, step_specs)
+                                && is_ge_one_at_center(b, table, step_lets, step_specs, is_zc))
+                    }
+                    _ => false,
+                }
+            }
+            for (av, (_an, ne)) in st.accs.iter().zip(st.step_next.iter()) {
+                if av.ty != ScalarType::F32 {
+                    continue;
+                }
+                let term = match ne {
+                    Expr::Add(a, b) if matches!(a.as_ref(), Expr::Col(c) if c == &av.name) => {
+                        b.as_ref()
+                    }
+                    Expr::Add(a, b) if matches!(b.as_ref(), Expr::Col(c) if c == &av.name) => {
+                        a.as_ref()
+                    }
+                    _ => continue,
+                };
+                let (ilo, ihi, ierr) = expr_interval_with_lets(
+                    &av.init,
+                    &[],
+                    IrType::F32,
+                    &pass_locals,
+                    false,
+                    &pass_specs,
                 );
+                let (tlo, thi, terr) = expr_interval_with_lets(
+                    term,
+                    &st.step_lets,
+                    IrType::F32,
+                    &step_locals,
+                    true,
+                    &step_specs,
+                );
+                let init_nonneg = ilo >= 0.0
+                    && (ilo - ierr).is_finite()
+                    && (ihi + ierr).is_finite()
+                    && is_nonneg(&av.init, table, &[], &pass_specs);
+                let term_nonneg = tlo >= 0.0
+                    && (tlo - terr).is_finite()
+                    && (thi + terr).is_finite()
+                    && is_nonneg(term, table, &st.step_lets, &step_specs);
+                if init_nonneg
+                    && term_nonneg
+                    && (matches!(av.init, Expr::LitF32(v) if v.is_finite() && v >= 1.0)
+                        || is_ge_one_at_center(
+                            term,
+                            table,
+                            &st.step_lets,
+                            &step_specs,
+                            &is_zero_at_center,
+                        ))
+                {
+                    let upper_hi = commit_specs
+                        .get(&av.name)
+                        .and_then(|c| c.range)
+                        .map(|(_, hi)| hi)
+                        .unwrap_or(f32::MAX)
+                        .max(1.0);
+                    commit_specs.insert(
+                        av.name.clone(),
+                        mk_col_spec(&av.name, ScalarType::F32, 1, i32::MAX as i64, 1.0, upper_hi),
+                    );
+                }
             }
         }
         for (dst_col, ce) in &st.commits {
@@ -3439,8 +3969,8 @@ mod tests {
         emit_column_decls_ext(&mut q, &table, &extra, &cols);
         let mode = WitnessBindingMode::SharedSymbolic;
         let mut bm = HashMap::new();
-        emit_bitcast_witness_decls(&mut q, &x_expr, false, &mode, &mut bm);
-        emit_bitcast_witness_decls(&mut q, &roundtrip, true, &mode, &mut bm);
+        emit_bitcast_witness_decls(&mut q, &x_expr, false, &mode, &mut bm, &mut Vec::new());
+        emit_bitcast_witness_decls(&mut q, &roundtrip, true, &mode, &mut bm, &mut Vec::new());
         let s = lowered_to_smt_with_bcast(&x_expr, false, &mode, Some(&bm));
         let r = lowered_to_smt_with_bcast(&roundtrip, true, &mode, Some(&bm));
         q.push_str(&format!(
@@ -3456,12 +3986,567 @@ mod tests {
         let mut q2 = String::new();
         emit_column_decls_ext(&mut q2, &table, &extra, &[]);
         let mut bm2 = HashMap::new();
-        emit_bitcast_witness_decls(&mut q2, &nz_bits, true, &mode, &mut bm2);
+        emit_bitcast_witness_decls(&mut q2, &nz_bits, true, &mode, &mut bm2, &mut Vec::new());
         let nb = lowered_to_smt_with_bcast(&nz_bits, true, &mode, Some(&bm2));
         q2.push_str(&format!("(assert (not (= {nb} #x80000000)))\n(check-sat)\n"));
         assert!(matches!(
             run_smtlib2_query(&q2),
             SmtProofOutcome::UnsatProved { .. }
         ));
+    }
+
+    #[test]
+    fn rejects_non_certified_stencil_divisor_even_when_named_w() {
+        let src = r#"
+        (spec bad_stencil_div
+          (table Grid (key id u32) (capacity 64)
+            (grid img_w img_h)
+            (param img_w i32 8 (range 1 64))
+            (param img_h i32 8 (range 1 64))
+            (col src f32 (range 0.0 10.0))
+            (col out f32 (range 0.0 10.0)))
+          (kernel bad_norm (table Grid)
+            (equivalence (max_abs_err 1.0e-2) (forbid_nan_inf true))
+            (stencil_2d
+              (axis x)
+              (radius 1 1)
+              (border clamp)
+              (acc (ws f32 0.0))
+              (step (next (ws (+ ws (nb src)))))
+              (commit (update out (/ 1.0 ws))))))
+        "#;
+        let spec = parse_spec_sexp(src).expect("parse bad stencil spec");
+        let sch = mk_sched("bad_norm", false);
+        let rep = prove_kernel_schedule_smt(&spec.tables[0], &spec.kernels[0], &sch);
+        assert!(
+            !rep.all_proved,
+            "stencil acc named ws without certified >= 1.0 center tap must fail divide-by-zero proof"
+        );
+    }
+
+    #[test]
+    fn max_ulp_magnitude_nan_parity_and_exact_bits_signed_zero() {
+        let mk_tbl = |lo: f32, hi: f32| TableSpec {
+            name: "T".to_string(),
+            key_name: "id".to_string(),
+            key_type: "u32".to_string(),
+            capacity: 4,
+            grid_2d: None,
+            params: Vec::new(),
+            columns: vec![ColumnSpec {
+                name: "x".to_string(),
+                ty: ScalarType::F32,
+                range: Some((lo, hi)),
+                int_range: None,
+                domain: None,
+            }],
+        };
+        let empty_extra = HashMap::new();
+        let cols = ["x".to_string()];
+
+        // ExactBits rejects -0.0 vs +0.0
+        let exact_tbl = mk_tbl(-1.0, 1.0);
+        let q_exact = build_shared_symbolic_lowering_query(
+            &exact_tbl,
+            &empty_extra,
+            &cols,
+            &LoweredExpr::LitF32(0.0),
+            &LoweredExpr::LitF32(-0.0),
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &[],
+            0.0,
+            true,
+            true,
+            None,
+        );
+        assert!(
+            matches!(
+                run_smtlib2_query(&q_exact),
+                SmtProofOutcome::SatCounterexample { .. }
+            ),
+            "ExactBits must reject -0.0 vs +0.0"
+        );
+
+        // MaxUlp rejects large relative error at small magnitude (1.0e-4 vs 1.0e-4 + 1.0e-6)
+        let small_tbl = mk_tbl(1.0e-4, 2.0e-4);
+        let q_small = build_shared_symbolic_lowering_query(
+            &small_tbl,
+            &empty_extra,
+            &cols,
+            &LoweredExpr::Col("x".to_string(), IrType::F32),
+            &LoweredExpr::Add(
+                IrType::F32,
+                Box::new(LoweredExpr::Col("x".to_string(), IrType::F32)),
+                Box::new(LoweredExpr::LitF32(1.0e-6)),
+            ),
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &[],
+            0.0,
+            true,
+            false,
+            Some(4),
+        );
+        assert!(
+            matches!(
+                run_smtlib2_query(&q_small),
+                SmtProofOutcome::SatCounterexample { .. }
+            ),
+            "MaxUlp(4) must reject 1e-6 offset at 1e-4 magnitude"
+        );
+
+        // MaxUlp accepts 0.0625 offset at 1e6 magnitude (ULP at 1e6 is 0.0625)
+        let big_tbl = mk_tbl(1.0e6, 1.5e6);
+        let q_big = build_shared_symbolic_lowering_query(
+            &big_tbl,
+            &empty_extra,
+            &cols,
+            &LoweredExpr::Col("x".to_string(), IrType::F32),
+            &LoweredExpr::Add(
+                IrType::F32,
+                Box::new(LoweredExpr::Col("x".to_string(), IrType::F32)),
+                Box::new(LoweredExpr::LitF32(0.0625)),
+            ),
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &[],
+            0.0,
+            true,
+            false,
+            Some(4),
+        );
+        assert!(
+            matches!(
+                run_smtlib2_query(&q_big),
+                SmtProofOutcome::UnsatProved { .. }
+            ),
+            "MaxUlp(4) must accept 1-ULP offset at 1e6 magnitude"
+        );
+
+        // forbid_nan_inf: false rejects NaN vs finite 0.0
+        let nan_tbl = mk_tbl(-1.0, 1.0);
+        let q_nan = build_shared_symbolic_lowering_query(
+            &nan_tbl,
+            &empty_extra,
+            &cols,
+            &LoweredExpr::Div(
+                IrType::F32,
+                Box::new(LoweredExpr::LitF32(0.0)),
+                Box::new(LoweredExpr::LitF32(0.0)),
+            ),
+            &LoweredExpr::LitF32(0.0),
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &[],
+            1.0,
+            false,
+            false,
+            None,
+        );
+        assert!(
+            matches!(
+                run_smtlib2_query(&q_nan),
+                SmtProofOutcome::SatCounterexample { .. }
+            ),
+            "forbid_nan_inf: false must reject NaN vs finite value"
+        );
+    }
+
+    #[test]
+    fn stencil_5x5_and_scan_add_over_1e38_reject_overflow() {
+        let stencil_src = r#"
+        (spec stencil_overflow
+          (table Grid (key id u32) (capacity 64)
+            (grid img_w img_h)
+            (param img_w i32 8 (range 1 64))
+            (param img_h i32 8 (range 1 64))
+            (col src f32 (range 0.0 1.0e38))
+            (col out f32 (range 0.0 1.0e38)))
+          (kernel ovf5x5 (table Grid)
+            (equivalence (max_abs_err 1.0) (forbid_nan_inf true))
+            (stencil_2d
+              (axis x)
+              (radius 2 2)
+              (border clamp)
+              (acc (s f32 0.0))
+              (step (next (s (+ s (nb src)))))
+              (commit (update out s)))))
+        "#;
+        let sspec = parse_spec_sexp(stencil_src).expect("parse stencil overflow spec");
+        let ssch = mk_sched("ovf5x5", false);
+        let srep = prove_kernel_schedule_smt(&sspec.tables[0], &sspec.kernels[0], &ssch);
+        assert!(
+            !srep.all_proved,
+            "5x5 additive stencil over [0.0, 1.0e38] must reject FP32 overflow: {srep:?}"
+        );
+
+        let scan_src = r#"
+        (spec scan_overflow
+          (table T (key id u32) (capacity 64)
+            (col src f32 (range 0.0 1.0e38))
+            (col dst f32 (range 0.0 1.0e38)))
+          (kernel scan_ovf (table T)
+            (equivalence (max_abs_err 1.0) (forbid_nan_inf true))
+            (scan exclusive add dst src)))
+        "#;
+        let tspec = parse_spec_sexp(scan_src).expect("parse scan overflow spec");
+        let mut tsch = mk_sched("scan_ovf", false);
+        tsch.target = ExecutionTarget::Gpu {
+            triple: "spirv-unknown-vulkan1.3".to_string(),
+        };
+        let trep = prove_kernel_schedule_smt(&tspec.tables[0], &tspec.kernels[0], &tsch);
+        assert!(
+            !trep.all_proved,
+            "parallel f32 scan add over [0.0, 1.0e38] must reject overflow: {trep:?}"
+        );
+    }
+
+    #[test]
+    fn kernel_saturating_casts_bool_cast_and_abs_neg_zero_prove_in_smt() {
+        let src = r#"
+        (spec cast_abs_parity
+          (table T (key id u32) (capacity 16)
+            (col x f32 (range -10.0 10.0))
+            (col oi i32)
+            (col ou u32)
+            (col ob i32)
+            (col oa f32))
+          (kernel k_casts (table T)
+            (equivalence (exact_bits))
+            (update oi (to_i32 3000000000.0))
+            (update ou (to_u32 -1.0))
+            (update ob (to_i32 (> x 0.0)))
+            (update oa (abs -0.0))))
+        "#;
+        let spec = parse_spec_sexp(src).expect("parse cast/abs spec");
+        let sch = mk_sched("k_casts", false);
+        let rep = prove_kernel_schedule_smt(&spec.tables[0], &spec.kernels[0], &sch);
+        assert!(rep.all_proved, "cast/abs kernel should prove cleanly: {rep:?}");
+    }
+
+    #[test]
+    fn let_bound_sin_error_scan_capacity_overflow_and_spec_nan_reject() {
+        let let_sin_src = r#"
+        (spec let_sin_err
+          (table T (key id u32) (capacity 16)
+            (col x f32 (range -1.0 1.0))
+            (col out f32))
+          (kernel k_sin (table T)
+            (equivalence (max_abs_err 0.0001) (forbid_nan_inf true))
+            (update out (let ((s (sin_2pi x))) (* s 100000.0)))))
+        "#;
+        let lspec = parse_spec_sexp(let_sin_src).expect("parse let sin spec");
+        let lsch = mk_sched("k_sin", false);
+        let lrep = prove_kernel_schedule_smt(&lspec.tables[0], &lspec.kernels[0], &lsch);
+        assert!(
+            !lrep.all_proved,
+            "let-bound sin_2pi scaled by 100000 must fail max_abs_err 0.0001: {lrep:?}"
+        );
+
+        let scan_cap_src = r#"
+        (spec scan_cap_overflow
+          (table T (key id u32) (capacity 1024)
+            (col src f32 (range 0.0 1.0e36))
+            (col dst f32))
+          (kernel k_scan (table T)
+            (equivalence (max_abs_err 1.0) (forbid_nan_inf true))
+            (scan exclusive add dst src)))
+        "#;
+        let sspec = parse_spec_sexp(scan_cap_src).expect("parse scan cap overflow spec");
+        let mut ssch = mk_sched("k_scan", false);
+        ssch.target = ExecutionTarget::Gpu {
+            triple: "spirv-unknown-vulkan1.3".to_string(),
+        };
+        let srep = prove_kernel_schedule_smt(&sspec.tables[0], &sspec.kernels[0], &ssch);
+        assert!(
+            !srep.all_proved,
+            "parallel f32 scan over capacity 1024 and range 0..1e36 must reject overflow: {srep:?}"
+        );
+
+        let tbl = &lspec.tables[0];
+        let empty_extra = HashMap::new();
+        let q_cex = build_concrete_counterexample_query(
+            tbl,
+            &empty_extra,
+            &[],
+            &[],
+            &LoweredExpr::Div(
+                IrType::F32,
+                Box::new(LoweredExpr::LitF32(0.0)),
+                Box::new(LoweredExpr::LitF32(0.0)),
+            ),
+            &LoweredExpr::LitF32(0.0),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            1.0,
+            true,
+        );
+        assert!(
+            matches!(
+                run_smtlib2_query(&q_cex),
+                SmtProofOutcome::SatCounterexample { .. }
+            ),
+            "build_concrete_counterexample_query with forbid_nan_inf: true must reject spec_val=NaN vs finite 0.0"
+        );
+    }
+
+    #[test]
+    fn rejects_non_where_select_sentinel_and_nested_exp_neg_sin_and_proves_bool_col() {
+        let sel_src = r#"
+        (spec sel_sentinel
+          (table T (key id u32) (capacity 16)
+            (col x f32 (range 0.0 1.0))
+            (col sel i32 (range 0 1))
+            (col dst f32))
+          (kernel k_sel (table T)
+            (equivalence (max_abs_err 0.001) (forbid_nan_inf true))
+            (update dst (* (sin_2pi x) (if (= sel 1) 1.0 1.5e38)))))
+        "#;
+        let sel_spec = parse_spec_sexp(sel_src).expect("parse sel_sentinel");
+        let sel_rep = prove_kernel_schedule_smt(
+            &sel_spec.tables[0],
+            &sel_spec.kernels[0],
+            &mk_sched("k_sel", true),
+        );
+        assert!(
+            !sel_rep.all_proved,
+            "non-where Select with 1.5e38 else branch must NOT drop range/error: {sel_rep:?}"
+        );
+
+        let exp_src = r#"
+        (spec exp_sin_nested
+          (table T (key id u32) (capacity 16)
+            (col x f32 (range 0.0 1.0))
+            (col dst f32))
+          (kernel k_exp (table T)
+            (equivalence (max_abs_err 0.00001) (forbid_nan_inf true))
+            (update dst (exp_neg (* 100.0 (+ 0.5 (* 0.5 (sin_2pi x))))))))
+        "#;
+        let exp_spec = parse_spec_sexp(exp_src).expect("parse exp_sin_nested");
+        let exp_rep = prove_kernel_schedule_smt(
+            &exp_spec.tables[0],
+            &exp_spec.kernels[0],
+            &mk_sched("k_exp", true),
+        );
+        assert!(
+            !exp_rep.all_proved,
+            "exp_neg wrapping scaled sin_2pi must propagate nested error and fail 1e-5: {exp_rep:?}"
+        );
+
+        let bool_src = r#"
+        (spec bool_col_kernel
+          (table T (key id u32) (capacity 16)
+            (col flag bool))
+          (kernel k_bool (table T)
+            (equivalence (exact_bits true))
+            (update flag (not flag))))
+        "#;
+        let bool_spec = parse_spec_sexp(bool_src).expect("parse bool_col_kernel");
+        let bool_rep = prove_kernel_schedule_smt(
+            &bool_spec.tables[0],
+            &bool_spec.kernels[0],
+            &mk_sched("k_bool", false),
+        );
+        assert!(
+            bool_rep.all_proved,
+            "bool column kernel must declare Bool const and prove: {bool_rep:?}"
+        );
+    }
+
+    #[test]
+    fn round3_unconstrained_f32_spans_full_domain_and_scoped_bitcast_let_proves() {
+        // An unconstrained `f32` column must allow counterexamples outside [-1e3, 1e3].
+        let unc_src = r#"
+        (spec unc_f32_dom
+          (table T (key id u32) (capacity 8) (col x f32))
+          (kernel k_unc (table T)
+            (equivalence (exact_bits true))
+            (update x (* x 1.0))))
+        "#;
+        let unc_spec = parse_spec_sexp(unc_src).expect("parse unc_f32_dom");
+        let mut q = String::new();
+        emit_column_decls_ext(&mut q, &unc_spec.tables[0], &HashMap::new(), &["x".to_string()]);
+        q.push_str(&format!("(assert (fp.gt col_x {}))\n(check-sat)\n", fp_hex(1.0e6)));
+        assert!(
+            matches!(run_smtlib2_query(&q), SmtProofOutcome::SatCounterexample { .. }),
+            "unconstrained f32 column must not be artificially capped at 1e3:\n{q}"
+        );
+
+        // BitcastI32FromF32 inside a Let that shadows a column name must bind col_x inside the assert.
+        let inner_x = LoweredExpr::Col("x".to_string(), IrType::F32);
+        let let_expr = LoweredExpr::Let(
+            vec![("x".to_string(), IrType::F32, LoweredExpr::LitF32(-0.0))],
+            Box::new(LoweredExpr::BitcastI32FromF32(Box::new(inner_x))),
+        );
+        let mut q2 = String::new();
+        emit_column_decls_ext(&mut q2, &unc_spec.tables[0], &HashMap::new(), &["x".to_string()]);
+        let mode = WitnessBindingMode::SharedSymbolic;
+        let mut bm = HashMap::new();
+        emit_bitcast_witness_decls(&mut q2, &let_expr, true, &mode, &mut bm, &mut Vec::new());
+        let smt_e = lowered_to_smt_with_bcast(&let_expr, true, &mode, Some(&bm));
+        q2.push_str(&format!("(assert (not (= {smt_e} #x80000000)))\n(check-sat)\n"));
+        assert!(
+            matches!(run_smtlib2_query(&q2), SmtProofOutcome::UnsatProved { .. }),
+            "scoped BitcastI32FromF32 inside column-shadowing Let must prove -0.0 -> 0x80000000:\n{q2}"
+        );
+    }
+
+    #[test]
+    fn round4_cast_fma_exp2_scan_overflow_and_stencil_zero_div_rejected() {
+        // 1. ToU32(i32) bit-reinterpretation under FMA + ExactBits must NOT prove via continuous interval.
+        let cast_src = r#"
+        (spec cast_fma_r4
+          (table T (key id u32) (capacity 4)
+            (col xi i32 (range -10 10))
+            (col y f32 (range 1.0 2.0))
+            (col out f32))
+          (kernel k (table T)
+            (equivalence (exact_bits true))
+            (update out (+ (* (to_f32 (to_u32 xi)) 1.0000001) y))))
+        "#;
+        let cast_spec = parse_spec_sexp(cast_src).expect("parse cast_fma_r4");
+        let mut fma_sched = mk_sched("k", false);
+        fma_sched.contract_fma = true;
+        let cast_rep = prove_kernel_schedule_smt(&cast_spec.tables[0], &cast_spec.kernels[0], &fma_sched);
+        assert!(
+            !cast_rep.all_proved,
+            "FMA contraction on ToF32(ToU32(-1)) must NOT be falsely proved: {cast_rep:?}"
+        );
+
+        // 2. Scan with (exp2 x_big) overflowing f32 must be rejected, not capped at 1e6.
+        let exp_src = r#"
+        (spec exp2_scan_r4
+          (table T (key id u32) (capacity 8)
+            (col x_big f32 (range 0.0 100.0))
+            (col out f32))
+          (kernel k (table T)
+            (equivalence (max_abs_err 1.0e-2) (forbid_nan_inf true))
+            (scan inclusive add out (exp2 x_big))))
+        "#;
+        let exp_spec = parse_spec_sexp(exp_src).expect("parse exp2_scan_r4");
+        let exp_rep = prove_kernel_schedule_smt(
+            &exp_spec.tables[0],
+            &exp_spec.kernels[0],
+            &mk_sched("k", true),
+        );
+        assert!(
+            !exp_rep.all_proved,
+            "GPU scan over exp2(100) must reject overflow rather than cap at 1e6: {exp_rep:?}"
+        );
+
+        // 3. Stencil with divisor ws that can be 0.0 at center must be rejected.
+        let st_src = r#"
+        (spec stencil_zero_div_r4
+          (table G (key id u32) (capacity 16)
+            (grid w h)
+            (param w i32 4 (range 1 64))
+            (param h i32 4 (range 1 64))
+            (col src f32 (range 0.0 10.0))
+            (col out f32))
+          (kernel k (table G)
+            (equivalence (max_abs_err 1.0e-2) (forbid_nan_inf true))
+            (stencil_2d
+              (axis x)
+              (radius 1 1)
+              (border clamp)
+              (acc (ws f32 0.0) (acc f32 0.0))
+              (step
+                (let d 0.0)
+                (let d 2.0)
+                (let w (if (== dx 0) 0.0 d))
+                (next (ws (+ ws w)) (acc (+ acc (* w (nb src))))))
+              (commit (update out (/ acc ws))))))
+        "#;
+        let st_spec = parse_spec_sexp(st_src).expect("parse stencil_zero_div_r4");
+        let st_rep = prove_kernel_schedule_smt(
+            &st_spec.tables[0],
+            &st_spec.kernels[0],
+            &mk_sched("k", false),
+        );
+        assert!(
+            !st_rep.all_proved,
+            "stencil_2d dividing by ws that may be 0.0 must be rejected: {st_rep:?}"
+        );
+    }
+
+    #[test]
+    fn round5_gpu_scan_reassoc_soundness_and_narrow_excl_min_scan_proved() {
+        // 1. Failing GPU f32 add scan must NOT return UnsatProved via 3-term query fallback.
+        let bad_scan_src = r#"
+        (spec gpu_scan_reassoc_unsound
+          (table T (key id u32) (capacity 1024)
+            (col x f32 (range 0.0 100.0))
+            (col dst f32))
+          (kernel k (table T)
+            (equivalence (max_abs_err 0.00002) (forbid_nan_inf true))
+            (scan inclusive add dst x)))
+        "#;
+        let bad_spec = parse_spec_sexp(bad_scan_src).expect("parse gpu_scan_reassoc_unsound");
+        let bad_rep = prove_kernel_schedule_smt(
+            &bad_spec.tables[0],
+            &bad_spec.kernels[0],
+            &mk_sched("k", true),
+        );
+        assert!(
+            !bad_rep.all_proved,
+            "failing GPU f32 add scan must be rejected, not falsely UnsatProved: {bad_rep:?}"
+        );
+
+        // 2. Valid narrow u8 exclusive min scan must prove on both CPU and GPU schedules.
+        let narrow_src = r#"
+        (spec narrow_excl_min_scan
+          (table T (key id u32) (capacity 8)
+            (col a u8)
+            (col dst u8))
+          (kernel k (table T)
+            (equivalence (exact_bits true))
+            (scan exclusive min dst a)))
+        "#;
+        let n_spec = parse_spec_sexp(narrow_src).expect("parse narrow_excl_min_scan");
+        for is_gpu in [false, true] {
+            let rep = prove_kernel_schedule_smt(
+                &n_spec.tables[0],
+                &n_spec.kernels[0],
+                &mk_sched("k", is_gpu),
+            );
+            assert!(
+                rep.all_proved,
+                "narrow u8 exclusive min scan (gpu={is_gpu}) must prove: {rep:?}"
+            );
+        }
+
+        // 3. examples/box_layout/flex_layout.spec.sexp must still prove on GPU.
+        let flex_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/box_layout/flex_layout.spec.sexp");
+        let flex_spec = erminea_spec::parse_spec_sexp_from_path(&flex_path)
+            .expect("parse flex_layout.spec.sexp");
+        let flex_rep = prove_kernel_schedule_smt(
+            &flex_spec.tables[0],
+            &flex_spec.kernels[0],
+            &mk_sched(&flex_spec.kernels[0].name, true),
+        );
+        assert!(
+            flex_rep.all_proved,
+            "flex_layout.spec.sexp must continue to prove on GPU: {flex_rep:?}"
+        );
     }
 }

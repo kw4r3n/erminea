@@ -27,7 +27,7 @@ pub(super) fn emit_gpu_vgpr_tiled_sram_reduce_plan(
     let meta_len = 1 + params.len();
     let k_red = lowered_reduces.len();
     let out_stride = k_red.max(1);
-    let out_elems = tile_steps * out_stride * num_wgs;
+    let out_elems = tile_steps.saturating_mul(out_stride).saturating_mul(num_wgs);
     let col_dim = if dynamic_capacity { "?".to_string() } else { cap.to_string() };
     let out_dim = if dynamic_capacity { "?".to_string() } else { out_elems.to_string() };
     let wg_stride = wg_size + 1;
@@ -51,7 +51,7 @@ pub(super) fn emit_gpu_vgpr_tiled_sram_reduce_plan(
     let _ = writeln!(out, "    gpu.func @{entry_sym}(");
 
     for (b_idx, col) in hot_cols.iter().enumerate() {
-        let elem = col.ir_ty.mlir_scalar();
+        let elem = col.ir_ty.mlir_storage_scalar();
         let _ = writeln!(
             out,
             "      %col_{}: memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>> {{spirv.interface_var_abi = #spirv.interface_var_abi<(0, {b_idx})>}},",
@@ -111,6 +111,7 @@ pub(super) fn emit_gpu_vgpr_tiled_sram_reduce_plan(
         "      %zero_f = arith.constant 0.000000000e+00 : f32"
     );
     let _ = writeln!(out, "      %zero_i = arith.constant 0 : i32");
+    let _ = writeln!(out, "      %false_i1 = arith.constant false");
     if k_red <= 1 {
         let _ = writeln!(
             out,
@@ -154,13 +155,19 @@ pub(super) fn emit_gpu_vgpr_tiled_sram_reduce_plan(
     let mut ld_names = Vec::with_capacity(k_cols);
     for (i, col) in hot_cols.iter().enumerate() {
         let r = format!("%ld_{i}");
-        let elem = col.ir_ty.mlir_scalar();
+        let elem = col.ir_ty.mlir_storage_scalar();
         let _ = writeln!(
             out,
             "        {r} = memref.load %col_{}[%idx] : memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>>",
             col.name
         );
-        ld_names.push(r);
+        if col.ir_ty == IrType::Bool {
+            let b = format!("%ld_b_{i}");
+            let _ = writeln!(out, "        {b} = arith.cmpi ne, {r}, %zero_i : i32");
+            ld_names.push(b);
+        } else {
+            ld_names.push(r);
+        }
     }
     let _ = writeln!(
         out,
@@ -170,12 +177,10 @@ pub(super) fn emit_gpu_vgpr_tiled_sram_reduce_plan(
     let _ = writeln!(out, "      }} else {{");
     let zero_defaults: Vec<&str> = hot_cols
         .iter()
-        .map(|c| {
-            if c.ir_ty == IrType::F32 {
-                "%zero_f"
-            } else {
-                "%zero_i"
-            }
+        .map(|c| match c.ir_ty {
+            IrType::F32 => "%zero_f",
+            IrType::Bool => "%false_i1",
+            IrType::I32 | IrType::U32 => "%zero_i",
         })
         .collect();
     let _ = writeln!(
@@ -482,10 +487,17 @@ pub(super) fn emit_gpu_vgpr_tiled_sram_reduce_plan(
             } else {
                 format!("%final_v#{j}")
             };
-            let elem = col.ir_ty.mlir_scalar();
+            let elem = col.ir_ty.mlir_storage_scalar();
+            let sreg = if col.ir_ty == IrType::Bool {
+                let ext = format!("%final_ext_{}", col.name);
+                let _ = writeln!(out, "        {ext} = arith.extui {final_reg} : i1 to i32");
+                ext
+            } else {
+                final_reg
+            };
             let _ = writeln!(
                 out,
-                "        memref.store {final_reg}, %col_{}[%idx] : memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>>",
+                "        memref.store {sreg}, %col_{}[%idx] : memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>>",
                 col.name
             );
         }
@@ -610,7 +622,7 @@ pub(super) fn emit_gpu_cooperative_scan_compact_plan(
     let out_dim = if dynamic_capacity {
         "?".to_string()
     } else {
-        (tile_steps * out_stride).to_string()
+        (tile_steps.saturating_mul(out_stride)).to_string()
     };
     let wg_stride = wg_size + 1;
     let sram_elems = 2 * wg_stride;
@@ -635,7 +647,7 @@ pub(super) fn emit_gpu_cooperative_scan_compact_plan(
     let _ = writeln!(out, "    gpu.func @{entry_sym}(");
 
     for (b_idx, col) in hot_cols.iter().enumerate() {
-        let elem = col.ir_ty.mlir_scalar();
+        let elem = col.ir_ty.mlir_storage_scalar();
         let _ = writeln!(
             out,
             "      %col_{}: memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>> {{spirv.interface_var_abi = #spirv.interface_var_abi<(0, {b_idx})>}},",
@@ -715,6 +727,7 @@ pub(super) fn emit_gpu_cooperative_scan_compact_plan(
     let _ = writeln!(out, "      %c_cap_i32 = arith.index_cast %c_cap : index to i32");
     let _ = writeln!(out, "      %zero_f32 = arith.constant 0.000000000e+00 : f32");
     let _ = writeln!(out, "      %c0_i32 = arith.constant 0 : i32");
+    let _ = writeln!(out, "      %false_i1 = arith.constant false");
     let mut scalar_param_env: HashMap<String, String> = HashMap::new();
     emit_gpu_params_prolog(&mut out, "      ", params, dynamic_capacity, meta_len, &mut scalar_param_env);
     let _ = writeln!(out, "      %c1_i32 = arith.constant 1 : i32");
@@ -743,6 +756,7 @@ pub(super) fn emit_gpu_cooperative_scan_compact_plan(
             &format!("%scan_ident_{si}"),
             sc.op,
             sc.dst_ty,
+            sc.decl_ty,
         );
     }
     let _ = writeln!(out, "      %tx_gt0 = arith.cmpi ugt, %tx, %c0 : index");
@@ -789,28 +803,44 @@ pub(super) fn emit_gpu_cooperative_scan_compact_plan(
     );
 
     let mut env: HashMap<String, String> = scalar_param_env;
+    let rhs_read_cols = collect_kernel_rhs_read_cols(
+        lowered_reduces,
+        lowered_updates,
+        lowered_scans,
+        lowered_compacts,
+    );
     for col in hot_cols {
         let is_pure_compact_dst = lowered_compacts.iter().any(|c| c.dst_col == col.name)
             && !lowered_updates.iter().any(|(u, _)| u == &col.name);
-        if is_pure_compact_dst {
+        if is_pure_compact_dst && !rhs_read_cols.contains(&col.name) {
             continue;
         }
-        let elem = col.ir_ty.mlir_scalar();
-        let z = if col.ir_ty == IrType::F32 {
-            "%zero_f32"
-        } else {
-            "%c0_i32"
+        let st_elem = col.ir_ty.mlir_storage_scalar();
+        let val_elem = col.ir_ty.mlir_scalar();
+        let z = match col.ir_ty {
+            IrType::F32 => "%zero_f32",
+            IrType::Bool => "%false_i1",
+            IrType::I32 | IrType::U32 => "%c0_i32",
         };
         let reg = format!("%cur_{}", col.name);
-        let _ = writeln!(out, "          {reg} = scf.if %in_bounds -> ({elem}) {{");
+        let _ = writeln!(out, "          {reg} = scf.if %in_bounds -> ({val_elem}) {{");
         let _ = writeln!(
             out,
-            "            %ld_{} = memref.load %col_{}[%idx] : memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>>",
+            "            %ld_{} = memref.load %col_{}[%idx] : memref<{col_dim}x{st_elem}, #spirv.storage_class<StorageBuffer>>",
             col.name, col.name
         );
-        let _ = writeln!(out, "            scf.yield %ld_{} : {elem}", col.name);
+        if col.ir_ty == IrType::Bool {
+            let _ = writeln!(
+                out,
+                "            %ldb_{} = arith.cmpi ne, %ld_{}, %c0_i32 : i32",
+                col.name, col.name
+            );
+            let _ = writeln!(out, "            scf.yield %ldb_{} : {val_elem}", col.name);
+        } else {
+            let _ = writeln!(out, "            scf.yield %ld_{} : {val_elem}", col.name);
+        }
         let _ = writeln!(out, "          }} else {{");
-        let _ = writeln!(out, "            scf.yield {z} : {elem}");
+        let _ = writeln!(out, "            scf.yield {z} : {val_elem}");
         let _ = writeln!(out, "          }}");
         env.insert(col.name.clone(), reg);
     }
@@ -849,10 +879,17 @@ pub(super) fn emit_gpu_cooperative_scan_compact_plan(
     if !next_u_regs.is_empty() {
         let _ = writeln!(out, "          scf.if %in_bounds {{");
         for (u_col, uty, u_reg) in &next_u_regs {
-            let elem = uty.mlir_scalar();
+            let elem = uty.mlir_storage_scalar();
+            let sreg = if *uty == IrType::Bool {
+                let ext = format!("%uext_{u_col}");
+                let _ = writeln!(out, "            {ext} = arith.extui {u_reg} : i1 to i32");
+                ext
+            } else {
+                u_reg.clone()
+            };
             let _ = writeln!(
                 out,
-                "            memref.store {u_reg}, %col_{u_col}[%idx] : memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>>"
+                "            memref.store {sreg}, %col_{u_col}[%idx] : memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>>"
             );
         }
         let _ = writeln!(out, "          }}");
@@ -1035,9 +1072,16 @@ pub(super) fn emit_gpu_cooperative_scan_compact_plan(
             &gcmp,
         );
         let _ = writeln!(out, "          scf.if %in_bounds {{");
+        let gout_w = emit_mlir_narrow_wrap(
+            &mut out,
+            "            ",
+            &gout,
+            sc.decl_ty,
+            &format!("sc{si}_w"),
+        );
         let _ = writeln!(
             out,
-            "            memref.store {gout}, %col_{}[%idx] : memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>>",
+            "            memref.store {gout_w}, %col_{}[%idx] : memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>>",
             sc.dst_col
         );
         let _ = writeln!(out, "          }}");
@@ -1295,7 +1339,7 @@ pub(super) fn emit_gpu_spirv_plan(
     let _ = writeln!(out, "    gpu.func @{entry_sym}(");
 
     for (b_idx, col) in hot_cols.iter().enumerate() {
-        let elem = col.ir_ty.mlir_scalar();
+        let elem = col.ir_ty.mlir_storage_scalar();
         let _ = writeln!(
             out,
             "      %col_{}: memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>> {{spirv.interface_var_abi = #spirv.interface_var_abi<(0, {b_idx})>}},",
@@ -1326,7 +1370,7 @@ pub(super) fn emit_gpu_spirv_plan(
 
     if eff_stage_shared {
         for col in hot_cols {
-            let elem = col.ir_ty.mlir_scalar();
+            let elem = col.ir_ty.mlir_storage_scalar();
             let _ = writeln!(
                 out,
                 "      %wg_{} = memref.alloc() : memref<{wg_size}x{elem}, #spirv.storage_class<Workgroup>>",
@@ -1360,7 +1404,7 @@ pub(super) fn emit_gpu_spirv_plan(
     if eff_stage_shared {
         let _ = writeln!(out, "      scf.if %in_bounds {{");
         for col in hot_cols {
-            let elem = col.ir_ty.mlir_scalar();
+            let elem = col.ir_ty.mlir_storage_scalar();
             let _ = writeln!(
                 out,
                 "        %ld_{} = memref.load %col_{}[%idx] : memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>>",
@@ -1382,17 +1426,39 @@ pub(super) fn emit_gpu_spirv_plan(
     let mut env: HashMap<String, String> = scalar_param_env;
     for col in hot_cols {
         let reg = format!("%val_{}", col.name);
-        let elem = col.ir_ty.mlir_scalar();
+        let st_elem = col.ir_ty.mlir_storage_scalar();
         if eff_stage_shared {
+            if col.ir_ty == IrType::Bool {
+                let raw = format!("%val_raw_{}", col.name);
+                let z = format!("%val_z_{}", col.name);
+                let _ = writeln!(
+                    out,
+                    "          {raw} = memref.load %wg_{}[%tx] : memref<{wg_size}x{st_elem}, #spirv.storage_class<Workgroup>>",
+                    col.name
+                );
+                let _ = writeln!(out, "          {z} = arith.constant 0 : i32");
+                let _ = writeln!(out, "          {reg} = arith.cmpi ne, {raw}, {z} : i32");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "          {reg} = memref.load %wg_{}[%tx] : memref<{wg_size}x{st_elem}, #spirv.storage_class<Workgroup>>",
+                    col.name
+                );
+            }
+        } else if col.ir_ty == IrType::Bool {
+            let raw = format!("%val_raw_{}", col.name);
+            let z = format!("%val_z_{}", col.name);
             let _ = writeln!(
                 out,
-                "          {reg} = memref.load %wg_{}[%tx] : memref<{wg_size}x{elem}, #spirv.storage_class<Workgroup>>",
+                "          {raw} = memref.load %col_{}[%idx] : memref<{col_dim}x{st_elem}, #spirv.storage_class<StorageBuffer>>",
                 col.name
             );
+            let _ = writeln!(out, "          {z} = arith.constant 0 : i32");
+            let _ = writeln!(out, "          {reg} = arith.cmpi ne, {raw}, {z} : i32");
         } else {
             let _ = writeln!(
                 out,
-                "          {reg} = memref.load %col_{}[%idx] : memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>>",
+                "          {reg} = memref.load %col_{}[%idx] : memref<{col_dim}x{st_elem}, #spirv.storage_class<StorageBuffer>>",
                 col.name
             );
         }
@@ -1461,16 +1527,23 @@ pub(super) fn emit_gpu_spirv_plan(
     out.push_str(&emitter.buf);
 
     for (u_col, uty, r) in &next_regs {
-        let elem = uty.mlir_scalar();
+        let elem = uty.mlir_storage_scalar();
+        let sreg = if *uty == IrType::Bool {
+            let ext = format!("%ext_{u_col}");
+            let _ = writeln!(out, "          {ext} = arith.extui {r} : i1 to i32");
+            ext
+        } else {
+            r.clone()
+        };
         if eff_stage_shared {
             let _ = writeln!(
                 out,
-                "          memref.store {r}, %wg_{u_col}[%tx] : memref<{wg_size}x{elem}, #spirv.storage_class<Workgroup>>"
+                "          memref.store {sreg}, %wg_{u_col}[%tx] : memref<{wg_size}x{elem}, #spirv.storage_class<Workgroup>>"
             );
         } else {
             let _ = writeln!(
                 out,
-                "          memref.store {r}, %col_{u_col}[%idx] : memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>>"
+                "          memref.store {sreg}, %col_{u_col}[%idx] : memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>>"
             );
         }
     }
@@ -1484,7 +1557,7 @@ pub(super) fn emit_gpu_spirv_plan(
     if eff_stage_shared {
         let _ = writeln!(out, "      scf.if %in_bounds {{");
         for col in hot_cols.iter().filter(|c| c.mutated) {
-            let elem = col.ir_ty.mlir_scalar();
+            let elem = col.ir_ty.mlir_storage_scalar();
             let _ = writeln!(
                 out,
                 "        %wb_{} = memref.load %wg_{}[%tx] : memref<{wg_size}x{elem}, #spirv.storage_class<Workgroup>>",
@@ -1498,7 +1571,7 @@ pub(super) fn emit_gpu_spirv_plan(
         }
         let _ = writeln!(out, "      }}");
         for col in hot_cols {
-            let elem = col.ir_ty.mlir_scalar();
+            let elem = col.ir_ty.mlir_storage_scalar();
             let _ = writeln!(
                 out,
                 "      memref.dealloc %wg_{} : memref<{wg_size}x{elem}, #spirv.storage_class<Workgroup>>",

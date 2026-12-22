@@ -13,6 +13,9 @@
 //! 6. Unsigned subtraction non-underflow (`lhs >= rhs`), division/modulo non-zero, and shift `< width`
 //! 7. Compositional callee `requires`, loop `max_iters` & `(invariant ...)`, exhaustive return, and `(ensures ...)`.
 
+mod probe;
+pub(crate) use probe::build_proc_probe_vc;
+
 use crate::host_proto_smt::HostObligationResult;
 use crate::{check_smtlib2_satisfiable, run_smtlib2_query, SmtProofOutcome};
 use erminea_spec::ast::ColDomain;
@@ -20,7 +23,7 @@ use erminea_spec::host_proc::{
     CallAssignKind, HostProcDef, ProcBinOp, ProcCallArg, ProcExpr, ProcLogicOp, ProcParamTy,
     ProcRelOp, ProcRetTy, ProcStmt, ProcValTy,
 };
-use erminea_spec::host_proto::{HostFieldTy, HostScalarTy, HostSpecModule};
+use erminea_spec::host_proto::{HostFieldTy, HostScalarTy, HostSpecModule, HostTableDef};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -127,53 +130,55 @@ fn smt_domain_pred(val_s: &str, ty: HostScalarTy, domain: &ColDomain) -> Option<
 }
 
 #[derive(Clone)]
-struct SymState {
-    pc: String,
-    vars: BTreeMap<String, (String, HostScalarTy)>,
+pub(super) struct SymState {
+    pub(super) pc: String,
+    pub(super) vars: BTreeMap<String, (String, HostScalarTy)>,
     outs: BTreeMap<String, (String, HostScalarTy, String)>, // name -> (val_sym, ty, init_bool_sym)
     cols: BTreeMap<String, (String, HostScalarTy)>,
-    trusted_fk_arrs: BTreeSet<String>,
-    trusted_domain_arrs: BTreeSet<String>,
-    trusted_finite_f32_arrs: BTreeSet<String>,
     fks: BTreeMap<(String, String), (String, HostScalarTy)>,
     slices: BTreeMap<String, (String, HostScalarTy)>,
 }
 
-struct VcBuilder<'a> {
-    spec: &'a HostSpecModule,
-    proc_def: &'a HostProcDef,
-    decls: String,
-    seq: usize,
-    uses_fp: bool,
+pub(super) struct VcBuilder<'a> {
+    pub(super) spec: &'a HostSpecModule,
+    pub(super) proc_def: &'a HostProcDef,
+    pub(super) decls: String,
+    pub(super) seq: usize,
+    pub(super) uses_fp: bool,
     obligations: Vec<(String, String)>,
-    probe_return_paths: Option<Vec<(String, String)>>,
+    pub(super) probe_return_paths: Option<Vec<(String, String)>>,
+    arr_bases: BTreeMap<String, BTreeSet<String>>,
+    trusted_fk_bases: BTreeSet<String>,
+    trusted_domain_bases: BTreeSet<String>,
 }
 
 impl<'a> VcBuilder<'a> {
+    fn target_table(&self) -> &'a HostTableDef {
+        self.spec
+            .single_owner
+            .as_ref()
+            .and_then(|so| self.spec.find_table(&so.target_table))
+            .unwrap_or(&self.spec.table)
+    }
+
     fn fresh_id(&mut self, prefix: &str) -> String {
         self.seq += 1;
         format!("_{prefix}_{}", self.seq)
     }
 
-    fn bind_def(&mut self, prefix: &str, sort: &str, expr: &str) -> String {
+    pub(super) fn bind_def(&mut self, prefix: &str, sort: &str, expr: &str) -> String {
         let nm = self.fresh_id(prefix);
         let _ = writeln!(self.decls, "(define-fun {nm} () {sort} {expr})");
         nm
     }
 
-    fn declare_sym_scalar(&mut self, prefix: &str, ty: HostScalarTy) -> String {
+    pub(super) fn declare_sym_scalar(&mut self, prefix: &str, ty: HostScalarTy) -> String {
         if ty == HostScalarTy::F32 {
             self.uses_fp = true;
         }
         let nm = self.fresh_id(prefix);
         let sort = smt_sort(ty);
         let _ = writeln!(self.decls, "(declare-const {nm} {sort})");
-        if ty == HostScalarTy::F32 {
-            let _ = writeln!(
-                self.decls,
-                "(assert (and (not (fp.isNaN {nm})) (not (fp.isInfinite {nm}))))"
-            );
-        }
         nm
     }
 
@@ -220,7 +225,100 @@ impl<'a> VcBuilder<'a> {
             .expect("validated callee must exist in single_owner.procs")
     }
 
-    fn eval_expr(&mut self, expr: &ProcExpr, st: &SymState, active_pc: &str) -> String {
+    fn build_call_entry_state(
+        &mut self,
+        callee: &str,
+        callee_def: &HostProcDef,
+        args: &[ProcCallArg],
+        st: &SymState,
+        active_pc: &str,
+    ) -> SymState {
+        let mut entry_st = SymState {
+            pc: "true".to_string(),
+            vars: BTreeMap::new(),
+            outs: BTreeMap::new(),
+            cols: st.cols.clone(),
+            fks: st.fks.clone(),
+            slices: BTreeMap::new(),
+        };
+        entry_st.vars.insert(
+            "table_cap".to_string(),
+            ("sym_table_cap".to_string(), HostScalarTy::U32),
+        );
+        for (cp, arg) in callee_def.params.iter().zip(args.iter()) {
+            match (&cp.ty, arg) {
+                (ProcParamTy::Scalar(pty), ProcCallArg::Expr(e)) => {
+                    let v = self.eval_expr(e, st, active_pc);
+                    if *pty == HostScalarTy::F32 {
+                        self.record_violation(
+                            active_pc,
+                            format!("f32_arg_finite:{callee}:{}", cp.name),
+                            &format!("(or (fp.isNaN {v}) (fp.isInfinite {v}))"),
+                        );
+                    }
+                    entry_st.vars.insert(cp.name.clone(), (v, *pty));
+                }
+                (ProcParamTy::OutScalar(_), ProcCallArg::OutTarget { .. }) => {}
+                (_, ProcCallArg::SliceVar { param_name, .. }) => {
+                    entry_st
+                        .slices
+                        .insert(cp.name.clone(), st.slices[param_name].clone());
+                }
+                _ => unreachable!(),
+            }
+        }
+        for (cp, arg) in callee_def.params.iter().zip(args.iter()) {
+            if let (
+                ProcParamTy::Slice {
+                    len_param: callee_len_p,
+                    ..
+                }
+                | ProcParamTy::MutSlice {
+                    len_param: callee_len_p,
+                    ..
+                },
+                ProcCallArg::SliceVar {
+                    len_param: caller_len_p,
+                    ..
+                },
+            ) = (&cp.ty, arg)
+            {
+                let caller_len_s = &st.vars[caller_len_p].0;
+                let callee_len_s = &entry_st.vars[callee_len_p].0;
+                self.record_violation(
+                    active_pc,
+                    format!("slice_len_bound:{callee}:{}", cp.name),
+                    &format!("(not (bvule {callee_len_s} {caller_len_s}))"),
+                );
+            }
+        }
+        entry_st
+    }
+
+    fn havoc_col_array(&mut self, st: &mut SymState, prefix: &str, col: &str) {
+        if let Some(ty) = st.cols.get(col).map(|(_, t)| *t) {
+            let ha = self.declare_sym_array(&format!("{prefix}_c_{col}"), ty);
+            self.arr_bases.insert(ha.clone(), BTreeSet::from([ha.clone()]));
+            if let Some(fd) = self.target_table().find_field(col) {
+                if fd.fk_target.is_some() {
+                    self.trusted_fk_bases.insert(ha.clone());
+                }
+                if fd.domain.is_some() {
+                    self.trusted_domain_bases.insert(ha.clone());
+                }
+            }
+            st.cols.insert(col.to_string(), (ha, ty));
+        }
+    }
+
+    fn havoc_fk_array(&mut self, st: &mut SymState, prefix: &str, fk: &(String, String)) {
+        if let Some(ty) = st.fks.get(fk).map(|(_, t)| *t) {
+            let ha = self.declare_sym_array(&format!("{prefix}_fk_{}_{}", fk.0, fk.1), ty);
+            st.fks.insert(fk.clone(), (ha, ty));
+        }
+    }
+
+    pub(super) fn eval_expr(&mut self, expr: &ProcExpr, st: &SymState, active_pc: &str) -> String {
         match expr {
             ProcExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
             ProcExpr::IntLit(iv, ty) => {
@@ -260,56 +358,48 @@ impl<'a> VcBuilder<'a> {
                 let (arr_s, _) = &st.cols[col];
                 let sel =
                     self.bind_def("col_rd", smt_sort(*ty), &format!("(select {arr_s} {idx_s})"));
-                if *ty == HostScalarTy::F32
-                    && st.trusted_finite_f32_arrs.contains(arr_s)
-                    && active_pc != "false"
-                {
-                    let guard = if active_pc == "true" {
-                        String::new()
-                    } else {
-                        format!("=> {active_pc} ")
-                    };
-                    if guard.is_empty() {
-                        let _ = writeln!(
-                            self.decls,
-                            "(assert (and (not (fp.isNaN {sel})) (not (fp.isInfinite {sel}))))"
-                        );
-                    } else {
-                        let _ = writeln!(
-                            self.decls,
-                            "(assert ({guard}(and (not (fp.isNaN {sel})) (not (fp.isInfinite {sel})))))"
-                        );
-                    }
-                }
-                if st.trusted_fk_arrs.contains(arr_s) && active_pc != "false" {
-                    if let Some(fd) = self.spec.table.find_field(col) {
-                        if let Some(ft_nm) = &fd.fk_target {
-                            if let Some(ft) = self.spec.find_foreign_table(ft_nm) {
-                                if active_pc == "true" {
-                                    let _ = writeln!(
-                                        self.decls,
-                                        "(assert (bvult {sel} #x{:08x}))",
-                                        ft.cap as u32
-                                    );
-                                } else {
-                                    let _ = writeln!(
-                                        self.decls,
-                                        "(assert (=> {active_pc} (bvult {sel} #x{:08x})))",
-                                        ft.cap as u32
-                                    );
+                if active_pc != "false" {
+                    let bases = self.arr_bases.get(arr_s).cloned().unwrap_or_default();
+                    for base in bases {
+                        let base_sel = if base == *arr_s {
+                            sel.clone()
+                        } else {
+                            format!("(select {base} {idx_s})")
+                        };
+                        if self.trusted_fk_bases.contains(&base) {
+                            if let Some(fd) = self.target_table().find_field(col) {
+                                if let Some(ft_nm) = &fd.fk_target {
+                                    if let Some(ft) = self.spec.find_foreign_table(ft_nm) {
+                                        if active_pc == "true" {
+                                            let _ = writeln!(
+                                                self.decls,
+                                                "(assert (bvult {base_sel} #x{:08x}))",
+                                                ft.cap as u32
+                                            );
+                                        } else {
+                                            let _ = writeln!(
+                                                self.decls,
+                                                "(assert (=> {active_pc} (bvult {base_sel} #x{:08x})))",
+                                                ft.cap as u32
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-                if st.trusted_domain_arrs.contains(arr_s) && active_pc != "false" {
-                    if let Some(fd) = self.spec.table.find_field(col) {
-                        if let Some(ref dom) = fd.domain {
-                            if let Some(dp) = smt_domain_pred(&sel, *ty, dom) {
-                                if active_pc == "true" {
-                                    let _ = writeln!(self.decls, "(assert {dp})");
-                                } else {
-                                    let _ = writeln!(self.decls, "(assert (=> {active_pc} {dp}))");
+                        if self.trusted_domain_bases.contains(&base) {
+                            if let Some(fd) = self.target_table().find_field(col) {
+                                if let Some(ref dom) = fd.domain {
+                                    if let Some(dp) = smt_domain_pred(&base_sel, *ty, dom) {
+                                        if active_pc == "true" {
+                                            let _ = writeln!(self.decls, "(assert {dp})");
+                                        } else {
+                                            let _ = writeln!(
+                                                self.decls,
+                                                "(assert (=> {active_pc} {dp}))"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -339,22 +429,6 @@ impl<'a> VcBuilder<'a> {
                     smt_sort(*elem_ty),
                     &format!("(select {arr_s} {idx_s})"),
                 );
-                if *elem_ty == HostScalarTy::F32
-                    && st.trusted_finite_f32_arrs.contains(arr_s)
-                    && active_pc != "false"
-                {
-                    if active_pc == "true" {
-                        let _ = writeln!(
-                            self.decls,
-                            "(assert (and (not (fp.isNaN {sel})) (not (fp.isInfinite {sel}))))"
-                        );
-                    } else {
-                        let _ = writeln!(
-                            self.decls,
-                            "(assert (=> {active_pc} (and (not (fp.isNaN {sel})) (not (fp.isInfinite {sel})))))"
-                        );
-                    }
-                }
                 sel
             }
             ProcExpr::FkAt {
@@ -376,22 +450,6 @@ impl<'a> VcBuilder<'a> {
                 let (arr_s, _) = &st.fks[&(fk_table.clone(), field.clone())];
                 let sel =
                     self.bind_def("fk_rd", smt_sort(*ty), &format!("(select {arr_s} {idx_s})"));
-                if *ty == HostScalarTy::F32
-                    && st.trusted_finite_f32_arrs.contains(arr_s)
-                    && active_pc != "false"
-                {
-                    if active_pc == "true" {
-                        let _ = writeln!(
-                            self.decls,
-                            "(assert (and (not (fp.isNaN {sel})) (not (fp.isInfinite {sel}))))"
-                        );
-                    } else {
-                        let _ = writeln!(
-                            self.decls,
-                            "(assert (=> {active_pc} (and (not (fp.isNaN {sel})) (not (fp.isInfinite {sel})))))"
-                        );
-                    }
-                }
                 sel
             }
             ProcExpr::ByteRead {
@@ -494,35 +552,7 @@ impl<'a> VcBuilder<'a> {
                 ret_ty,
             } => {
                 let callee_def = self.find_callee(callee);
-                let mut entry_st = SymState {
-                    pc: "true".to_string(),
-                    vars: BTreeMap::new(),
-                    outs: BTreeMap::new(),
-                    cols: st.cols.clone(),
-                    trusted_fk_arrs: st.trusted_fk_arrs.clone(),
-                    trusted_domain_arrs: st.trusted_domain_arrs.clone(),
-                    trusted_finite_f32_arrs: st.trusted_finite_f32_arrs.clone(),
-                    fks: st.fks.clone(),
-                    slices: BTreeMap::new(),
-                };
-                entry_st.vars.insert(
-                    "table_cap".to_string(),
-                    ("sym_table_cap".to_string(), HostScalarTy::U32),
-                );
-                for (cp, arg) in callee_def.params.iter().zip(args.iter()) {
-                    match (&cp.ty, arg) {
-                        (ProcParamTy::Scalar(pty), ProcCallArg::Expr(e)) => {
-                            let v = self.eval_expr(e, st, active_pc);
-                            entry_st.vars.insert(cp.name.clone(), (v, *pty));
-                        }
-                        (_, ProcCallArg::SliceVar { param_name, .. }) => {
-                            entry_st
-                                .slices
-                                .insert(cp.name.clone(), st.slices[param_name].clone());
-                        }
-                        _ => unreachable!(),
-                    }
-                }
+                let mut entry_st = self.build_call_entry_state(callee, callee_def, args, st, active_pc);
                 let mut req_guard = "true".to_string();
                 if let Some(req) = &callee_def.requires {
                     let req_ok = self.eval_expr(req, &entry_st, active_pc);
@@ -542,7 +572,7 @@ impl<'a> VcBuilder<'a> {
                     let assume_guard = if active_pc != "false" {
                         smt_and(active_pc, &req_guard)
                     } else {
-                        req_guard
+                        "false".to_string()
                     };
                     if assume_guard != "false" {
                         let _ = writeln!(self.decls, "(assert (=> {assume_guard} {ens_s}))");
@@ -875,21 +905,6 @@ impl<'a> VcBuilder<'a> {
             outs.insert(k.clone(), (mv, *ty, mi));
         }
         let mut cols = BTreeMap::new();
-        let mut trusted_fk_arrs = t_st
-            .trusted_fk_arrs
-            .union(&e_st.trusted_fk_arrs)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let mut trusted_domain_arrs = t_st
-            .trusted_domain_arrs
-            .union(&e_st.trusted_domain_arrs)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let mut trusted_finite_f32_arrs = t_st
-            .trusted_finite_f32_arrs
-            .union(&e_st.trusted_finite_f32_arrs)
-            .cloned()
-            .collect::<BTreeSet<_>>();
         for (k, (tc, ty)) in &t_st.cols {
             let (ec, _) = &e_st.cols[k];
             if tc == ec {
@@ -897,17 +912,11 @@ impl<'a> VcBuilder<'a> {
             } else {
                 let sort = format!("(Array (_ BitVec 32) {})", smt_sort(*ty));
                 let mc = self.bind_def("phi_c", &sort, &format!("(ite {cond_s} {tc} {ec})"));
-                if t_st.trusted_fk_arrs.contains(tc) && e_st.trusted_fk_arrs.contains(ec) {
-                    trusted_fk_arrs.insert(mc.clone());
+                let mut merged_bases = self.arr_bases.get(tc).cloned().unwrap_or_default();
+                if let Some(eb) = self.arr_bases.get(ec) {
+                    merged_bases.extend(eb.iter().cloned());
                 }
-                if t_st.trusted_domain_arrs.contains(tc) && e_st.trusted_domain_arrs.contains(ec) {
-                    trusted_domain_arrs.insert(mc.clone());
-                }
-                if t_st.trusted_finite_f32_arrs.contains(tc)
-                    && e_st.trusted_finite_f32_arrs.contains(ec)
-                {
-                    trusted_finite_f32_arrs.insert(mc.clone());
-                }
+                self.arr_bases.insert(mc.clone(), merged_bases);
                 cols.insert(k.clone(), (mc, *ty));
             }
         }
@@ -919,11 +928,6 @@ impl<'a> VcBuilder<'a> {
             } else {
                 let sort = format!("(Array (_ BitVec 32) {})", smt_sort(*ty));
                 let mf = self.bind_def("phi_fk", &sort, &format!("(ite {cond_s} {tf} {ef})"));
-                if t_st.trusted_finite_f32_arrs.contains(tf)
-                    && e_st.trusted_finite_f32_arrs.contains(ef)
-                {
-                    trusted_finite_f32_arrs.insert(mf.clone());
-                }
                 fks.insert(k.clone(), (mf, *ty));
             }
         }
@@ -935,11 +939,6 @@ impl<'a> VcBuilder<'a> {
             } else {
                 let sort = format!("(Array (_ BitVec 32) {})", smt_sort(*ty));
                 let ms = self.bind_def("phi_sl", &sort, &format!("(ite {cond_s} {ts} {es})"));
-                if t_st.trusted_finite_f32_arrs.contains(ts)
-                    && e_st.trusted_finite_f32_arrs.contains(es)
-                {
-                    trusted_finite_f32_arrs.insert(ms.clone());
-                }
                 slices.insert(k.clone(), (ms, *ty));
             }
         }
@@ -948,15 +947,12 @@ impl<'a> VcBuilder<'a> {
             vars,
             outs,
             cols,
-            trusted_fk_arrs,
-            trusted_domain_arrs,
-            trusted_finite_f32_arrs,
             fks,
             slices,
         }
     }
 
-    fn exec_block(&mut self, stmts: &[ProcStmt], st: &mut SymState) {
+    pub(super) fn exec_block(&mut self, stmts: &[ProcStmt], st: &mut SymState) {
         for stmt in stmts {
             if st.pc == "false" {
                 break;
@@ -1002,7 +998,7 @@ impl<'a> VcBuilder<'a> {
                         &format!("(not (bvult {val_s} #x{:08x}))", *ft_cap as u32),
                     );
                 }
-                if let Some(fd) = self.spec.table.find_field(col) {
+                if let Some(fd) = self.target_table().find_field(col) {
                     if let Some(ref dom) = fd.domain {
                         if let Some(dp) = smt_domain_pred(&val_s, *ty, dom) {
                             self.record_violation(
@@ -1017,6 +1013,8 @@ impl<'a> VcBuilder<'a> {
                 let sort = format!("(Array (_ BitVec 32) {})", smt_sort(*ty));
                 let new_arr =
                     self.bind_def("col_wr", &sort, &format!("(store {old_arr} {idx_s} {val_s})"));
+                let bases = self.arr_bases.get(old_arr).cloned().unwrap_or_default();
+                self.arr_bases.insert(new_arr.clone(), bases);
                 st.cols.insert(col.clone(), (new_arr, *ty));
             }
             ProcStmt::SetFk {
@@ -1219,38 +1217,10 @@ impl<'a> VcBuilder<'a> {
                 args,
             } => {
                 let callee_def = self.find_callee(callee);
-                let mut entry_st = SymState {
-                    pc: "true".to_string(),
-                    vars: BTreeMap::new(),
-                    outs: BTreeMap::new(),
-                    cols: st.cols.clone(),
-                    trusted_fk_arrs: st.trusted_fk_arrs.clone(),
-                    trusted_domain_arrs: st.trusted_domain_arrs.clone(),
-                    trusted_finite_f32_arrs: st.trusted_finite_f32_arrs.clone(),
-                    fks: st.fks.clone(),
-                    slices: BTreeMap::new(),
-                };
-                entry_st.vars.insert(
-                    "table_cap".to_string(),
-                    ("sym_table_cap".to_string(), HostScalarTy::U32),
-                );
-                for (cp, arg) in callee_def.params.iter().zip(args.iter()) {
-                    match (&cp.ty, arg) {
-                        (ProcParamTy::Scalar(pty), ProcCallArg::Expr(e)) => {
-                            let v = self.eval_expr(e, st, &cur_pc);
-                            entry_st.vars.insert(cp.name.clone(), (v, *pty));
-                        }
-                        (ProcParamTy::OutScalar(_), ProcCallArg::OutTarget { .. }) => {}
-                        (_, ProcCallArg::SliceVar { param_name, .. }) => {
-                            entry_st
-                                .slices
-                                .insert(cp.name.clone(), st.slices[param_name].clone());
-                        }
-                        _ => unreachable!(),
-                    }
-                }
+                let entry_st = self.build_call_entry_state(callee, callee_def, args, st, &cur_pc);
 
                 // 1. Prove callee precondition at call site
+                let mut req_guard = "true".to_string();
                 if let Some(req) = &callee_def.requires {
                     let req_ok = self.eval_expr(req, &entry_st, &cur_pc);
                     self.record_violation(
@@ -1258,41 +1228,23 @@ impl<'a> VcBuilder<'a> {
                         format!("call_requires:{callee}"),
                         &smt_not(&req_ok),
                     );
+                    req_guard = req_ok;
                 }
+                let assume_guard = if cur_pc != "false" {
+                    smt_and(&cur_pc, &req_guard)
+                } else {
+                    "false".to_string()
+                };
 
                 // 2. Havoc callee write frame (columns, foreign tables, mut_slice args, and out args)
                 for wc in &callee_def.writes {
-                    if let Some(ty) = st.cols.get(wc).map(|(_, t)| *t) {
-                        let ha = self.declare_sym_array(&format!("call_c_{wc}"), ty);
-                        if let Some(fd) = self.spec.table.find_field(wc) {
-                            if fd.fk_target.is_some() {
-                                st.trusted_fk_arrs.insert(ha.clone());
-                            }
-                            if fd.domain.is_some() {
-                                st.trusted_domain_arrs.insert(ha.clone());
-                            }
-                        }
-                        if ty == HostScalarTy::F32 {
-                            st.trusted_finite_f32_arrs.insert(ha.clone());
-                        }
-                        st.cols.insert(wc.clone(), (ha, ty));
-                    }
+                    self.havoc_col_array(st, "call", wc);
                 }
                 for wf in &callee_def.fk_writes {
-                    if let Some(ty) = st.fks.get(wf).map(|(_, t)| *t) {
-                        let ha =
-                            self.declare_sym_array(&format!("call_fk_{}_{}", wf.0, wf.1), ty);
-                        if ty == HostScalarTy::F32 {
-                            st.trusted_finite_f32_arrs.insert(ha.clone());
-                        }
-                        st.fks.insert(wf.clone(), (ha, ty));
-                    }
+                    self.havoc_fk_array(st, "call", wf);
                 }
                 let mut post_st = entry_st;
                 post_st.cols = st.cols.clone();
-                post_st.trusted_fk_arrs = st.trusted_fk_arrs.clone();
-                post_st.trusted_domain_arrs = st.trusted_domain_arrs.clone();
-                post_st.trusted_finite_f32_arrs = st.trusted_finite_f32_arrs.clone();
                 post_st.fks = st.fks.clone();
                 for (cp, arg) in callee_def.params.iter().zip(args.iter()) {
                     match (&cp.ty, arg) {
@@ -1340,9 +1292,9 @@ impl<'a> VcBuilder<'a> {
                             post_st
                                 .vars
                                 .insert("result".to_string(), (ret_sym.clone(), rty));
-                            let ens_s = self.eval_expr(ens, &post_st, "false");
-                            if cur_pc != "false" {
-                                let _ = writeln!(self.decls, "(assert (=> {cur_pc} {ens_s}))");
+                            let ens_s = self.eval_expr(ens, &post_st, &assume_guard);
+                            if assume_guard != "false" {
+                                let _ = writeln!(self.decls, "(assert (=> {assume_guard} {ens_s}))");
                             }
                         }
                         match assign {
@@ -1382,9 +1334,9 @@ impl<'a> VcBuilder<'a> {
                     }
                     ProcRetTy::Void => {
                         if let Some(ens) = &callee_def.ensures {
-                            let ens_s = self.eval_expr(ens, &post_st, "false");
-                            if cur_pc != "false" {
-                                let _ = writeln!(self.decls, "(assert (=> {cur_pc} {ens_s}))");
+                            let ens_s = self.eval_expr(ens, &post_st, &assume_guard);
+                            if assume_guard != "false" {
+                                let _ = writeln!(self.decls, "(assert (=> {assume_guard} {ens_s}))");
                             }
                         }
                     }
@@ -1526,38 +1478,14 @@ impl<'a> VcBuilder<'a> {
                         }
                     }
                     for mc in &mut_cols {
-                        if let Some(ty) = step_st.cols.get(mc).map(|(_, t)| *t) {
-                            let ha = self.declare_sym_array(&format!("havoc_c_{mc}"), ty);
-                            if let Some(fd) = self.spec.table.find_field(mc) {
-                                if fd.fk_target.is_some() {
-                                    step_st.trusted_fk_arrs.insert(ha.clone());
-                                }
-                                if fd.domain.is_some() {
-                                    step_st.trusted_domain_arrs.insert(ha.clone());
-                                }
-                            }
-                            if ty == HostScalarTy::F32 {
-                                step_st.trusted_finite_f32_arrs.insert(ha.clone());
-                            }
-                            step_st.cols.insert(mc.clone(), (ha, ty));
-                        }
+                        self.havoc_col_array(&mut step_st, "havoc", mc);
                     }
                     for mf in &mut_fks {
-                        if let Some(ty) = step_st.fks.get(mf).map(|(_, t)| *t) {
-                            let ha =
-                                self.declare_sym_array(&format!("havoc_fk_{}_{}", mf.0, mf.1), ty);
-                            if ty == HostScalarTy::F32 {
-                                step_st.trusted_finite_f32_arrs.insert(ha.clone());
-                            }
-                            step_st.fks.insert(mf.clone(), (ha, ty));
-                        }
+                        self.havoc_fk_array(&mut step_st, "havoc", mf);
                     }
                     for ms in &mut_slices {
                         if let Some(ty) = step_st.slices.get(ms).map(|(_, t)| *t) {
                             let ha = self.declare_sym_array(&format!("havoc_sl_{ms}"), ty);
-                            if ty == HostScalarTy::F32 {
-                                step_st.trusted_finite_f32_arrs.insert(ha.clone());
-                            }
                             step_st.slices.insert(ms.clone(), (ha, ty));
                         }
                     }
@@ -1618,37 +1546,14 @@ impl<'a> VcBuilder<'a> {
                     }
                 }
                 for mc in &mut_cols {
-                    if let Some(ty) = st.cols.get(mc).map(|(_, t)| *t) {
-                        let pa = self.declare_sym_array(&format!("post_c_{mc}"), ty);
-                        if let Some(fd) = self.spec.table.find_field(mc) {
-                            if fd.fk_target.is_some() {
-                                st.trusted_fk_arrs.insert(pa.clone());
-                            }
-                            if fd.domain.is_some() {
-                                st.trusted_domain_arrs.insert(pa.clone());
-                            }
-                        }
-                        if ty == HostScalarTy::F32 {
-                            st.trusted_finite_f32_arrs.insert(pa.clone());
-                        }
-                        st.cols.insert(mc.clone(), (pa, ty));
-                    }
+                    self.havoc_col_array(st, "post", mc);
                 }
                 for mf in &mut_fks {
-                    if let Some(ty) = st.fks.get(mf).map(|(_, t)| *t) {
-                        let pa = self.declare_sym_array(&format!("post_fk_{}_{}", mf.0, mf.1), ty);
-                        if ty == HostScalarTy::F32 {
-                            st.trusted_finite_f32_arrs.insert(pa.clone());
-                        }
-                        st.fks.insert(mf.clone(), (pa, ty));
-                    }
+                    self.havoc_fk_array(st, "post", mf);
                 }
                 for ms in &mut_slices {
                     if let Some(ty) = st.slices.get(ms).map(|(_, t)| *t) {
                         let pa = self.declare_sym_array(&format!("post_sl_{ms}"), ty);
-                        if ty == HostScalarTy::F32 {
-                            st.trusted_finite_f32_arrs.insert(pa.clone());
-                        }
                         st.slices.insert(ms.clone(), (pa, ty));
                     }
                 }
@@ -1798,62 +1703,7 @@ fn collect_modified_targets(
     }
 }
 
-fn proc_expr_any(expr: &ProcExpr, pred: &dyn Fn(&ProcExpr) -> bool) -> bool {
-    if pred(expr) {
-        return true;
-    }
-    match expr {
-        ProcExpr::BoolLit(_)
-        | ProcExpr::IntLit(_, _)
-        | ProcExpr::FloatLit(_)
-        | ProcExpr::Var(_, _)
-        | ProcExpr::OutRead(_, _) => false,
-        ProcExpr::ColAt { idx, .. }
-        | ProcExpr::SliceAt { idx, .. }
-        | ProcExpr::FkAt { idx, .. } => proc_expr_any(idx, pred),
-        ProcExpr::ByteRead { pos, .. } => proc_expr_any(pos, pred),
-        ProcExpr::SliceEqLit { off, sub_len, .. } => {
-            proc_expr_any(off, pred) || sub_len.as_ref().is_some_and(|e| proc_expr_any(e, pred))
-        }
-        ProcExpr::PureProcCall { args, .. } => args.iter().any(|a| match a {
-            ProcCallArg::Expr(e) => proc_expr_any(e, pred),
-            _ => false,
-        }),
-        ProcExpr::Cast { src, .. } => proc_expr_any(src, pred),
-        ProcExpr::Neg(inner, _)
-        | ProcExpr::Abs(inner, _)
-        | ProcExpr::BitNot(inner, _)
-        | ProcExpr::Not(inner) => proc_expr_any(inner, pred),
-        ProcExpr::BinOp(_, l, r, _)
-        | ProcExpr::MinMax { lhs: l, rhs: r, .. }
-        | ProcExpr::Cmp(_, l, r, _)
-        | ProcExpr::Logic(_, l, r) => proc_expr_any(l, pred) || proc_expr_any(r, pred),
-        ProcExpr::Clamp { x, lo, hi, .. } => {
-            proc_expr_any(x, pred) || proc_expr_any(lo, pred) || proc_expr_any(hi, pred)
-        }
-        ProcExpr::Select {
-            cond,
-            then_e,
-            else_e,
-            ..
-        } => {
-            proc_expr_any(cond, pred) || proc_expr_any(then_e, pred) || proc_expr_any(else_e, pred)
-        }
-        ProcExpr::Let(bindings, body, _) => {
-            bindings.iter().any(|(_, ve, _)| proc_expr_any(ve, pred)) || proc_expr_any(body, pred)
-        }
-    }
-}
-
-pub(crate) struct ProcProbeVc {
-    pub(crate) logic: &'static str,
-    pub(crate) vac_query: String,
-    pub(crate) ens_det_query: Option<String>,
-    pub(crate) ens_status_hint: &'static str,
-    pub(crate) return_path_queries: Vec<(String, String)>,
-}
-
-fn init_proc_vc<'a>(
+pub(super) fn init_proc_vc<'a>(
     spec: &'a HostSpecModule,
     proc_def: &'a HostProcDef,
 ) -> (VcBuilder<'a>, SymState, Vec<String>) {
@@ -1865,16 +1715,24 @@ fn init_proc_vc<'a>(
         uses_fp: proc_def.ret_ty == ProcRetTy::Scalar(HostScalarTy::F32),
         obligations: Vec::new(),
         probe_return_paths: None,
+        arr_bases: BTreeMap::new(),
+        trusted_fk_bases: BTreeSet::new(),
+        trusted_domain_bases: BTreeSet::new(),
     };
 
-    if spec.table.dynamic_cap {
+    let target_tbl = spec
+        .single_owner
+        .as_ref()
+        .and_then(|so| spec.find_table(&so.target_table))
+        .unwrap_or(&spec.table);
+    if target_tbl.dynamic_cap {
         vc.decls
             .push_str("(declare-const sym_table_cap (_ BitVec 32))\n");
     } else {
         let _ = writeln!(
             vc.decls,
             "(define-fun sym_table_cap () (_ BitVec 32) #x{:08x})",
-            spec.table.cap as u32
+            target_tbl.cap as u32
         );
     }
 
@@ -1883,9 +1741,6 @@ fn init_proc_vc<'a>(
         vars: BTreeMap::new(),
         outs: BTreeMap::new(),
         cols: BTreeMap::new(),
-        trusted_fk_arrs: BTreeSet::new(),
-        trusted_domain_arrs: BTreeSet::new(),
-        trusted_finite_f32_arrs: BTreeSet::new(),
         fks: BTreeMap::new(),
         slices: BTreeMap::new(),
     };
@@ -1927,7 +1782,6 @@ fn init_proc_vc<'a>(
                 );
                 if *elem == HostScalarTy::F32 {
                     vc.uses_fp = true;
-                    st.trusted_finite_f32_arrs.insert(sym.clone());
                 }
                 st.slices.insert(p.name.clone(), (sym, *elem));
             }
@@ -1935,7 +1789,7 @@ fn init_proc_vc<'a>(
     }
 
     for cname in proc_def.reads.iter().chain(proc_def.writes.iter()) {
-        let fd = spec.table.find_field(cname).unwrap();
+        let fd = target_tbl.find_field(cname).unwrap();
         let HostFieldTy::Scalar(cty) = fd.ty else {
             unreachable!()
         };
@@ -1948,14 +1802,12 @@ fn init_proc_vc<'a>(
             "(declare-const {arr} (Array (_ BitVec 32) {}))",
             smt_sort(cty)
         );
+        vc.arr_bases.insert(arr.clone(), BTreeSet::from([arr.clone()]));
         if fd.fk_target.is_some() {
-            st.trusted_fk_arrs.insert(arr.clone());
+            vc.trusted_fk_bases.insert(arr.clone());
         }
         if fd.domain.is_some() {
-            st.trusted_domain_arrs.insert(arr.clone());
-        }
-        if cty == HostScalarTy::F32 {
-            st.trusted_finite_f32_arrs.insert(arr.clone());
+            vc.trusted_domain_bases.insert(arr.clone());
         }
         st.cols.insert(cname.clone(), (arr, cty));
     }
@@ -1966,115 +1818,17 @@ fn init_proc_vc<'a>(
         if ff.ty == HostScalarTy::F32 {
             vc.uses_fp = true;
         }
-        let arr = format!("fk0_{ft_nm}_{fld_nm}");
+        let arr = format!("fk0_{}_{ft_nm}_{fld_nm}", ft_nm.len());
         let _ = writeln!(
             vc.decls,
             "(declare-const {arr} (Array (_ BitVec 32) {}))",
             smt_sort(ff.ty)
         );
-        if ff.ty == HostScalarTy::F32 {
-            st.trusted_finite_f32_arrs.insert(arr.clone());
-        }
         st.fks
             .insert((ft_nm.clone(), fld_nm.clone()), (arr, ff.ty));
     }
 
     (vc, st, model_vars)
-}
-
-pub(crate) fn build_proc_probe_vc(spec: &HostSpecModule, proc_def: &HostProcDef) -> ProcProbeVc {
-    let (mut vc, mut st, model_vars) = init_proc_vc(spec, proc_def);
-    if let Some(req) = &proc_def.requires {
-        let req_s = vc.eval_expr(req, &st, "true");
-        st.pc = vc.bind_def("pc_req", "Bool", &req_s);
-    }
-    let req_logic = if vc.uses_fp { "QF_ABVFP" } else { "QF_ABV" };
-    let get_vals = if model_vars.is_empty() {
-        String::new()
-    } else {
-        format!("(get-value ({}))\n", model_vars.join(" "))
-    };
-    let vac_query = format!(
-        "(set-option :produce-models true)\n(set-logic {req_logic})\n{}(assert {})\n(check-sat)\n{get_vals}",
-        vc.decls, st.pc
-    );
-
-    let (ens_det_query, ens_status_hint) = match (&proc_def.ensures, proc_def.ret_ty) {
-        (None, _) => (None, "missing_ensures"),
-        (Some(ens), ProcRetTy::Scalar(rty)) => {
-            if !proc_def.is_pure_readonly() {
-                (None, "skipped_side_effecting")
-            } else if !proc_expr_any(ens, &|e| matches!(e, ProcExpr::Var(n, _) if n == "result")) {
-                (None, "skipped_no_result_ref")
-            } else if proc_expr_any(ens, &|e| matches!(e, ProcExpr::PureProcCall { .. })) {
-                (None, "skipped_calls_helper")
-            } else {
-                let mut det_vc = VcBuilder {
-                    spec: vc.spec,
-                    proc_def: vc.proc_def,
-                    decls: vc.decls.clone(),
-                    seq: vc.seq,
-                    uses_fp: vc.uses_fp,
-                    obligations: Vec::new(),
-                    probe_return_paths: None,
-                };
-                let r1 = det_vc.declare_sym_scalar("probe_ret1", rty);
-                let r2 = det_vc.declare_sym_scalar("probe_ret2", rty);
-                let mut s1 = st.clone();
-                s1.vars.insert("result".to_string(), (r1.clone(), rty));
-                let mut s2 = st.clone();
-                s2.vars.insert("result".to_string(), (r2.clone(), rty));
-                let e1 = det_vc.eval_expr(ens, &s1, &st.pc);
-                let e2 = det_vc.eval_expr(ens, &s2, &st.pc);
-                let neq = if rty == HostScalarTy::F32 {
-                    format!("(not (fp.eq {r1} {r2}))")
-                } else {
-                    format!("(not (= {r1} {r2}))")
-                };
-                let det_logic = if det_vc.uses_fp { "QF_ABVFP" } else { "QF_ABV" };
-                let mut det_vals = model_vars.clone();
-                det_vals.push(r1);
-                det_vals.push(r2);
-                let q = format!(
-                    "(set-option :produce-models true)\n(set-logic {det_logic})\n{}(assert {})\n(assert {e1})\n(assert {e2})\n(assert {neq})\n(check-sat)\n(get-value ({}))\n",
-                    det_vc.decls,
-                    st.pc,
-                    det_vals.join(" ")
-                );
-                (Some(q), "check_determinism")
-            }
-        }
-        (Some(_), ProcRetTy::Void) => (None, "skipped_void_proc"),
-    };
-
-    vc.probe_return_paths = Some(Vec::new());
-    vc.exec_block(&proc_def.body, &mut st);
-    if st.pc != "false" && proc_def.ret_ty == ProcRetTy::Void {
-        if let Some(ref mut rps) = vc.probe_return_paths {
-            rps.push(("fallthrough".to_string(), st.pc.clone()));
-        }
-    }
-    let logic = if vc.uses_fp { "QF_ABVFP" } else { "QF_ABV" };
-    let return_path_queries = vc
-        .probe_return_paths
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(label, path_pc)| {
-            let q = format!(
-                "(set-logic {logic})\n{}(assert {path_pc})\n(check-sat)\n",
-                vc.decls
-            );
-            (label, q)
-        })
-        .collect();
-
-    ProcProbeVc {
-        logic,
-        vac_query,
-        ens_det_query,
-        ens_status_hint,
-        return_path_queries,
-    }
 }
 
 pub fn prove_host_proc_smt(
@@ -2092,16 +1846,23 @@ pub fn prove_host_proc_smt(
             "(set-logic {vac_logic})\n{}(assert {})\n(check-sat)\n",
             vc.decls, st.pc
         );
-        if matches!(
-            check_smtlib2_satisfiable(&vac_query),
-            SmtProofOutcome::UnsatProved { .. }
-        ) {
-            return Ok(HostObligationResult {
-                name: format!("proc:{}", proc_def.name),
-                proved: false,
-                solver_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                detail: "VACUOUS_PRECONDITION: requires is unsatisfiable (contradictory)".to_string(),
-            });
+        match check_smtlib2_satisfiable(&vac_query) {
+            SmtProofOutcome::SatCounterexample { .. } => {}
+            SmtProofOutcome::UnsatProved { .. } => {
+                return Ok(HostObligationResult {
+                    name: format!("proc:{}", proc_def.name),
+                    proved: false,
+                    solver_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    detail: "VACUOUS_PRECONDITION: requires is unsatisfiable (contradictory)"
+                        .to_string(),
+                });
+            }
+            SmtProofOutcome::SolverUnavailable => {
+                return Err("vacuity check unavailable: no SMT solver found".to_string());
+            }
+            SmtProofOutcome::SolverError { solver, detail } => {
+                return Err(format!("vacuity check failed ({solver}): {detail}"));
+            }
         }
     }
 
@@ -2139,11 +1900,7 @@ pub fn prove_host_proc_smt(
     } else {
         format!("(or {})", all_viols.join(" "))
     };
-    let full_query = format!(
-        "(set-logic {logic})\n{}{}\n(check-sat)\n",
-        vc.decls,
-        format!("(assert {disj})")
-    );
+    let full_query = format!("(set-logic {logic})\n{}(assert {disj})\n(check-sat)\n", vc.decls);
 
     match run_smtlib2_query(&full_query) {
         SmtProofOutcome::UnsatProved { solver } => Ok(HostObligationResult {
@@ -2295,6 +2052,336 @@ mod tests {
         assert!(
             !res.proved,
             "writing NaN and reading it back must not vacuously satisfy ensures result == 42.0"
+        );
+    }
+
+    #[test]
+    fn rejects_slice_len_forgery_and_nonvacuous_f32_overflow_and_slice_nan() {
+        let forgery_src = r#"
+        (host_spec slice_forgery_demo
+          (context rt (forbid alloc))
+          (single_owner
+            (proc callee (ctx rt)
+              (params (buf (slice u8 len)) (len u32))
+              (returns u8)
+              (requires { len > 0 })
+              (return { buf[len - 1] }))
+            (proc caller (ctx rt)
+              (params (buf (slice u8 len)) (len u32))
+              (returns u8)
+              (requires { len > 0 })
+              (return { callee(buf, len + 1) }))))
+        "#;
+        let fspec = load_host_spec_sexp(forgery_src).expect("parse slice forgery spec");
+        let caller = &fspec.single_owner.as_ref().unwrap().procs[1];
+        let fres = prove_host_proc_smt(&fspec, caller).expect("run prover");
+        assert!(!fres.proved, "forged callee slice len > caller len must fail SMT");
+
+        let overflow_src = r#"
+        (host_spec f32_nonvacuous_demo
+          (table T (cap 4) (field x u32))
+          (context rt (forbid alloc))
+          (single_owner (target T)
+            (proc make_inf (ctx rt) (returns f32)
+              (return { 1.0e25 * 1.0e25 }))
+            (proc use_inf (ctx rt) (write x) (returns u32)
+              (let v f32 { make_inf() })
+              (set_col x 99 1)
+              (return 0))
+            (proc use_slice_nan (ctx rt) (write x)
+              (params (buf (slice f32 n)) (n u32))
+              (returns u32)
+              (requires { n > 0 })
+              (let v f32 { buf[0] })
+              (set_col x 99 1)
+              (return 0))))
+        "#;
+        let ospec = load_host_spec_sexp(overflow_src).expect("parse f32 nonvacuous spec");
+        let procs = &ospec.single_owner.as_ref().unwrap().procs;
+        assert!(
+            !prove_host_proc_smt(&ospec, &procs[1]).expect("prove use_inf").proved,
+            "callee f32 overflow must not make OOB write vacuously prove"
+        );
+        assert!(
+            !prove_host_proc_smt(&ospec, &procs[2]).expect("prove use_slice_nan").proved,
+            "untrusted f32 slice NaN must not make OOB write vacuously prove"
+        );
+    }
+
+    #[test]
+    fn proves_coexisting_protocol_and_single_owner_against_target_table() {
+        let src = r#"
+        (host_spec coexist_target_demo
+          (table Ring (cap 4) (field slot_data u32))
+          (table State (cap 64) (field score u32))
+          (context rt (forbid alloc lock syscall))
+          (protocol RingProto (target Ring)
+            (proof_slots 2)
+            (states Free Busy)
+            (init Free)
+            (step push (ctx rt) (from Free) (to Busy) (write slot_data))
+            (step pop (ctx rt) (from Busy) (to Free) (read slot_data)))
+          (single_owner (target State)
+            (proc write_row_32 (ctx rt) (write score) (params (i u32)) (returns u32)
+              (requires { i < 64 })
+              (set_col score i 7)
+              (return 7))))
+        "#;
+        let spec = load_host_spec_sexp(src).expect("parse coexist spec");
+        let rep = crate::host_proto_smt::prove_host_protocol_smt(&spec).expect("prove coexist");
+        assert!(rep.all_proved, "expected target_table State(64) to prove: {rep:?}");
+        let sched = erminea_spec::host_proto::load_host_schedule_sexp(
+            "(host_schedule s (layout State (mode soa)))",
+        )
+        .expect("parse coexist sched");
+        let hdr = erminea_ir::host_proto_c::emit_host_protocol_c11_header(&spec, &sched);
+        assert!(hdr.contains("coexist_target_demo_proc_write_row_32"));
+    }
+
+    #[test]
+    fn call_violated_requires_with_contradictory_ensures_is_not_vacuous() {
+        let src = r#"
+        (host_spec call_vacuity_regression
+          (table T (cap 4) (field x u32))
+          (context rt (forbid alloc lock syscall))
+          (single_owner (target T)
+            (proc guarded_callee (ctx rt)
+              (params (n u32))
+              (returns u32)
+              (requires { n < 10 })
+              (ensures  { result == 7 })
+              (return 7))
+            (proc bad_caller (ctx rt)
+              (write x)
+              (params (n u32))
+              (returns u32)
+              (ensures  { result == 999 })
+              (let v u32 { guarded_callee(n) })
+              (set_col x 99 v)
+              (return 0))))
+        "#;
+        let spec = load_host_spec_sexp(src).expect("parse call vacuity spec");
+        let caller = &spec.single_owner.as_ref().unwrap().procs[1];
+        let res = prove_host_proc_smt(&spec, caller).expect("prove caller");
+        assert!(!res.proved, "violated callee requires must fail proof: {res:?}");
+        assert!(
+            res.detail.contains("oob") || res.detail.contains("ensures") || res.detail.contains("requires"),
+            "unexpected failure detail: {}",
+            res.detail
+        );
+
+        let src_contra = r#"
+        (host_spec call_contra_ens_regression
+          (table T (cap 4) (field x u32))
+          (context rt (forbid alloc lock syscall))
+          (single_owner (target T)
+            (proc callee_req (ctx rt)
+              (params (n u32))
+              (returns u32)
+              (requires { n < 4 })
+              (ensures  { result == 1 && n < 4 })
+              (return 1))
+            (proc caller_violates (ctx rt)
+              (write x)
+              (params (n u32))
+              (returns u32)
+              (ensures  { result == 42 })
+              (let v u32 { callee_req(n) })
+              (set_col x 0 v)
+              (return 0))))
+        "#;
+        let cspec = load_host_spec_sexp(src_contra).expect("parse contra spec");
+        let c_caller = &cspec.single_owner.as_ref().unwrap().procs[1];
+        let c_res = prove_host_proc_smt(&cspec, c_caller).expect("prove contra caller");
+        assert!(
+            !c_res.proved,
+            "violated callee requires with conflicting ensures must NOT vacuously pass caller ensures: {c_res:?}"
+        );
+    }
+
+    #[test]
+    fn f32_nan_call_arg_rejected_and_nan_write_is_non_vacuous() {
+        let src_nan_arg = r#"
+        (host_spec nan_call_arg_regression
+          (table T (cap 4) (field x f32))
+          (context rt (forbid alloc lock syscall))
+          (single_owner (target T)
+            (proc callee_f32 (ctx rt)
+              (params (v f32))
+              (returns u32)
+              (return 0))
+            (proc caller_nan (ctx rt)
+              (params (dummy u32))
+              (returns u32)
+              (return { callee_f32(0.0 / 0.0) }))))
+        "#;
+        let spec_arg = load_host_spec_sexp(src_nan_arg).expect("parse nan call arg spec");
+        let caller = &spec_arg.single_owner.as_ref().unwrap().procs[1];
+        let res_arg = prove_host_proc_smt(&spec_arg, caller).expect("prove nan call arg");
+        assert!(
+            !res_arg.proved && res_arg.detail.contains("f32_arg_finite"),
+            "NaN f32 call arg must fail with f32_arg_finite: {res_arg:?}"
+        );
+
+        let src_nan_write_for = r#"
+        (host_spec nan_write_for_non_vacuous
+          (table T (cap 4) (field vals f32))
+          (context rt (forbid alloc lock syscall))
+          (single_owner (target T)
+            (proc write_nan_then_loop (ctx rt)
+              (write vals)
+              (params (n u32))
+              (returns u32)
+              (ensures { 1 == 2 })
+              (set_col vals 0 { 0.0 / 0.0 })
+              (for i 0 1
+                (invariant { i <= 1 })
+                (set_col vals 1 { 1.0 }))
+              (return 0))))
+        "#;
+        let spec_for = load_host_spec_sexp(src_nan_write_for).expect("parse nan write for spec");
+        let pr_for = &spec_for.single_owner.as_ref().unwrap().procs[0];
+        let res_for = prove_host_proc_smt(&spec_for, pr_for).expect("prove nan write for");
+        assert!(
+            !res_for.proved,
+            "NaN write before for loop must NOT vacuously prove false ensures: {res_for:?}"
+        );
+
+        let src_nan_write_call = r#"
+        (host_spec nan_write_call_non_vacuous
+          (table T (cap 4) (field vals f32))
+          (context rt (forbid alloc lock syscall))
+          (single_owner (target T)
+            (proc noop_callee (ctx rt)
+              (params (n u32))
+              (returns u32)
+              (return n))
+            (proc write_nan_then_call (ctx rt)
+              (write vals)
+              (params (n u32))
+              (returns u32)
+              (ensures { 1 == 2 })
+              (set_col vals 0 { 0.0 / 0.0 })
+              (let t u32 { noop_callee(n) })
+              (return t))))
+        "#;
+        let spec_call = load_host_spec_sexp(src_nan_write_call).expect("parse nan write call spec");
+        let pr_call = &spec_call.single_owner.as_ref().unwrap().procs[1];
+        let res_call = prove_host_proc_smt(&spec_call, pr_call).expect("prove nan write call");
+        assert!(
+            !res_call.proved,
+            "NaN write before call must NOT vacuously prove false ensures: {res_call:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_unguarded_proto_self_loop_and_proves_nested_slice_call_chain() {
+        let proto_src = r#"
+        (host_spec proto_self_loop
+          (table T (cap 4) (field data u32))
+          (context rt (forbid alloc lock syscall))
+          (protocol lease_p (target T) (proof_slots 1)
+            (epoch_bump bump (ctx rt))
+            (states Idle Active)
+            (init Idle)
+            (invariant no_stale (forbid_state_epoch_mismatch Active))
+            (step acquire (ctx rt) (from Idle) (to Active) (capture_epoch true))
+            (step refresh (ctx rt) (from Active) (to Active) (write data))))
+        "#;
+        let pspec = load_host_spec_sexp(proto_src).expect("parse proto_self_loop");
+        let prep = crate::host_proto_smt::prove_host_protocol_smt(&pspec)
+            .expect("prove proto_self_loop");
+        assert!(
+            !prep.all_proved,
+            "unguarded self-loop after epoch_bump must violate forbid_state_epoch_mismatch: {prep:?}"
+        );
+
+        let chain_src = r#"
+        (host_spec nested_slice_chain
+          (context rt (forbid alloc lock syscall))
+          (single_owner
+            (proc leaf (ctx rt)
+              (params (b (slice u8 n)) (n u32))
+              (requires { n >= 1 })
+              (returns u8)
+              (ensures { result == b[0] })
+              (return { b[0] }))
+            (proc mid (ctx rt)
+              (params (m (slice u8 mn)) (mn u32))
+              (requires { mn >= 1 })
+              (returns u8)
+              (ensures { result == leaf(m, mn) })
+              (return { leaf(m, mn) }))
+            (proc outer (ctx rt)
+              (params (o (slice u8 on)) (on u32))
+              (requires { on >= 1 })
+              (returns u8)
+              (ensures { result == o[0] })
+              (return { mid(o, on) }))
+            (proc mid_forged (ctx rt)
+              (params (m (slice u8 mn)) (mn u32))
+              (requires { mn >= 1 && mn < 100 && leaf(m, mn + 1) == m[0] })
+              (returns u8)
+              (return { m[0] }))
+            (proc outer_forged (ctx rt)
+              (params (o (slice u8 on)) (on u32))
+              (requires { on >= 1 && on < 100 })
+              (returns u8)
+              (return { mid_forged(o, on) }))))
+        "#;
+        let cspec = load_host_spec_sexp(chain_src).expect("parse nested_slice_chain");
+        let procs = &cspec.single_owner.as_ref().unwrap().procs;
+        let cres = prove_host_proc_smt(&cspec, &procs[2]).expect("prove nested slice call chain");
+        assert!(
+            cres.proved,
+            "3-level nested slice PureProcCall chain must prove without panic: {cres:?}"
+        );
+        let cfres = prove_host_proc_smt(&cspec, &procs[4]).expect("prove forged nested slice call");
+        assert!(
+            !cfres.proved,
+            "nested PureProcCall forging slice len (mn + 1) must be rejected: {cfres:?}"
+        );
+    }
+
+    #[test]
+    fn round4_f32_col_may_be_nan_and_untouched_fk_survives_set_col() {
+        let nan_col_src = r#"
+        (host_spec nan_col_r4
+          (table T (cap 4) (field x f32))
+          (context rt (forbid alloc lock syscall))
+          (single_owner (target T)
+            (proc refl (ctx rt) (read x) (returns u32)
+              (ensures { result == 1 })
+              (return { if x[0] == x[0] { 1 } else { 0 } }))))
+        "#;
+        let nspec = load_host_spec_sexp(nan_col_src).expect("parse nan_col_r4");
+        let nres = prove_host_proc_smt(&nspec, &nspec.single_owner.as_ref().unwrap().procs[0])
+            .expect("prove refl");
+        assert!(
+            !nres.proved,
+            "unbounded f32 column may contain NaN so x[0] == x[0] must not prove 1: {nres:?}"
+        );
+
+        let fk_src = r#"
+        (host_spec fk_survive_r4
+          (foreign_table Nodes (cap 8) (field val u32))
+          (table T (cap 4) (field parent u32 (fk Nodes)))
+          (context rt (forbid alloc lock syscall))
+          (single_owner (target T)
+            (proc touch_and_read_other (ctx rt)
+              (write parent)
+              (fk_read (Nodes val))
+              (returns u32)
+              (set_col parent 0 1)
+              (let p u32 { parent[2] })
+              (return { Nodes.val[p] }))))
+        "#;
+        let fspec = load_host_spec_sexp(fk_src).expect("parse fk_survive_r4");
+        let fres = prove_host_proc_smt(&fspec, &fspec.single_owner.as_ref().unwrap().procs[0])
+            .expect("prove touch_and_read_other");
+        assert!(
+            fres.proved,
+            "untouched FK index parent[2] must preserve Nodes.cap invariant after set_col(0, 1): {fres:?}"
         );
     }
 }
