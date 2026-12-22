@@ -71,10 +71,10 @@
   </div>
 
   <script type="module">
+    import { PolySynthWasm } from "./poly_synth_wasm.mjs";
     import {
-      PolySynthBrowserAuto,
+      PolySynthWebGpu,
       TILE_STEPS,
-      BROWSER_WEBGPU_BREAK_EVEN_WORK,
     } from "./poly_synth_webgpu.mjs";
 
     const CHORDS = [
@@ -89,7 +89,17 @@
     const RING_CAP = 8192;
     const RING_MASK = RING_CAP - 1;
 
-    const synth = await PolySynthBrowserAuto.create();
+    const synthWasm = await PolySynthWasm.create();
+    let synthGpu = null;
+    try {
+      synthGpu = await PolySynthWebGpu.create();
+    } catch (_) {}
+    const synth = {
+      wasm: synthWasm,
+      webgpu: synthGpu,
+      gpuReady: synthGpu !== null,
+      adapterLabel: synthGpu ? synthGpu.adapterLabel : "Wasm SIMD128 Only",
+    };
     if (!synth.gpuReady) {
       const gpuOpt = document.querySelector('#selBackend option[value="webgpu"]');
       if (gpuOpt) {
@@ -142,7 +152,7 @@
       if (!synth.gpuReady) return false;
       if (backendPolicy === "webgpu") return true;
       if (backendPolicy === "wasm_simd128") return false;
-      return !synth.webgpu.isSoftwareAdapter && (voices * TILES_PER_BLOCK >= BROWSER_WEBGPU_BREAK_EVEN_WORK);
+      return voices * TILES_PER_BLOCK >= 16384;
     }
 
     async function pumpBlocks() {

@@ -9,7 +9,7 @@ fallback), and verifies:
   1. Zero WGSL compilation errors/warnings across all 3 generated shaders
   2. Numerical & integer bit-exact equivalence between WebGPU Compute and Wasm SIMD128
   3. Browser throughput & wall-clock / GPU timestamp latency across N = 64 .. 65,536
-     comparing Pure JS vs Wasm SIMD128 vs WebGPU (Full Round-Trip & VRAM-Resident) vs BrowserAuto
+     comparing Pure JS vs Wasm SIMD128 vs WebGPU (Full Round-Trip & VRAM-Resident)
 """
 
 from __future__ import annotations
@@ -45,10 +45,8 @@ HARNESS_HTML = r"""<!DOCTYPE html>
 import { PolySynthWasm } from "./poly_synth_wasm.mjs";
 import {
   PolySynthWebGpu,
-  PolySynthBrowserAuto,
   TILE_STEPS as SYNTH_STEPS,
   GPU_WORKGROUP_SIZE as SYNTH_WG,
-  BROWSER_WEBGPU_BREAK_EVEN_WORK,
   WGSL_SOURCE as SYNTH_WGSL,
 } from "./poly_synth_webgpu.mjs";
 
@@ -325,10 +323,6 @@ async function runAll() {
   })();
 
   // 5. Performance Benchmark across N = 64 .. 65,536 (numTiles = 8 => 1,024 steps)
-  const autoBundle = await PolySynthBrowserAuto.create({
-    adapter: synthGpu.adapter,
-    device: synthGpu.device,
-  });
   const numTiles = 8;
   const totalSteps = numTiles * SYNTH_STEPS;
   const benchRows = [];
@@ -395,10 +389,6 @@ async function runAll() {
     const webgpuVramUs = median(gpuVramWall);
     const gpuKernelUs = gpuKernelTimes.length > 0 ? median(gpuKernelTimes) : null;
 
-    // BrowserAuto policy check
-    fillSynth(n, gCols.phase, gCols.phase_inc, gCols.env, gCols.decay);
-    const autoRes = await autoBundle.dispatch({ ...gCols, numTiles, backend: "auto" });
-
     const flops = 15.0 * n * totalSteps;
     benchRows.push({
       n,
@@ -415,7 +405,6 @@ async function runAll() {
       speedupFullVsWasm: wasmUs / webgpuFullUs,
       speedupVramVsWasm: wasmUs / webgpuVramUs,
       speedupVramVsJs: jsUs / webgpuVramUs,
-      autoSelectedBackend: autoRes.stats.executedBackend,
     });
   }
 
@@ -423,7 +412,7 @@ async function runAll() {
     ok: true,
     userAgent: navigator.userAgent,
     workgroupSize: SYNTH_WG,
-    breakEvenWork: BROWSER_WEBGPU_BREAK_EVEN_WORK,
+    breakEvenWork: 16384,
     adapter: adapterMeta,
     wgslAudit,
     parity: {

@@ -188,10 +188,10 @@ A `.sched.ermn` file binds physical column layout and per-procedure loop directi
 ## 7. Data-Parallel Kernel Extensions (`spec`)
 
 - **Narrow integer columns & byte packing**: `spec` tables accept `u8`, `u16`, `i16`, and `bool` columns alongside `f32`/`i32`/`u32`, plus `(unpack_u8 word lane)` (lane `0..=3`) and `(pack_u8x4 r g b a)` byte-packing primitives.
-- **Multi-output reductions**: A kernel may declare multiple `(reduce <op> <expr>)` clauses. Generated C11, Python, Rust, Wasm, and WebGPU bundles size `out_steps` by `tile_steps * num_reduces`.
+- **Multi-output reductions**: A kernel may declare multiple `(reduce <op> <expr>)` clauses. Generated C11, Wasm, and WebGPU bundles size `out_steps` by `tile_steps * num_reduces`.
 - **Reusable kernel templates**: `(kernel_template <tpl> (<p1> ...) <clauses...>)` and `(instantiate_kernel <kname> <tpl> (<a1> ...))` stamp out typed kernels with positional parameter substitution.
-- **Zero-copy multi-stage pipelines**: `(pipeline <name> (table <T>) (steps <k1> <k2> ...))` emits `erminea_<spec>_pipeline_<name>(...)` helpers in C11 `<spec>_bundle.h`, Python `<spec>_bundle.py`, Rust `<spec>_bundle.rs`, Wasm `_wasm.mjs`, and WebGPU `_webgpu.mjs` (recording all stages inside one `GPUCommandEncoder` with no intermediate CPU readback).
-- **Multi-workgroup WebGPU scan/compact**: For scan/compact kernels with `capacity > workgroupSize * 2` (`numWgs > 1`), `_webgpu.mjs` dispatches the 3-pass `scan_wg_local` -> `scan_wg_spine` -> `scan_wg_scatter` pipelines (falling back to single-workgroup `main` for smaller capacities).
+- **Zero-copy multi-stage pipelines**: `(pipeline <name> (table <T>) (steps <k1> <k2> ...))` emits `erminea_<spec>_pipeline_<name>(...)` helpers in C11 `<spec>_bundle.h`, Wasm `_wasm.mjs`, and WebGPU `_webgpu.mjs` (recording all stages inside one `GPUCommandEncoder` with no intermediate CPU readback).
+- **Multi-workgroup WebGPU scan/compact**: Scan/compact kernels always dispatch the 3-pass `scan_wg_local` -> `scan_wg_spine` -> `scan_wg_scatter` pipelines (works for both single and multiple workgroups).
 
 ## 8. Host Boundary Design Patterns (Keeping `.ermn` Decidable & Zero-Alloc)
 

@@ -9,6 +9,7 @@
 //! - Compositional DAG intra-module procedure calls (`(call f ...)` and `let x = { f(...) }`)
 //! - `(returns <scalar_ty>|void)`, bounded/inductive `for` loops, and early-return path narrowing.
 
+use crate::ast::RelOp;
 use crate::host_proto::{HostCapability, HostFieldTy, HostScalarTy, HostTableDef};
 use crate::sexp::{parse_int_literal_i128, Sexp};
 use std::collections::BTreeMap;
@@ -360,16 +361,6 @@ pub enum ProcBinOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcRelOp {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcLogicOp {
     And,
     Or,
@@ -520,7 +511,7 @@ pub enum ProcExpr {
         rhs: Box<ProcExpr>,
         ty: HostScalarTy,
     },
-    Cmp(ProcRelOp, Box<ProcExpr>, Box<ProcExpr>, HostScalarTy),
+    Cmp(RelOp, Box<ProcExpr>, Box<ProcExpr>, HostScalarTy),
     Logic(ProcLogicOp, Box<ProcExpr>, Box<ProcExpr>),
     Select {
         cond: Box<ProcExpr>,
@@ -1453,60 +1444,29 @@ fn parse_stmt_block(
         }
 
         match head {
-            "let" => {
+            "let" | "var" => {
+                let is_mut = head == "var";
                 if l.len() != 4 {
-                    return Err(format!("expected `(let <name> <ty> <expr>)` in `{proc_name}`"));
+                    return Err(format!("expected `({head} <name> <ty> <expr>)` in `{proc_name}`"));
                 }
                 let vname = l[1].as_atom()?.to_string();
-                check_binding_name(&vname, scope, "let", proc_name)?;
+                check_binding_name(&vname, scope, head, proc_name)?;
                 let vty = HostScalarTy::parse(l[2].as_atom()?)?;
-                if let Some(call_st) = try_parse_mutating_call_rhs(
-                    &l[3],
-                    vty,
-                    CallAssignKind::Let {
-                        name: vname.clone(),
-                        ty: vty,
-                    },
-                    scope,
-                    proc_name,
-                )? {
-                    scope.vars.insert(vname, (vty, false));
-                    out.push(call_st);
-                    continue;
-                }
-                let init = parse_proc_expr(&l[3], scope, Some(vty))?;
-                let got = init.expect_scalar()?;
-                if got != vty {
-                    return Err(format!(
-                        "type mismatch in `(let {vname} ...)`: expected {:?}, got {:?}",
-                        vty, got
-                    ));
-                }
-                scope.vars.insert(vname.clone(), (vty, false));
-                out.push(ProcStmt::Let {
-                    name: vname,
-                    ty: vty,
-                    init,
-                });
-            }
-            "var" => {
-                if l.len() != 4 {
-                    return Err(format!("expected `(var <name> <ty> <expr>)` in `{proc_name}`"));
-                }
-                let vname = l[1].as_atom()?.to_string();
-                check_binding_name(&vname, scope, "var", proc_name)?;
-                let vty = HostScalarTy::parse(l[2].as_atom()?)?;
-                if let Some(call_st) = try_parse_mutating_call_rhs(
-                    &l[3],
-                    vty,
+                let kind = if is_mut {
                     CallAssignKind::VarDecl {
                         name: vname.clone(),
                         ty: vty,
-                    },
-                    scope,
-                    proc_name,
-                )? {
-                    scope.vars.insert(vname, (vty, true));
+                    }
+                } else {
+                    CallAssignKind::Let {
+                        name: vname.clone(),
+                        ty: vty,
+                    }
+                };
+                if let Some(call_st) =
+                    try_parse_mutating_call_rhs(&l[3], vty, kind, scope, proc_name)?
+                {
+                    scope.vars.insert(vname, (vty, is_mut));
                     out.push(call_st);
                     continue;
                 }
@@ -1514,15 +1474,23 @@ fn parse_stmt_block(
                 let got = init.expect_scalar()?;
                 if got != vty {
                     return Err(format!(
-                        "type mismatch in `(var {vname} ...)`: expected {:?}, got {:?}",
+                        "type mismatch in `({head} {vname} ...)`: expected {:?}, got {:?}",
                         vty, got
                     ));
                 }
-                scope.vars.insert(vname.clone(), (vty, true));
-                out.push(ProcStmt::VarDecl {
-                    name: vname,
-                    ty: vty,
-                    init,
+                scope.vars.insert(vname.clone(), (vty, is_mut));
+                out.push(if is_mut {
+                    ProcStmt::VarDecl {
+                        name: vname,
+                        ty: vty,
+                        init,
+                    }
+                } else {
+                    ProcStmt::Let {
+                        name: vname,
+                        ty: vty,
+                        init,
+                    }
                 });
             }
             "set_var" => {
@@ -1874,118 +1842,72 @@ fn parse_stmt_block(
                     else_body,
                 });
             }
-            "cond" => {
-                if l.len() < 2 {
-                    return Err(format!(
-                        "expected `(cond (<test> <stmts...>)+ [(else <stmts...>)])` in `{proc_name}`"
-                    ));
-                }
-                let mut branches = Vec::new();
-                let mut else_acc: Option<Vec<ProcStmt>> = None;
-                for (idx, item) in l[1..].iter().enumerate() {
-                    let clause = item.as_list()?;
-                    if clause.len() < 2 {
-                        return Err(format!(
-                            "each `cond` branch in `{proc_name}` expects `(<test|else> <stmts...>)`"
-                        ));
-                    }
-                    if clause[0].as_atom().ok() == Some("else") {
-                        if idx + 1 != l.len() - 1 {
-                            return Err(format!(
-                                "`else` must be the last branch in `cond` of `{proc_name}`"
-                            ));
-                        }
-                        if branches.is_empty() {
-                            return Err(format!(
-                                "`cond` in `{proc_name}` requires at least one conditional branch before `else`"
-                            ));
-                        }
-                        let mut e_raw = Vec::with_capacity(clause.len() - 1);
-                        for s in &clause[1..] {
-                            e_raw.push(s.as_list()?);
-                        }
-                        let mut e_scope = scope.clone();
-                        else_acc = Some(parse_stmt_block(&e_raw, &mut e_scope, proc_name, match_seq)?);
+            "cond" | "match" => {
+                let is_match = head == "match";
+                if l.len() < if is_match { 3 } else { 2 } {
+                    return Err(l[0].err(if is_match {
+                        format!("expected `(match <expr> (<pat> <stmts...>)+ [(else <stmts...>)])` in `{proc_name}`")
                     } else {
-                        let cond = parse_proc_expr(&clause[0], scope, None)?;
-                        cond.expect_bool()?;
-                        let mut b_raw = Vec::with_capacity(clause.len() - 1);
-                        for s in &clause[1..] {
-                            b_raw.push(s.as_list()?);
+                        format!("expected `(cond (<test> <stmts...>)+ [(else <stmts...>)])` in `{proc_name}`")
+                    }));
+                }
+                let scrut_opt = if is_match {
+                    let scrutinee = parse_proc_expr(&l[1], scope, None)?;
+                    let scrut_ty = scrutinee.expect_scalar().map_err(|e| l[1].err(e))?;
+                    if scrut_ty == HostScalarTy::F32 {
+                        return Err(l[1].err(format!(
+                            "`match` scrutinee in `{proc_name}` must be an integer scalar, got `f32`"
+                        )));
+                    }
+                    let scrut_ref = match &scrutinee {
+                        ProcExpr::Var(_, _) | ProcExpr::IntLit(_, _) => scrutinee,
+                        _ => {
+                            let tmp_name = format!("__match_val_{}", *match_seq);
+                            *match_seq += 1;
+                            out.push(ProcStmt::Let {
+                                name: tmp_name.clone(),
+                                ty: scrut_ty,
+                                init: scrutinee,
+                            });
+                            ProcExpr::Var(tmp_name, scrut_ty)
                         }
-                        let mut b_scope = scope.clone();
-                        let body = parse_stmt_block(&b_raw, &mut b_scope, proc_name, match_seq)?;
-                        branches.push((cond, body));
-                    }
-                }
-                let mut acc = else_acc;
-                for (cond, body) in branches.into_iter().rev() {
-                    acc = Some(match acc {
-                        None => vec![ProcStmt::When { cond, body }],
-                        Some(else_body) => vec![ProcStmt::IfStmt {
-                            cond,
-                            then_body: body,
-                            else_body,
-                        }],
-                    });
-                }
-                out.push(acc.unwrap().into_iter().next().unwrap());
-            }
-            "match" => {
-                if l.len() < 3 {
-                    return Err(l[0].err(format!(
-                        "expected `(match <expr> (<pat> <stmts...>)+ [(else <stmts...>)])` in `{proc_name}`"
-                    )));
-                }
-                let scrutinee = parse_proc_expr(&l[1], scope, None)?;
-                let scrut_ty = scrutinee.expect_scalar().map_err(|e| l[1].err(e))?;
-                if scrut_ty == HostScalarTy::F32 {
-                    return Err(l[1].err(format!(
-                        "`match` scrutinee in `{proc_name}` must be an integer scalar, got `f32`"
-                    )));
-                }
-                let scrut_ref = match &scrutinee {
-                    ProcExpr::Var(_, _) | ProcExpr::IntLit(_, _) => scrutinee,
-                    _ => {
-                        let tmp_name = format!("__match_val_{}", *match_seq);
-                        *match_seq += 1;
-                        out.push(ProcStmt::Let {
-                            name: tmp_name.clone(),
-                            ty: scrut_ty,
-                            init: scrutinee,
-                        });
-                        ProcExpr::Var(tmp_name, scrut_ty)
-                    }
+                    };
+                    Some((scrut_ref, scrut_ty))
+                } else {
+                    None
                 };
+                let clauses = if is_match { &l[2..] } else { &l[1..] };
                 let mut seen_pats: Vec<i128> = Vec::new();
                 let mut branches = Vec::new();
                 let mut else_acc: Option<Vec<ProcStmt>> = None;
-                for (idx, item) in l[2..].iter().enumerate() {
+                for (idx, item) in clauses.iter().enumerate() {
                     let clause = item.as_list()?;
                     if clause.len() < 2 {
                         return Err(item.err(format!(
-                            "each `match` branch in `{proc_name}` expects `(<pat|else> <stmts...>)`"
+                            "each `{head}` branch in `{proc_name}` expects `(<arm|else> <stmts...>)`"
                         )));
                     }
-                    let pat_atom = clause[0].as_atom().map_err(|e| clause[0].err(e))?;
-                    if pat_atom == "else" {
-                        if idx + 1 != l.len() - 2 {
+                    let mut b_raw = Vec::with_capacity(clause.len() - 1);
+                    for s in &clause[1..] {
+                        b_raw.push(s.as_list()?);
+                    }
+                    let mut b_scope = scope.clone();
+                    if clause[0].as_atom().ok() == Some("else") {
+                        if idx + 1 != clauses.len() {
                             return Err(clause[0].err(format!(
-                                "`else` must be the last branch in `match` of `{proc_name}`"
+                                "`else` must be the last branch in `{head}` of `{proc_name}`"
                             )));
                         }
                         if branches.is_empty() {
                             return Err(clause[0].err(format!(
-                                "`match` in `{proc_name}` requires at least one pattern branch before `else`"
+                                "`{head}` in `{proc_name}` requires at least one branch before `else`"
                             )));
                         }
-                        let mut e_raw = Vec::with_capacity(clause.len() - 1);
-                        for s in &clause[1..] {
-                            e_raw.push(s.as_list()?);
-                        }
-                        let mut e_scope = scope.clone();
-                        else_acc = Some(parse_stmt_block(&e_raw, &mut e_scope, proc_name, match_seq)?);
-                    } else {
+                        else_acc = Some(parse_stmt_block(&b_raw, &mut b_scope, proc_name, match_seq)?);
+                        continue;
+                    }
+                    let cond = if let Some((ref scrut_ref, scrut_ty)) = scrut_opt {
+                        let pat_atom = clause[0].as_atom().map_err(|e| clause[0].err(e))?;
                         let pat_val = if let Some(cdef) = scope.find_const(pat_atom) {
                             match cdef.val {
                                 HostConstVal::Int(iv) => iv,
@@ -2010,20 +1932,19 @@ fn parse_stmt_block(
                             )));
                         }
                         seen_pats.push(pat_val);
-                        let cond = ProcExpr::Cmp(
-                            ProcRelOp::Eq,
+                        ProcExpr::Cmp(
+                            RelOp::Eq,
                             Box::new(scrut_ref.clone()),
                             Box::new(ProcExpr::IntLit(pat_val, scrut_ty)),
                             scrut_ty,
-                        );
-                        let mut b_raw = Vec::with_capacity(clause.len() - 1);
-                        for s in &clause[1..] {
-                            b_raw.push(s.as_list()?);
-                        }
-                        let mut b_scope = scope.clone();
-                        let body = parse_stmt_block(&b_raw, &mut b_scope, proc_name, match_seq)?;
-                        branches.push((cond, body));
-                    }
+                        )
+                    } else {
+                        let c = parse_proc_expr(&clause[0], scope, None)?;
+                        c.expect_bool()?;
+                        c
+                    };
+                    let body = parse_stmt_block(&b_raw, &mut b_scope, proc_name, match_seq)?;
+                    branches.push((cond, body));
                 }
                 let mut acc = else_acc;
                 for (cond, body) in branches.into_iter().rev() {
@@ -2394,26 +2315,6 @@ fn parse_proc_expr(
             }
             Ok(ProcExpr::Abs(Box::new(e), ty))
         }
-        "clamp_i32" => {
-            if args.len() != 3 {
-                return Err(s.err("`clamp_i32(x, lo, hi)` expects 3 arguments"));
-            }
-            let x = parse_proc_expr(&args[0], scope, Some(HostScalarTy::I32))?;
-            let lo = parse_proc_expr(&args[1], scope, Some(HostScalarTy::I32))?;
-            let hi = parse_proc_expr(&args[2], scope, Some(HostScalarTy::I32))?;
-            if x.expect_scalar()? != HostScalarTy::I32
-                || lo.expect_scalar()? != HostScalarTy::I32
-                || hi.expect_scalar()? != HostScalarTy::I32
-            {
-                return Err(s.err("all arguments to `clamp_i32` must be `i32`"));
-            }
-            Ok(ProcExpr::Clamp {
-                x: Box::new(x),
-                lo: Box::new(lo),
-                hi: Box::new(hi),
-                ty: HostScalarTy::I32,
-            })
-        }
         "clamp" => {
             if args.len() != 3 {
                 return Err(s.err("`clamp(x, lo, hi)` expects 3 arguments"));
@@ -2526,12 +2427,12 @@ fn parse_proc_expr(
                 return Err(format!("comparison `{head}` expects 2 arguments"));
             }
             let rop = match head {
-                "=" | "==" => ProcRelOp::Eq,
-                "!=" => ProcRelOp::Ne,
-                "<" => ProcRelOp::Lt,
-                "<=" => ProcRelOp::Le,
-                ">" => ProcRelOp::Gt,
-                _ => ProcRelOp::Ge,
+                "=" | "==" => RelOp::Eq,
+                "!=" => RelOp::Ne,
+                "<" => RelOp::Lt,
+                "<=" => RelOp::Le,
+                ">" => RelOp::Gt,
+                _ => RelOp::Ge,
             };
             let (lhs, rhs, ty) = parse_typed_scalar_pair(&args[0], &args[1], scope, None)?;
             Ok(ProcExpr::Cmp(rop, Box::new(lhs), Box::new(rhs), ty))

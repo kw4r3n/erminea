@@ -109,15 +109,9 @@ typedef struct ErmineaBundleSpec {
     const char      *kernel_name;
     const char      *cpu_so_path;
     const char      *cpu_ciface_symbol;
-    const uint32_t  *spirv_words;
-    size_t           spirv_word_count;
-    const char      *gpu_entry_name;
     uint32_t         num_hot_columns;
     uint32_t         tile_steps;
     uint32_t         cpu_simd_lanes;
-    uint32_t         gpu_workgroup_size;
-    bool             gpu_tree_reduce;
-    bool             gpu_single_workgroup;
     bool             device_local_vram;
     bool             gpu_dynamic_capacity;
     bool             cpu_dynamic_capacity;
@@ -128,8 +122,6 @@ typedef struct ErmineaBundleSpec {
     const uint32_t  *default_param_words;
     uint32_t         num_reduces;
     ErmineaReduceOp  reduce_ops[ERMINEA_MAX_REDUCES];
-    bool                        has_col_mutated_mask;
-    uint32_t                    col_mutated_mask;
     uint32_t                    num_kernels;
     const ErmineaKernelGpuDesc *gpu_kernels;
 } ErmineaBundleSpec;
@@ -637,28 +629,76 @@ static inline bool erminea_find_mem_type(
     memcpy((void *)&rt->vk.field, (const void *)&fp_, sizeof(fp_)); \
 } while (0)
 
-static inline bool erminea_init_vulkan_pipeline(ErmineaRuntime *rt) {
-    const bool has_multi = (rt->spec.num_kernels > 0u && rt->spec.gpu_kernels != NULL);
-    const bool has_single = (rt->spec.spirv_words != NULL &&
-                             rt->spec.spirv_word_count >= 5 &&
-                             rt->spec.spirv_words[0] == ERMINEA_SPIRV_MAGIC);
-    if (!has_multi && !has_single) {
+static inline bool erminea_vk_alloc_buf(
+    const ErmineaRuntime *rt,
+    ErmineaVkDeviceSize size,
+    uint32_t usage,
+    uint32_t req_flags,
+    uint32_t forbid_flags,
+    ErmineaVkNonDispatchHandle *out_buf,
+    ErmineaVkNonDispatchHandle *out_mem
+) {
+    ErmineaVkBufferCreateInfo bci = {
+        .sType = ERMINEA_VK_STYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = usage,
+        .sharingMode = 0
+    };
+    if (rt->vk.CreateBuffer(rt->vk_device, &bci, NULL, out_buf) != ERMINEA_VK_SUCCESS) return false;
+    ErmineaVkMemoryRequirements req;
+    rt->vk.GetBufferMemoryRequirements(rt->vk_device, *out_buf, &req);
+    uint32_t mtype = 0;
+    if (!erminea_find_mem_type(&rt->vk_mem_props, req.memoryTypeBits, req_flags, forbid_flags, &mtype)) {
+        rt->vk.DestroyBuffer(rt->vk_device, *out_buf, NULL);
+        *out_buf = 0;
         return false;
     }
-    if (has_multi) {
-        if (rt->spec.num_kernels > ERMINEA_MAX_KERNELS) return false;
-        bool any_valid = false;
-        for (uint32_t k = 0; k < rt->spec.num_kernels; ++k) {
-            const ErmineaKernelGpuDesc *kd = &rt->spec.gpu_kernels[k];
-            if (!kd->spirv_words && kd->spirv_word_count == 0u) continue;
-            if (!kd->spirv_words || kd->spirv_word_count < 5u ||
-                kd->spirv_words[0] != ERMINEA_SPIRV_MAGIC) {
-                return false;
-            }
-            any_valid = true;
-        }
-        if (!any_valid) return false;
+    ErmineaVkMemoryAllocInfo mai = {
+        .sType = ERMINEA_VK_STYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size,
+        .memoryTypeIndex = mtype
+    };
+    if (rt->vk.AllocateMemory(rt->vk_device, &mai, NULL, out_mem) != ERMINEA_VK_SUCCESS ||
+        rt->vk.BindBufferMemory(rt->vk_device, *out_buf, *out_mem, 0) != ERMINEA_VK_SUCCESS) {
+        if (*out_mem) { rt->vk.FreeMemory(rt->vk_device, *out_mem, NULL); *out_mem = 0; }
+        rt->vk.DestroyBuffer(rt->vk_device, *out_buf, NULL);
+        *out_buf = 0;
+        return false;
     }
+    return true;
+}
+
+static inline void erminea_vk_barrier(
+    const ErmineaRuntime *rt,
+    uint32_t src_stage,
+    uint32_t dst_stage,
+    uint32_t src_access,
+    uint32_t dst_access
+) {
+    ErmineaVkMemoryBarrier b = {
+        .sType = ERMINEA_VK_STYPE_MEMORY_BARRIER,
+        .srcAccessMask = src_access,
+        .dstAccessMask = dst_access
+    };
+    rt->vk.CmdPipelineBarrier(rt->vk_cmd_buf, src_stage, dst_stage, 0, 1, &b, 0, NULL, 0, NULL);
+}
+
+static inline bool erminea_init_vulkan_pipeline(ErmineaRuntime *rt) {
+    if (rt->spec.num_kernels == 0u || rt->spec.gpu_kernels == NULL ||
+        rt->spec.num_kernels > ERMINEA_MAX_KERNELS) {
+        return false;
+    }
+    bool any_valid = false;
+    for (uint32_t k = 0; k < rt->spec.num_kernels; ++k) {
+        const ErmineaKernelGpuDesc *kd = &rt->spec.gpu_kernels[k];
+        if (!kd->spirv_words && kd->spirv_word_count == 0u) continue;
+        if (!kd->spirv_words || kd->spirv_word_count < 5u ||
+            kd->spirv_words[0] != ERMINEA_SPIRV_MAGIC) {
+            return false;
+        }
+        any_valid = true;
+    }
+    if (!any_valid) return false;
     rt->vk_loader_handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!rt->vk_loader_handle) return false;
 
@@ -850,61 +890,36 @@ static inline bool erminea_init_vulkan_pipeline(ErmineaRuntime *rt) {
     };
     if (rt->vk.CreatePipelineLayout(rt->vk_device, &plci, NULL, &rt->vk_pipe_layout) != ERMINEA_VK_SUCCESS) return false;
 
-    if (rt->spec.num_kernels > 0u && rt->spec.gpu_kernels != NULL) {
-        if (rt->spec.num_kernels > ERMINEA_MAX_KERNELS) return false;
-        bool created_any = false;
-        uint32_t first_idx = 0u;
-        for (uint32_t k = 0; k < rt->spec.num_kernels; ++k) {
-            const ErmineaKernelGpuDesc *kd = &rt->spec.gpu_kernels[k];
-            if (!kd->spirv_words || kd->spirv_word_count == 0u) continue;
-            ErmineaVkShaderModuleCreateInfo k_smci = {
-                .sType = ERMINEA_VK_STYPE_SHADER_MODULE_CREATE_INFO,
-                .codeSize = kd->spirv_word_count * sizeof(uint32_t),
-                .pCode = kd->spirv_words
-            };
-            if (rt->vk.CreateShaderModule(rt->vk_device, &k_smci, NULL, &rt->vk_kernel_shader_mods[k]) != ERMINEA_VK_SUCCESS) return false;
-            ErmineaVkComputePipelineCreateInfo k_cp = {
-                .sType = ERMINEA_VK_STYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                .stage = {
-                    .sType = ERMINEA_VK_STYPE_SHADER_STAGE_CREATE_INFO,
-                    .stage = ERMINEA_VK_SHADER_STAGE_COMPUTE_BIT,
-                    .module = rt->vk_kernel_shader_mods[k],
-                    .pName = kd->gpu_entry_name ? kd->gpu_entry_name : "main"
-                },
-                .layout = rt->vk_pipe_layout
-            };
-            if (rt->vk.CreateComputePipelines(rt->vk_device, 0, 1, &k_cp, NULL, &rt->vk_kernel_pipelines[k]) != ERMINEA_VK_SUCCESS) return false;
-            if (!created_any) {
-                first_idx = k;
-                created_any = true;
-            }
+    bool created_any = false;
+    uint32_t first_idx = 0u;
+    for (uint32_t k = 0; k < rt->spec.num_kernels; ++k) {
+        const ErmineaKernelGpuDesc *kd = &rt->spec.gpu_kernels[k];
+        if (!kd->spirv_words || kd->spirv_word_count == 0u) continue;
+        ErmineaVkShaderModuleCreateInfo k_smci = {
+            .sType = ERMINEA_VK_STYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = kd->spirv_word_count * sizeof(uint32_t),
+            .pCode = kd->spirv_words
+        };
+        if (rt->vk.CreateShaderModule(rt->vk_device, &k_smci, NULL, &rt->vk_kernel_shader_mods[k]) != ERMINEA_VK_SUCCESS) return false;
+        ErmineaVkComputePipelineCreateInfo k_cp = {
+            .sType = ERMINEA_VK_STYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = {
+                .sType = ERMINEA_VK_STYPE_SHADER_STAGE_CREATE_INFO,
+                .stage = ERMINEA_VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = rt->vk_kernel_shader_mods[k],
+                .pName = kd->gpu_entry_name ? kd->gpu_entry_name : "main"
+            },
+            .layout = rt->vk_pipe_layout
+        };
+        if (rt->vk.CreateComputePipelines(rt->vk_device, 0, 1, &k_cp, NULL, &rt->vk_kernel_pipelines[k]) != ERMINEA_VK_SUCCESS) return false;
+        if (!created_any) {
+            first_idx = k;
+            created_any = true;
         }
-        if (!created_any) return false;
-        rt->vk_shader_mod = rt->vk_kernel_shader_mods[first_idx];
-        rt->vk_pipeline = rt->vk_kernel_pipelines[first_idx];
-        return true;
     }
-
-    ErmineaVkShaderModuleCreateInfo smci = {
-        .sType = ERMINEA_VK_STYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = rt->spec.spirv_word_count * sizeof(uint32_t),
-        .pCode = rt->spec.spirv_words
-    };
-    if (rt->vk.CreateShaderModule(rt->vk_device, &smci, NULL, &rt->vk_shader_mod) != ERMINEA_VK_SUCCESS) return false;
-
-    ErmineaVkComputePipelineCreateInfo cp_info = {
-        .sType = ERMINEA_VK_STYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage = {
-            .sType = ERMINEA_VK_STYPE_SHADER_STAGE_CREATE_INFO,
-            .stage = ERMINEA_VK_SHADER_STAGE_COMPUTE_BIT,
-            .module = rt->vk_shader_mod,
-            .pName = rt->spec.gpu_entry_name ? rt->spec.gpu_entry_name : "main"
-        },
-        .layout = rt->vk_pipe_layout
-    };
-    if (rt->vk.CreateComputePipelines(rt->vk_device, 0, 1, &cp_info, NULL, &rt->vk_pipeline) != ERMINEA_VK_SUCCESS) {
-        return false;
-    }
+    if (!created_any) return false;
+    rt->vk_shader_mod = rt->vk_kernel_shader_mods[first_idx];
+    rt->vk_pipeline = rt->vk_kernel_pipelines[first_idx];
     return true;
 }
 
@@ -935,30 +950,19 @@ static inline bool erminea_ensure_gpu_cache(ErmineaRuntime *rt, size_t capacity,
 
     if (capacity > (size_t)UINT32_MAX) return false;
     size_t raw_out_elems = 0u;
-    if (rt->spec.num_kernels > 0u && rt->spec.gpu_kernels != NULL) {
-        for (uint32_t k = 0; k < rt->spec.num_kernels; ++k) {
-            const ErmineaKernelGpuDesc *kd = &rt->spec.gpu_kernels[k];
-            const uint32_t kwg = kd->gpu_workgroup_size ? kd->gpu_workgroup_size : 64u;
-            const uint32_t knw = kd->gpu_single_workgroup ? 1u : (uint32_t)((capacity + kwg - 1u) / kwg);
-            if (knw > 65535u) return false;
-            const size_t kstride = (kd->gpu_tree_reduce || kd->gpu_single_workgroup) ? (size_t)knw : capacity;
-            const uint32_t kts = kd->tile_steps ? kd->tile_steps : 1u;
-            const uint32_t kout_k = (kd->num_reduces > 1u && kd->num_reduces <= ERMINEA_MAX_REDUCES) ? kd->num_reduces : 1u;
-            if ((size_t)kts > SIZE_MAX / (size_t)kout_k) return false;
-            if (kstride > 0u && (size_t)kts * (size_t)kout_k > SIZE_MAX / kstride) return false;
-            const size_t kelem = (size_t)kts * (size_t)kout_k * kstride;
-            if (kelem > raw_out_elems) raw_out_elems = kelem;
-        }
-    } else {
-        const uint32_t wg = rt->spec.gpu_workgroup_size ? rt->spec.gpu_workgroup_size : 64u;
-        const uint32_t num_wgs = rt->spec.gpu_single_workgroup ? 1u : (uint32_t)((capacity + wg - 1u) / wg);
-        const size_t stride = (rt->spec.gpu_tree_reduce || rt->spec.gpu_single_workgroup) ? (size_t)num_wgs : capacity;
-        const uint32_t ts = rt->spec.tile_steps ? rt->spec.tile_steps : 1u;
-        const uint32_t out_k = (rt->spec.num_reduces > 1u && rt->spec.num_reduces <= ERMINEA_MAX_REDUCES) ? rt->spec.num_reduces : 1u;
-        if (num_wgs > 65535u) return false;
-        if ((size_t)ts > SIZE_MAX / (size_t)out_k) return false;
-        if (stride > 0u && (size_t)ts * (size_t)out_k > SIZE_MAX / stride) return false;
-        raw_out_elems = (size_t)ts * (size_t)out_k * stride;
+    if (rt->spec.num_kernels == 0u || rt->spec.gpu_kernels == NULL) return false;
+    for (uint32_t k = 0; k < rt->spec.num_kernels; ++k) {
+        const ErmineaKernelGpuDesc *kd = &rt->spec.gpu_kernels[k];
+        const uint32_t kwg = kd->gpu_workgroup_size ? kd->gpu_workgroup_size : 64u;
+        const uint32_t knw = kd->gpu_single_workgroup ? 1u : (uint32_t)((capacity + kwg - 1u) / kwg);
+        if (knw > 65535u) return false;
+        const size_t kstride = (kd->gpu_tree_reduce || kd->gpu_single_workgroup) ? (size_t)knw : capacity;
+        const uint32_t kts = kd->tile_steps ? kd->tile_steps : 1u;
+        const uint32_t kout_k = (kd->num_reduces > 1u && kd->num_reduces <= ERMINEA_MAX_REDUCES) ? kd->num_reduces : 1u;
+        if ((size_t)kts > SIZE_MAX / (size_t)kout_k) return false;
+        if (kstride > 0u && (size_t)kts * (size_t)kout_k > SIZE_MAX / kstride) return false;
+        const size_t kelem = (size_t)kts * (size_t)kout_k * kstride;
+        if (kelem > raw_out_elems) raw_out_elems = kelem;
     }
     if (raw_out_elems == 0u) raw_out_elems = 1u;
     if (raw_out_elems > SIZE_MAX / (size_t)req_tiles || (raw_out_elems * (size_t)req_tiles) > SIZE_MAX / sizeof(uint32_t)) return false;
@@ -973,53 +977,22 @@ static inline bool erminea_ensure_gpu_cache(ErmineaRuntime *rt, size_t capacity,
         rt->cache.sizes[i] = (ErmineaVkDeviceSize)((dev_elems ? dev_elems : 1u) * sizeof(uint32_t));
         const ErmineaVkDeviceSize stg_bytes = (ErmineaVkDeviceSize)((stg_elems ? stg_elems : 1u) * sizeof(uint32_t));
 
-        ErmineaVkBufferCreateInfo stg_bci = {
-            .sType = ERMINEA_VK_STYPE_BUFFER_CREATE_INFO,
-            .size  = stg_bytes,
-            .usage = ERMINEA_VK_BUF_STORAGE_BUFFER_BIT | ERMINEA_VK_BUF_TRANSFER_SRC_BIT | ERMINEA_VK_BUF_TRANSFER_DST_BIT
-        };
-        if (rt->vk.CreateBuffer(rt->vk_device, &stg_bci, NULL, &rt->cache.stg_buf[i]) != ERMINEA_VK_SUCCESS) goto fail;
-
-        ErmineaVkMemoryRequirements req;
-        rt->vk.GetBufferMemoryRequirements(rt->vk_device, rt->cache.stg_buf[i], &req);
-        uint32_t mtype = 0;
-        /* Prefer HOST_CACHED coherent RAM so D2H CPU readback hits L1/L2 cache instead of uncached WC! */
-        if (!erminea_find_mem_type(&rt->vk_mem_props, req.memoryTypeBits,
-                                  ERMINEA_VK_MEM_HOST_VISIBLE_BIT | ERMINEA_VK_MEM_HOST_COHERENT_BIT | ERMINEA_VK_MEM_HOST_CACHED_BIT, 0, &mtype) &&
-            !erminea_find_mem_type(&rt->vk_mem_props, req.memoryTypeBits,
-                                  ERMINEA_VK_MEM_HOST_VISIBLE_BIT | ERMINEA_VK_MEM_HOST_COHERENT_BIT, 0, &mtype)) {
+        const uint32_t buf_usage = ERMINEA_VK_BUF_STORAGE_BUFFER_BIT | ERMINEA_VK_BUF_TRANSFER_SRC_BIT | ERMINEA_VK_BUF_TRANSFER_DST_BIT;
+        const uint32_t hc_flags = ERMINEA_VK_MEM_HOST_VISIBLE_BIT | ERMINEA_VK_MEM_HOST_COHERENT_BIT;
+        if (!erminea_vk_alloc_buf(rt, stg_bytes, buf_usage, hc_flags | ERMINEA_VK_MEM_HOST_CACHED_BIT, 0,
+                                  &rt->cache.stg_buf[i], &rt->cache.stg_mem[i]) &&
+            !erminea_vk_alloc_buf(rt, stg_bytes, buf_usage, hc_flags, 0,
+                                  &rt->cache.stg_buf[i], &rt->cache.stg_mem[i])) {
             goto fail;
         }
-        ErmineaVkMemoryAllocInfo mai = {
-            .sType = ERMINEA_VK_STYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = req.size,
-            .memoryTypeIndex = mtype
-        };
-        if (rt->vk.AllocateMemory(rt->vk_device, &mai, NULL, &rt->cache.stg_mem[i]) != ERMINEA_VK_SUCCESS) goto fail;
-        if (rt->vk.BindBufferMemory(rt->vk_device, rt->cache.stg_buf[i], rt->cache.stg_mem[i], 0) != ERMINEA_VK_SUCCESS) goto fail;
         if (rt->vk.MapMemory(rt->vk_device, rt->cache.stg_mem[i], 0, stg_bytes, 0, &rt->cache.mapped[i]) != ERMINEA_VK_SUCCESS) goto fail;
 
         if (all_dev_local) {
-            ErmineaVkBufferCreateInfo dev_bci = stg_bci;
-            dev_bci.size = rt->cache.sizes[i];
-            if (rt->vk.CreateBuffer(rt->vk_device, &dev_bci, NULL, &rt->cache.dev_buf[i]) == ERMINEA_VK_SUCCESS) {
-                ErmineaVkMemoryRequirements dreq;
-                rt->vk.GetBufferMemoryRequirements(rt->vk_device, rt->cache.dev_buf[i], &dreq);
-                uint32_t dtype = 0;
-                if (erminea_find_mem_type(&rt->vk_mem_props, dreq.memoryTypeBits,
-                                         ERMINEA_VK_MEM_DEVICE_LOCAL_BIT, ERMINEA_VK_MEM_HOST_VISIBLE_BIT, &dtype) ||
-                    erminea_find_mem_type(&rt->vk_mem_props, dreq.memoryTypeBits,
-                                         ERMINEA_VK_MEM_DEVICE_LOCAL_BIT, 0, &dtype)) {
-                    ErmineaVkMemoryAllocInfo dmai = {
-                        .sType = ERMINEA_VK_STYPE_MEMORY_ALLOCATE_INFO,
-                        .allocationSize = dreq.size,
-                        .memoryTypeIndex = dtype
-                    };
-                    if (rt->vk.AllocateMemory(rt->vk_device, &dmai, NULL, &rt->cache.dev_mem[i]) == ERMINEA_VK_SUCCESS &&
-                        rt->vk.BindBufferMemory(rt->vk_device, rt->cache.dev_buf[i], rt->cache.dev_mem[i], 0) == ERMINEA_VK_SUCCESS) {
-                        continue;
-                    }
-                }
+            if (erminea_vk_alloc_buf(rt, rt->cache.sizes[i], buf_usage, ERMINEA_VK_MEM_DEVICE_LOCAL_BIT, ERMINEA_VK_MEM_HOST_VISIBLE_BIT,
+                                     &rt->cache.dev_buf[i], &rt->cache.dev_mem[i]) ||
+                erminea_vk_alloc_buf(rt, rt->cache.sizes[i], buf_usage, ERMINEA_VK_MEM_DEVICE_LOCAL_BIT, 0,
+                                     &rt->cache.dev_buf[i], &rt->cache.dev_mem[i])) {
+                continue;
             }
             for (uint32_t j = 0; j <= i; ++j) {
                 if (rt->cache.dev_buf[j]) { rt->vk.DestroyBuffer(rt->vk_device, rt->cache.dev_buf[j], NULL); rt->cache.dev_buf[j] = 0; }
@@ -1046,29 +1019,13 @@ static inline bool erminea_ensure_gpu_cache(ErmineaRuntime *rt, size_t capacity,
     };
     if (rt->vk.AllocateDescriptorSets(rt->vk_device, &dsai, &rt->cache.desc_set) != ERMINEA_VK_SUCCESS) goto fail;
 
-    /* Ensure out_buf always has a scratch dev_buf even when !all_dev_local so multi-tile copies work. */
     if (!all_dev_local && !rt->cache.dev_buf[out_slot]) {
-        ErmineaVkBufferCreateInfo out_dev_bci = {
-            .sType = ERMINEA_VK_STYPE_BUFFER_CREATE_INFO,
-            .size = rt->cache.sizes[out_slot],
-            .usage = ERMINEA_VK_BUF_STORAGE_BUFFER_BIT | ERMINEA_VK_BUF_TRANSFER_SRC_BIT | ERMINEA_VK_BUF_TRANSFER_DST_BIT,
-            .sharingMode = 0
-        };
-        if (rt->vk.CreateBuffer(rt->vk_device, &out_dev_bci, NULL, &rt->cache.dev_buf[out_slot]) != ERMINEA_VK_SUCCESS) goto fail;
-        ErmineaVkMemoryRequirements oreq;
-        rt->vk.GetBufferMemoryRequirements(rt->vk_device, rt->cache.dev_buf[out_slot], &oreq);
-        uint32_t omtype = 0;
-        if (!erminea_find_mem_type(&rt->vk_mem_props, oreq.memoryTypeBits,
-                                   ERMINEA_VK_MEM_HOST_VISIBLE_BIT | ERMINEA_VK_MEM_HOST_COHERENT_BIT, 0, &omtype)) {
+        if (!erminea_vk_alloc_buf(rt, rt->cache.sizes[out_slot],
+                                  ERMINEA_VK_BUF_STORAGE_BUFFER_BIT | ERMINEA_VK_BUF_TRANSFER_SRC_BIT | ERMINEA_VK_BUF_TRANSFER_DST_BIT,
+                                  ERMINEA_VK_MEM_HOST_VISIBLE_BIT | ERMINEA_VK_MEM_HOST_COHERENT_BIT, 0,
+                                  &rt->cache.dev_buf[out_slot], &rt->cache.dev_mem[out_slot])) {
             goto fail;
         }
-        ErmineaVkMemoryAllocInfo omai = {
-            .sType = ERMINEA_VK_STYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = oreq.size,
-            .memoryTypeIndex = omtype
-        };
-        if (rt->vk.AllocateMemory(rt->vk_device, &omai, NULL, &rt->cache.dev_mem[out_slot]) != ERMINEA_VK_SUCCESS) goto fail;
-        if (rt->vk.BindBufferMemory(rt->vk_device, rt->cache.dev_buf[out_slot], rt->cache.dev_mem[out_slot], 0) != ERMINEA_VK_SUCCESS) goto fail;
     }
 
     ErmineaVkDescBufferInfo binfos[ERMINEA_MAX_BINDINGS];
@@ -1334,25 +1291,10 @@ static inline int erminea_rt_dispatch_kernel_tiles(
     for (uint32_t i = 0; i < rt->spec.num_hot_columns; ++i) {
         if (!hot_column_ptrs[i]) return -1;
     }
-    ErmineaVkNonDispatchHandle pipeline = rt->vk_pipeline;
-    ErmineaKernelGpuDesc kdesc;
-    memset(&kdesc, 0, sizeof(kdesc));
-    if (rt->spec.num_kernels > 0u && rt->spec.gpu_kernels != NULL) {
-        if (kernel_idx >= rt->spec.num_kernels || !rt->vk_kernel_pipelines[kernel_idx]) return -1;
-        kdesc = rt->spec.gpu_kernels[kernel_idx];
-        pipeline = rt->vk_kernel_pipelines[kernel_idx];
-    } else {
-        if (kernel_idx != 0u) return -1;
-        kdesc.tile_steps = rt->spec.tile_steps;
-        kdesc.gpu_workgroup_size = rt->spec.gpu_workgroup_size;
-        kdesc.gpu_tree_reduce = rt->spec.gpu_tree_reduce;
-        kdesc.gpu_single_workgroup = rt->spec.gpu_single_workgroup;
-        kdesc.reduce_op = rt->spec.reduce_op;
-        kdesc.num_reduces = rt->spec.num_reduces;
-        memcpy(kdesc.reduce_ops, rt->spec.reduce_ops, sizeof(kdesc.reduce_ops));
-        kdesc.has_col_mutated_mask = rt->spec.has_col_mutated_mask;
-        kdesc.col_mutated_mask = rt->spec.col_mutated_mask;
-    }
+    if (rt->spec.num_kernels == 0u || rt->spec.gpu_kernels == NULL ||
+        kernel_idx >= rt->spec.num_kernels || !rt->vk_kernel_pipelines[kernel_idx]) return -1;
+    const ErmineaKernelGpuDesc kdesc = rt->spec.gpu_kernels[kernel_idx];
+    const ErmineaVkNonDispatchHandle pipeline = rt->vk_kernel_pipelines[kernel_idx];
     if (!erminea_ensure_gpu_cache(rt, capacity, num_tiles)) return -2;
 
     const bool has_mut_mask = kdesc.has_col_mutated_mask;
@@ -1414,14 +1356,9 @@ static inline int erminea_rt_dispatch_kernel_tiles(
             ErmineaVkBufferCopy reg = { 0, 0, rt->cache.sizes[i] };
             rt->vk.CmdCopyBuffer(rt->vk_cmd_buf, rt->cache.stg_buf[i], rt->cache.dev_buf[i], 1, &reg);
         }
-        ErmineaVkMemoryBarrier post_h2d = {
-            .sType = ERMINEA_VK_STYPE_MEMORY_BARRIER,
-            .srcAccessMask = ERMINEA_VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = ERMINEA_VK_ACCESS_SHADER_READ_BIT | ERMINEA_VK_ACCESS_SHADER_WRITE_BIT
-        };
-        rt->vk.CmdPipelineBarrier(rt->vk_cmd_buf,
-                                  ERMINEA_VK_STAGE_TRANSFER_BIT,
-                                  ERMINEA_VK_STAGE_COMPUTE_SHADER_BIT, 0, 1, &post_h2d, 0, NULL, 0, NULL);
+        erminea_vk_barrier(rt, ERMINEA_VK_STAGE_TRANSFER_BIT, ERMINEA_VK_STAGE_COMPUTE_SHADER_BIT,
+                           ERMINEA_VK_ACCESS_TRANSFER_WRITE_BIT,
+                           ERMINEA_VK_ACCESS_SHADER_READ_BIT | ERMINEA_VK_ACCESS_SHADER_WRITE_BIT);
     }
 
     if (rt->vk_query_pool) {
@@ -1434,14 +1371,8 @@ static inline int erminea_rt_dispatch_kernel_tiles(
 
     for (uint32_t t = 0; t < num_tiles; ++t) {
         if (t > 0u) {
-            ErmineaVkMemoryBarrier pre_fill = {
-                .sType = ERMINEA_VK_STYPE_MEMORY_BARRIER,
-                .srcAccessMask = ERMINEA_VK_ACCESS_TRANSFER_READ_BIT,
-                .dstAccessMask = ERMINEA_VK_ACCESS_TRANSFER_WRITE_BIT
-            };
-            rt->vk.CmdPipelineBarrier(rt->vk_cmd_buf,
-                                      ERMINEA_VK_STAGE_TRANSFER_BIT,
-                                      ERMINEA_VK_STAGE_TRANSFER_BIT, 0, 1, &pre_fill, 0, NULL, 0, NULL);
+            erminea_vk_barrier(rt, ERMINEA_VK_STAGE_TRANSFER_BIT, ERMINEA_VK_STAGE_TRANSFER_BIT,
+                               ERMINEA_VK_ACCESS_TRANSFER_READ_BIT, ERMINEA_VK_ACCESS_TRANSFER_WRITE_BIT);
         }
         /* Clear out_buf directly in VRAM at 912 GB/s using vkCmdFillBuffer */
         if (num_reds <= 1u) {
@@ -1458,28 +1389,17 @@ static inline int erminea_rt_dispatch_kernel_tiles(
                 }
             }
         }
-        ErmineaVkMemoryBarrier pre_comp = {
-            .sType = ERMINEA_VK_STYPE_MEMORY_BARRIER,
-            .srcAccessMask = ERMINEA_VK_ACCESS_TRANSFER_WRITE_BIT | ERMINEA_VK_ACCESS_SHADER_WRITE_BIT,
-            .dstAccessMask = ERMINEA_VK_ACCESS_SHADER_READ_BIT | ERMINEA_VK_ACCESS_SHADER_WRITE_BIT
-        };
-        rt->vk.CmdPipelineBarrier(rt->vk_cmd_buf,
-                                  ERMINEA_VK_STAGE_TRANSFER_BIT | ERMINEA_VK_STAGE_COMPUTE_SHADER_BIT,
-                                  ERMINEA_VK_STAGE_COMPUTE_SHADER_BIT, 0, 1, &pre_comp, 0, NULL, 0, NULL);
+        erminea_vk_barrier(rt, ERMINEA_VK_STAGE_TRANSFER_BIT | ERMINEA_VK_STAGE_COMPUTE_SHADER_BIT,
+                           ERMINEA_VK_STAGE_COMPUTE_SHADER_BIT,
+                           ERMINEA_VK_ACCESS_TRANSFER_WRITE_BIT | ERMINEA_VK_ACCESS_SHADER_WRITE_BIT,
+                           ERMINEA_VK_ACCESS_SHADER_READ_BIT | ERMINEA_VK_ACCESS_SHADER_WRITE_BIT);
 
         rt->vk.CmdDispatch(rt->vk_cmd_buf, num_wgs ? num_wgs : 1u, 1, 1);
 
-        {
-            ErmineaVkMemoryBarrier pre_out_copy = {
-                .sType = ERMINEA_VK_STYPE_MEMORY_BARRIER,
-                .srcAccessMask = ERMINEA_VK_ACCESS_SHADER_WRITE_BIT,
-                .dstAccessMask = ERMINEA_VK_ACCESS_TRANSFER_READ_BIT
-            };
-            rt->vk.CmdPipelineBarrier(rt->vk_cmd_buf, ERMINEA_VK_STAGE_COMPUTE_SHADER_BIT,
-                                      ERMINEA_VK_STAGE_TRANSFER_BIT, 0, 1, &pre_out_copy, 0, NULL, 0, NULL);
-            ErmineaVkBufferCopy out_reg = { 0, (ErmineaVkDeviceSize)t * tile_out_bytes, tile_out_bytes };
-            rt->vk.CmdCopyBuffer(rt->vk_cmd_buf, rt->cache.dev_buf[out_slot], rt->cache.stg_buf[out_slot], 1, &out_reg);
-        }
+        erminea_vk_barrier(rt, ERMINEA_VK_STAGE_COMPUTE_SHADER_BIT, ERMINEA_VK_STAGE_TRANSFER_BIT,
+                           ERMINEA_VK_ACCESS_SHADER_WRITE_BIT, ERMINEA_VK_ACCESS_TRANSFER_READ_BIT);
+        ErmineaVkBufferCopy out_reg = { 0, (ErmineaVkDeviceSize)t * tile_out_bytes, tile_out_bytes };
+        rt->vk.CmdCopyBuffer(rt->vk_cmd_buf, rt->cache.dev_buf[out_slot], rt->cache.stg_buf[out_slot], 1, &out_reg);
     }
 
     if (rt->vk_query_pool) {
@@ -1487,34 +1407,20 @@ static inline int erminea_rt_dispatch_kernel_tiles(
     }
 
     if (all_dev_local) {
-        ErmineaVkMemoryBarrier pre_col_d2h = {
-            .sType = ERMINEA_VK_STYPE_MEMORY_BARRIER,
-            .srcAccessMask = ERMINEA_VK_ACCESS_SHADER_WRITE_BIT,
-            .dstAccessMask = ERMINEA_VK_ACCESS_TRANSFER_READ_BIT
-        };
-        rt->vk.CmdPipelineBarrier(rt->vk_cmd_buf, ERMINEA_VK_STAGE_COMPUTE_SHADER_BIT,
-                                  ERMINEA_VK_STAGE_TRANSFER_BIT, 0, 1, &pre_col_d2h, 0, NULL, 0, NULL);
+        erminea_vk_barrier(rt, ERMINEA_VK_STAGE_COMPUTE_SHADER_BIT, ERMINEA_VK_STAGE_TRANSFER_BIT,
+                           ERMINEA_VK_ACCESS_SHADER_WRITE_BIT, ERMINEA_VK_ACCESS_TRANSFER_READ_BIT);
         for (uint32_t i = 0; i < out_slot; ++i) {
             if (has_mut_mask && (i >= 32u || (mut_mask & (1u << i)) == 0u)) continue;
             ErmineaVkBufferCopy reg = { 0, 0, rt->cache.sizes[i] };
             rt->vk.CmdCopyBuffer(rt->vk_cmd_buf, rt->cache.dev_buf[i], rt->cache.stg_buf[i], 1, &reg);
         }
-        ErmineaVkMemoryBarrier post_d2h = {
-            .sType = ERMINEA_VK_STYPE_MEMORY_BARRIER,
-            .srcAccessMask = ERMINEA_VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = ERMINEA_VK_ACCESS_HOST_READ_BIT
-        };
-        rt->vk.CmdPipelineBarrier(rt->vk_cmd_buf, ERMINEA_VK_STAGE_TRANSFER_BIT,
-                                  ERMINEA_VK_STAGE_HOST_BIT, 0, 1, &post_d2h, 0, NULL, 0, NULL);
+        erminea_vk_barrier(rt, ERMINEA_VK_STAGE_TRANSFER_BIT, ERMINEA_VK_STAGE_HOST_BIT,
+                           ERMINEA_VK_ACCESS_TRANSFER_WRITE_BIT, ERMINEA_VK_ACCESS_HOST_READ_BIT);
     } else {
-        ErmineaVkMemoryBarrier post_comp = {
-            .sType = ERMINEA_VK_STYPE_MEMORY_BARRIER,
-            .srcAccessMask = ERMINEA_VK_ACCESS_SHADER_WRITE_BIT | ERMINEA_VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = ERMINEA_VK_ACCESS_HOST_READ_BIT
-        };
-        rt->vk.CmdPipelineBarrier(rt->vk_cmd_buf,
-                                  ERMINEA_VK_STAGE_COMPUTE_SHADER_BIT | ERMINEA_VK_STAGE_TRANSFER_BIT,
-                                  ERMINEA_VK_STAGE_HOST_BIT, 0, 1, &post_comp, 0, NULL, 0, NULL);
+        erminea_vk_barrier(rt, ERMINEA_VK_STAGE_COMPUTE_SHADER_BIT | ERMINEA_VK_STAGE_TRANSFER_BIT,
+                           ERMINEA_VK_STAGE_HOST_BIT,
+                           ERMINEA_VK_ACCESS_SHADER_WRITE_BIT | ERMINEA_VK_ACCESS_TRANSFER_WRITE_BIT,
+                           ERMINEA_VK_ACCESS_HOST_READ_BIT);
     }
     if (rt->vk_query_pool) {
         rt->vk.CmdWriteTimestamp(rt->vk_cmd_buf, ERMINEA_VK_STAGE_BOTTOM_OF_PIPE_BIT, rt->vk_query_pool, 3);

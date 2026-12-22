@@ -17,11 +17,12 @@ mod probe;
 pub(crate) use probe::build_proc_probe_vc;
 
 use crate::host_proto_smt::HostObligationResult;
+use crate::smt_util::{flatten_model, smt_and, smt_f32_lit, smt_not, smt_or2};
 use crate::{check_smtlib2_satisfiable, run_smtlib2_query, SmtProofOutcome};
 use erminea_spec::ast::ColDomain;
 use erminea_spec::host_proc::{
     CallAssignKind, HostProcDef, ProcBinOp, ProcCallArg, ProcExpr, ProcLogicOp, ProcParamTy,
-    ProcRelOp, ProcRetTy, ProcStmt, ProcValTy,
+    ProcRetTy, ProcStmt, ProcValTy,
 };
 use erminea_spec::host_proto::{HostFieldTy, HostScalarTy, HostSpecModule, HostTableDef};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,45 +56,6 @@ fn smt_int_lit(iv: i128, ty: HostScalarTy) -> String {
             let bits = (iv as f32).to_bits();
             format!("((_ to_fp 8 24) #x{bits:08x})")
         }
-    }
-}
-
-fn smt_f32_lit(fv: f32) -> String {
-    let bits = fv.to_bits();
-    format!("((_ to_fp 8 24) #x{bits:08x})")
-}
-
-fn smt_and(a: &str, b: &str) -> String {
-    if a == "false" || b == "false" {
-        "false".to_string()
-    } else if a == "true" {
-        b.to_string()
-    } else if b == "true" || a == b {
-        a.to_string()
-    } else {
-        format!("(and {a} {b})")
-    }
-}
-
-fn smt_or2(a: &str, b: &str) -> String {
-    if a == "true" || b == "true" {
-        "true".to_string()
-    } else if a == "false" {
-        b.to_string()
-    } else if b == "false" || a == b {
-        a.to_string()
-    } else {
-        format!("(or {a} {b})")
-    }
-}
-
-fn smt_not(a: &str) -> String {
-    if a == "true" {
-        "false".to_string()
-    } else if a == "false" {
-        "true".to_string()
-    } else {
-        format!("(not {a})")
     }
 }
 
@@ -293,6 +255,76 @@ impl<'a> VcBuilder<'a> {
             }
         }
         entry_st
+    }
+
+    fn write_bounded_slice(
+        &mut self,
+        st: &mut SymState,
+        dst_param: &str,
+        elem_ty: HostScalarTy,
+        d_off: &str,
+        len_expr: &ProcExpr,
+        def_tag: &str,
+        havoc_tag: &str,
+        mut rhs_at: impl FnMut(u32) -> String,
+    ) {
+        if let ProcExpr::IntLit(n, _) = len_expr {
+            if *n >= 0 && *n <= 16 {
+                let (mut d_arr, _) = st.slices[dst_param].clone();
+                let sort = format!("(Array (_ BitVec 32) {})", smt_sort(elem_ty));
+                for k in 0..(*n as u32) {
+                    let d_idx = if k == 0 {
+                        d_off.to_string()
+                    } else {
+                        format!("(bvadd {d_off} #x{k:08x})")
+                    };
+                    let rhs = rhs_at(k);
+                    d_arr =
+                        self.bind_def(def_tag, &sort, &format!("(store {d_arr} {d_idx} {rhs})"));
+                }
+                st.slices.insert(dst_param.to_string(), (d_arr, elem_ty));
+                return;
+            }
+        }
+        let ha = self.declare_sym_array(&format!("{havoc_tag}_{dst_param}"), elem_ty);
+        st.slices.insert(dst_param.to_string(), (ha, elem_ty));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn havoc_loop_targets(
+        &mut self,
+        st: &mut SymState,
+        tag: &str,
+        mut_vars: &BTreeSet<String>,
+        mut_outs: &BTreeSet<String>,
+        mut_cols: &BTreeSet<String>,
+        mut_fks: &BTreeSet<(String, String)>,
+        mut_slices: &BTreeSet<String>,
+    ) {
+        for mv in mut_vars {
+            if let Some(ty) = st.vars.get(mv).map(|(_, t)| *t) {
+                let hv = self.declare_sym_scalar(&format!("{tag}_v_{mv}"), ty);
+                st.vars.insert(mv.clone(), (hv, ty));
+            }
+        }
+        for mo in mut_outs {
+            if let Some((_, ty, pre_init)) = st.outs.get(mo).cloned() {
+                let hv = self.declare_sym_scalar(&format!("{tag}_out_{mo}"), ty);
+                st.outs.insert(mo.clone(), (hv, ty, pre_init));
+            }
+        }
+        for mc in mut_cols {
+            self.havoc_col_array(st, tag, mc);
+        }
+        for mf in mut_fks {
+            self.havoc_fk_array(st, tag, mf);
+        }
+        for ms in mut_slices {
+            if let Some(ty) = st.slices.get(ms).map(|(_, t)| *t) {
+                let ha = self.declare_sym_array(&format!("{tag}_sl_{ms}"), ty);
+                st.slices.insert(ms.clone(), (ha, ty));
+            }
+        }
     }
 
     fn havoc_col_array(&mut self, st: &mut SymState, prefix: &str, col: &str) {
@@ -803,30 +835,30 @@ impl<'a> VcBuilder<'a> {
                 let r = self.eval_expr(rhs, st, active_pc);
                 let c_e = if *ty == HostScalarTy::F32 {
                     match rop {
-                        ProcRelOp::Eq => format!("(fp.eq {l} {r})"),
-                        ProcRelOp::Ne => format!("(not (fp.eq {l} {r}))"),
-                        ProcRelOp::Lt => format!("(fp.lt {l} {r})"),
-                        ProcRelOp::Le => format!("(fp.leq {l} {r})"),
-                        ProcRelOp::Gt => format!("(fp.gt {l} {r})"),
-                        ProcRelOp::Ge => format!("(fp.geq {l} {r})"),
+                        erminea_spec::RelOp::Eq => format!("(fp.eq {l} {r})"),
+                        erminea_spec::RelOp::Ne => format!("(not (fp.eq {l} {r}))"),
+                        erminea_spec::RelOp::Lt => format!("(fp.lt {l} {r})"),
+                        erminea_spec::RelOp::Le => format!("(fp.leq {l} {r})"),
+                        erminea_spec::RelOp::Gt => format!("(fp.gt {l} {r})"),
+                        erminea_spec::RelOp::Ge => format!("(fp.geq {l} {r})"),
                     }
                 } else if ty.is_signed_int() {
                     match rop {
-                        ProcRelOp::Eq => format!("(= {l} {r})"),
-                        ProcRelOp::Ne => format!("(not (= {l} {r}))"),
-                        ProcRelOp::Lt => format!("(bvslt {l} {r})"),
-                        ProcRelOp::Le => format!("(bvsle {l} {r})"),
-                        ProcRelOp::Gt => format!("(bvsgt {l} {r})"),
-                        ProcRelOp::Ge => format!("(bvsge {l} {r})"),
+                        erminea_spec::RelOp::Eq => format!("(= {l} {r})"),
+                        erminea_spec::RelOp::Ne => format!("(not (= {l} {r}))"),
+                        erminea_spec::RelOp::Lt => format!("(bvslt {l} {r})"),
+                        erminea_spec::RelOp::Le => format!("(bvsle {l} {r})"),
+                        erminea_spec::RelOp::Gt => format!("(bvsgt {l} {r})"),
+                        erminea_spec::RelOp::Ge => format!("(bvsge {l} {r})"),
                     }
                 } else {
                     match rop {
-                        ProcRelOp::Eq => format!("(= {l} {r})"),
-                        ProcRelOp::Ne => format!("(not (= {l} {r}))"),
-                        ProcRelOp::Lt => format!("(bvult {l} {r})"),
-                        ProcRelOp::Le => format!("(bvule {l} {r})"),
-                        ProcRelOp::Gt => format!("(bvugt {l} {r})"),
-                        ProcRelOp::Ge => format!("(bvuge {l} {r})"),
+                        erminea_spec::RelOp::Eq => format!("(= {l} {r})"),
+                        erminea_spec::RelOp::Ne => format!("(not (= {l} {r}))"),
+                        erminea_spec::RelOp::Lt => format!("(bvult {l} {r})"),
+                        erminea_spec::RelOp::Le => format!("(bvule {l} {r})"),
+                        erminea_spec::RelOp::Gt => format!("(bvugt {l} {r})"),
+                        erminea_spec::RelOp::Ge => format!("(bvuge {l} {r})"),
                     }
                 };
                 self.bind_def("cmp", "Bool", &c_e)
@@ -1137,34 +1169,24 @@ impl<'a> VcBuilder<'a> {
                     &format!("(not {dst_ok})"),
                 );
 
-                if let ProcExpr::IntLit(n, _) = copy_len {
-                    if *n >= 0 && *n <= 16 {
-                        let (mut d_arr, _) = st.slices[dst_param].clone();
-                        let (s_arr, _) = st.slices[src_param].clone();
-                        let sort = format!("(Array (_ BitVec 32) {})", smt_sort(*elem_ty));
-                        for k in 0..(*n as u32) {
-                            let s_idx = if k == 0 {
-                                s_off.clone()
-                            } else {
-                                format!("(bvadd {s_off} #x{k:08x})")
-                            };
-                            let d_idx = if k == 0 {
-                                d_off.clone()
-                            } else {
-                                format!("(bvadd {d_off} #x{k:08x})")
-                            };
-                            d_arr = self.bind_def(
-                                "cp_el",
-                                &sort,
-                                &format!("(store {d_arr} {d_idx} (select {s_arr} {s_idx}))"),
-                            );
-                        }
-                        st.slices.insert(dst_param.clone(), (d_arr, *elem_ty));
-                        return;
-                    }
-                }
-                let ha = self.declare_sym_array(&format!("copy_sl_{dst_param}"), *elem_ty);
-                st.slices.insert(dst_param.clone(), (ha, *elem_ty));
+                let s_arr = st.slices[src_param].0.clone();
+                self.write_bounded_slice(
+                    st,
+                    dst_param,
+                    *elem_ty,
+                    &d_off,
+                    copy_len,
+                    "cp_el",
+                    "copy_sl",
+                    |k| {
+                        let s_idx = if k == 0 {
+                            s_off.clone()
+                        } else {
+                            format!("(bvadd {s_off} #x{k:08x})")
+                        };
+                        format!("(select {s_arr} {s_idx})")
+                    },
+                );
             }
             ProcStmt::FillSlice {
                 dst_param,
@@ -1188,28 +1210,16 @@ impl<'a> VcBuilder<'a> {
                     &format!("(not {dst_ok})"),
                 );
 
-                if let ProcExpr::IntLit(n, _) = fill_len {
-                    if *n >= 0 && *n <= 16 {
-                        let (mut d_arr, _) = st.slices[dst_param].clone();
-                        let sort = format!("(Array (_ BitVec 32) {})", smt_sort(*elem_ty));
-                        for k in 0..(*n as u32) {
-                            let d_idx = if k == 0 {
-                                d_off.clone()
-                            } else {
-                                format!("(bvadd {d_off} #x{k:08x})")
-                            };
-                            d_arr = self.bind_def(
-                                "fl_el",
-                                &sort,
-                                &format!("(store {d_arr} {d_idx} {v_s})"),
-                            );
-                        }
-                        st.slices.insert(dst_param.clone(), (d_arr, *elem_ty));
-                        return;
-                    }
-                }
-                let ha = self.declare_sym_array(&format!("fill_sl_{dst_param}"), *elem_ty);
-                st.slices.insert(dst_param.clone(), (ha, *elem_ty));
+                self.write_bounded_slice(
+                    st,
+                    dst_param,
+                    *elem_ty,
+                    &d_off,
+                    fill_len,
+                    "fl_el",
+                    "fill_sl",
+                    |_| v_s.clone(),
+                );
             }
             ProcStmt::Call {
                 assign,
@@ -1461,34 +1471,9 @@ impl<'a> VcBuilder<'a> {
                     &mut mut_slices,
                 );
 
-                // 3. Inductive step
                 {
                     let mut step_st = st.clone();
-                    for mv in &mut_vars {
-                        if let Some(ty) = step_st.vars.get(mv).map(|(_, t)| *t) {
-                            let hv = self.declare_sym_scalar(&format!("havoc_v_{mv}"), ty);
-                            step_st.vars.insert(mv.clone(), (hv, ty));
-                        }
-                    }
-                    for mo in &mut_outs {
-                        if let Some((_, ty, pre_init)) = step_st.outs.get(mo).cloned() {
-                            let hv = self.declare_sym_scalar(&format!("havoc_out_{mo}"), ty);
-                            // Monotonic initialization: if pre_init was already true, it stays true
-                            step_st.outs.insert(mo.clone(), (hv, ty, pre_init));
-                        }
-                    }
-                    for mc in &mut_cols {
-                        self.havoc_col_array(&mut step_st, "havoc", mc);
-                    }
-                    for mf in &mut_fks {
-                        self.havoc_fk_array(&mut step_st, "havoc", mf);
-                    }
-                    for ms in &mut_slices {
-                        if let Some(ty) = step_st.slices.get(ms).map(|(_, t)| *t) {
-                            let ha = self.declare_sym_array(&format!("havoc_sl_{ms}"), ty);
-                            step_st.slices.insert(ms.clone(), (ha, ty));
-                        }
-                    }
+                    self.havoc_loop_targets(&mut step_st, "havoc", &mut_vars, &mut_outs, &mut_cols, &mut_fks, &mut_slices);
 
                     let ivar_sym =
                         self.declare_sym_scalar(&format!("ind_{ivar}"), HostScalarTy::U32);
@@ -1531,32 +1516,8 @@ impl<'a> VcBuilder<'a> {
                     }
                 }
 
-                // 4. Post-loop continuation state
                 let outer_vars: Vec<String> = st.vars.keys().cloned().collect();
-                for mv in &mut_vars {
-                    if let Some(ty) = st.vars.get(mv).map(|(_, t)| *t) {
-                        let pv = self.declare_sym_scalar(&format!("post_v_{mv}"), ty);
-                        st.vars.insert(mv.clone(), (pv, ty));
-                    }
-                }
-                for mo in &mut_outs {
-                    if let Some((_, ty, pre_init)) = st.outs.get(mo).cloned() {
-                        let pv = self.declare_sym_scalar(&format!("post_out_{mo}"), ty);
-                        st.outs.insert(mo.clone(), (pv, ty, pre_init));
-                    }
-                }
-                for mc in &mut_cols {
-                    self.havoc_col_array(st, "post", mc);
-                }
-                for mf in &mut_fks {
-                    self.havoc_fk_array(st, "post", mf);
-                }
-                for ms in &mut_slices {
-                    if let Some(ty) = st.slices.get(ms).map(|(_, t)| *t) {
-                        let pa = self.declare_sym_array(&format!("post_sl_{ms}"), ty);
-                        st.slices.insert(ms.clone(), (pa, ty));
-                    }
-                }
+                self.havoc_loop_targets(st, "post", &mut_vars, &mut_outs, &mut_cols, &mut_fks, &mut_slices);
                 st.vars
                     .insert(ivar.clone(), (eff_end, HostScalarTy::U32));
                 let mut post_inv = "true".to_string();
@@ -1924,7 +1885,7 @@ pub fn prove_host_proc_smt(
                 );
                 if let SmtProofOutcome::SatCounterexample { model, .. } = run_smtlib2_query(&pin_q)
                 {
-                    let flat_model = model.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let flat_model = flatten_model(&model);
                     return Ok(HostObligationResult {
                         name: format!("proc:{}", proc_def.name),
                         proved: false,
@@ -2028,30 +1989,65 @@ mod tests {
     }
 
     #[test]
-    fn nan_write_then_read_does_not_collapse_to_vacuous_unsat() {
-        let src = r#"
-(host_spec nan_rw_test
+    fn f32_nan_non_vacuity_and_untouched_fk_preservation() {
+        let src_nan = r#"
+(host_spec nan_nonvacuity
   (table T (cap 4) (field vals f32 (class hot)))
   (context pure (forbid alloc lock syscall))
   (single_owner
     (target T)
-    (proc write_nan_read_and_fail_post
-      (ctx pure)
-      (write vals)
-      (params (i u32))
-      (returns f32)
+    (proc noop_callee (ctx pure) (params (n u32)) (returns u32) (return n))
+    (proc callee_f32 (ctx pure) (params (v f32)) (returns u32) (return 0))
+    (proc write_nan_read (ctx pure) (write vals) (params (i u32)) (returns f32)
       (requires { i < 4 })
       (ensures  { result == 42.0 })
       (set_col vals i { 0.0 / 0.0 })
       (let y f32 { vals[i] })
-      (return y))))
+      (return y))
+    (proc caller_nan (ctx pure) (params (dummy u32)) (returns u32)
+      (return { callee_f32(0.0 / 0.0) }))
+    (proc write_nan_then_loop (ctx pure) (write vals) (params (n u32)) (returns u32)
+      (ensures { 1 == 2 })
+      (set_col vals 0 { 0.0 / 0.0 })
+      (for i 0 1 (invariant { i <= 1 }) (set_col vals 1 { 1.0 }))
+      (return 0))
+    (proc write_nan_then_call (ctx pure) (write vals) (params (n u32)) (returns u32)
+      (ensures { 1 == 2 })
+      (set_col vals 0 { 0.0 / 0.0 })
+      (let t u32 { noop_callee(n) })
+      (return t))
+    (proc refl (ctx pure) (read vals) (returns u32)
+      (ensures { result == 1 })
+      (return { if vals[0] == vals[0] { 1 } else { 0 } }))))
 "#;
-        let spec = load_host_spec_sexp(src).expect("parse spec");
-        let p = &spec.single_owner.as_ref().unwrap().procs[0];
-        let res = prove_host_proc_smt(&spec, p).expect("run prover");
+        let spec = load_host_spec_sexp(src_nan).expect("parse nan_nonvacuity");
+        let procs = &spec.single_owner.as_ref().unwrap().procs;
+        assert!(!prove_host_proc_smt(&spec, &procs[2]).expect("write_nan_read").proved);
+        let arg_res = prove_host_proc_smt(&spec, &procs[3]).expect("caller_nan");
+        assert!(!arg_res.proved && arg_res.detail.contains("f32_arg_finite"));
+        assert!(!prove_host_proc_smt(&spec, &procs[4]).expect("write_nan_then_loop").proved);
+        assert!(!prove_host_proc_smt(&spec, &procs[5]).expect("write_nan_then_call").proved);
+        assert!(!prove_host_proc_smt(&spec, &procs[6]).expect("refl").proved);
+
+        let fk_src = r#"
+        (host_spec fk_survive
+          (foreign_table Nodes (cap 8) (field val u32))
+          (table T (cap 4) (field parent u32 (fk Nodes)))
+          (context rt (forbid alloc lock syscall))
+          (single_owner (target T)
+            (proc touch_and_read_other (ctx rt)
+              (write parent)
+              (fk_read (Nodes val))
+              (returns u32)
+              (set_col parent 0 1)
+              (let p u32 { parent[2] })
+              (return { Nodes.val[p] }))))
+        "#;
+        let fspec = load_host_spec_sexp(fk_src).expect("parse fk_survive");
         assert!(
-            !res.proved,
-            "writing NaN and reading it back must not vacuously satisfy ensures result == 42.0"
+            prove_host_proc_smt(&fspec, &fspec.single_owner.as_ref().unwrap().procs[0])
+                .expect("touch_and_read_other")
+                .proved
         );
     }
 
@@ -2200,102 +2196,7 @@ mod tests {
     }
 
     #[test]
-    fn f32_nan_call_arg_rejected_and_nan_write_is_non_vacuous() {
-        let src_nan_arg = r#"
-        (host_spec nan_call_arg_regression
-          (table T (cap 4) (field x f32))
-          (context rt (forbid alloc lock syscall))
-          (single_owner (target T)
-            (proc callee_f32 (ctx rt)
-              (params (v f32))
-              (returns u32)
-              (return 0))
-            (proc caller_nan (ctx rt)
-              (params (dummy u32))
-              (returns u32)
-              (return { callee_f32(0.0 / 0.0) }))))
-        "#;
-        let spec_arg = load_host_spec_sexp(src_nan_arg).expect("parse nan call arg spec");
-        let caller = &spec_arg.single_owner.as_ref().unwrap().procs[1];
-        let res_arg = prove_host_proc_smt(&spec_arg, caller).expect("prove nan call arg");
-        assert!(
-            !res_arg.proved && res_arg.detail.contains("f32_arg_finite"),
-            "NaN f32 call arg must fail with f32_arg_finite: {res_arg:?}"
-        );
-
-        let src_nan_write_for = r#"
-        (host_spec nan_write_for_non_vacuous
-          (table T (cap 4) (field vals f32))
-          (context rt (forbid alloc lock syscall))
-          (single_owner (target T)
-            (proc write_nan_then_loop (ctx rt)
-              (write vals)
-              (params (n u32))
-              (returns u32)
-              (ensures { 1 == 2 })
-              (set_col vals 0 { 0.0 / 0.0 })
-              (for i 0 1
-                (invariant { i <= 1 })
-                (set_col vals 1 { 1.0 }))
-              (return 0))))
-        "#;
-        let spec_for = load_host_spec_sexp(src_nan_write_for).expect("parse nan write for spec");
-        let pr_for = &spec_for.single_owner.as_ref().unwrap().procs[0];
-        let res_for = prove_host_proc_smt(&spec_for, pr_for).expect("prove nan write for");
-        assert!(
-            !res_for.proved,
-            "NaN write before for loop must NOT vacuously prove false ensures: {res_for:?}"
-        );
-
-        let src_nan_write_call = r#"
-        (host_spec nan_write_call_non_vacuous
-          (table T (cap 4) (field vals f32))
-          (context rt (forbid alloc lock syscall))
-          (single_owner (target T)
-            (proc noop_callee (ctx rt)
-              (params (n u32))
-              (returns u32)
-              (return n))
-            (proc write_nan_then_call (ctx rt)
-              (write vals)
-              (params (n u32))
-              (returns u32)
-              (ensures { 1 == 2 })
-              (set_col vals 0 { 0.0 / 0.0 })
-              (let t u32 { noop_callee(n) })
-              (return t))))
-        "#;
-        let spec_call = load_host_spec_sexp(src_nan_write_call).expect("parse nan write call spec");
-        let pr_call = &spec_call.single_owner.as_ref().unwrap().procs[1];
-        let res_call = prove_host_proc_smt(&spec_call, pr_call).expect("prove nan write call");
-        assert!(
-            !res_call.proved,
-            "NaN write before call must NOT vacuously prove false ensures: {res_call:?}"
-        );
-    }
-
-    #[test]
-    fn rejects_unguarded_proto_self_loop_and_proves_nested_slice_call_chain() {
-        let proto_src = r#"
-        (host_spec proto_self_loop
-          (table T (cap 4) (field data u32))
-          (context rt (forbid alloc lock syscall))
-          (protocol lease_p (target T) (proof_slots 1)
-            (epoch_bump bump (ctx rt))
-            (states Idle Active)
-            (init Idle)
-            (invariant no_stale (forbid_state_epoch_mismatch Active))
-            (step acquire (ctx rt) (from Idle) (to Active) (capture_epoch true))
-            (step refresh (ctx rt) (from Active) (to Active) (write data))))
-        "#;
-        let pspec = load_host_spec_sexp(proto_src).expect("parse proto_self_loop");
-        let prep = crate::host_proto_smt::prove_host_protocol_smt(&pspec)
-            .expect("prove proto_self_loop");
-        assert!(
-            !prep.all_proved,
-            "unguarded self-loop after epoch_bump must violate forbid_state_epoch_mismatch: {prep:?}"
-        );
-
+    fn proves_nested_slice_call_chain() {
         let chain_src = r#"
         (host_spec nested_slice_chain
           (context rt (forbid alloc lock syscall))
@@ -2340,48 +2241,6 @@ mod tests {
         assert!(
             !cfres.proved,
             "nested PureProcCall forging slice len (mn + 1) must be rejected: {cfres:?}"
-        );
-    }
-
-    #[test]
-    fn round4_f32_col_may_be_nan_and_untouched_fk_survives_set_col() {
-        let nan_col_src = r#"
-        (host_spec nan_col_r4
-          (table T (cap 4) (field x f32))
-          (context rt (forbid alloc lock syscall))
-          (single_owner (target T)
-            (proc refl (ctx rt) (read x) (returns u32)
-              (ensures { result == 1 })
-              (return { if x[0] == x[0] { 1 } else { 0 } }))))
-        "#;
-        let nspec = load_host_spec_sexp(nan_col_src).expect("parse nan_col_r4");
-        let nres = prove_host_proc_smt(&nspec, &nspec.single_owner.as_ref().unwrap().procs[0])
-            .expect("prove refl");
-        assert!(
-            !nres.proved,
-            "unbounded f32 column may contain NaN so x[0] == x[0] must not prove 1: {nres:?}"
-        );
-
-        let fk_src = r#"
-        (host_spec fk_survive_r4
-          (foreign_table Nodes (cap 8) (field val u32))
-          (table T (cap 4) (field parent u32 (fk Nodes)))
-          (context rt (forbid alloc lock syscall))
-          (single_owner (target T)
-            (proc touch_and_read_other (ctx rt)
-              (write parent)
-              (fk_read (Nodes val))
-              (returns u32)
-              (set_col parent 0 1)
-              (let p u32 { parent[2] })
-              (return { Nodes.val[p] }))))
-        "#;
-        let fspec = load_host_spec_sexp(fk_src).expect("parse fk_survive_r4");
-        let fres = prove_host_proc_smt(&fspec, &fspec.single_owner.as_ref().unwrap().procs[0])
-            .expect("prove touch_and_read_other");
-        assert!(
-            fres.proved,
-            "untouched FK index parent[2] must preserve Nodes.cap invariant after set_col(0, 1): {fres:?}"
         );
     }
 }

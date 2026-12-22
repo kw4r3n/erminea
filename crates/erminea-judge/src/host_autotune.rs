@@ -278,48 +278,76 @@ pub fn run_autotune_host_cmd(args: &[String]) -> i32 {
         );
     }
 
-    let results = if let (Some(hdr_out), Some(cmd)) = (header_out_path, bench_cmd) {
-        match benchmark_candidates_external(
-            &spec,
-            &candidates,
-            hdr_out,
-            build_cmd,
-            cmd,
-            &metric_keys,
-            trials,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                emit_autotune_host_error(json_mode, &format!("[AUTOTUNE-HOST ERROR] {e}"));
-                return 1;
-            }
-        }
-    } else {
-        match benchmark_candidates_synthetic(&spec, &candidates, trials) {
-            Ok(r) => r,
-            Err(e) => {
-                emit_autotune_host_error(json_mode, &format!("[AUTOTUNE-HOST ERROR] {e}"));
-                return 1;
-            }
+    let run_stage = |cands: &[HostScheduleDef]| -> Result<Vec<HostCandidateMeasurement>, String> {
+        if let (Some(hdr_out), Some(cmd)) = (header_out_path, bench_cmd) {
+            benchmark_candidates_external(&spec, cands, hdr_out, build_cmd, cmd, &metric_keys, trials)
+        } else {
+            benchmark_candidates_synthetic(&spec, cands, trials)
         }
     };
-
-    let ref_chk = results.first().and_then(|r| r.checksum);
-    if let Some(expected_chk) = ref_chk {
-        for r in &results {
-            if let Some(c) = r.checksum {
-                if c != expected_chk {
-                    emit_autotune_host_error(
-                        json_mode,
-                        &format!(
-                            "[ABORT] checksum mismatch between `{}` (0x{:x}) and `{}` (0x{:x})",
-                            results[0].schedule.name, expected_chk, r.schedule.name, c
-                        ),
-                    );
-                    return 1;
+    let check_checksum = |ref_chk: Option<u64>, ref_name: &str, cands: &[HostCandidateMeasurement], stage: &str| -> Result<(), String> {
+        if let Some(expected_chk) = ref_chk {
+            for r in cands {
+                if let Some(c) = r.checksum {
+                    if c != expected_chk {
+                        return Err(format!(
+                            "[ABORT] {stage}checksum mismatch between `{ref_name}` (0x{expected_chk:x}) and `{}` (0x{c:x})",
+                            r.schedule.name
+                        ));
+                    }
                 }
             }
         }
+        Ok(())
+    };
+    let report_stage = |ranked: &[HostCandidateMeasurement], aos_base: f64, is_stage2: bool, winner_badge: &str| -> Vec<JsonValue> {
+        let mut out = Vec::with_capacity(ranked.len());
+        for (rank, r) in ranked.iter().enumerate() {
+            let speedup = if r.median_score > 0.0 { aos_base / r.median_score } else { 1.0 };
+            let badge = if rank == 0 { winner_badge } else { "      " };
+            let desc = if is_stage2 { r.schedule.proc_summary_desc() } else { r.schedule.mode.summary_desc() };
+            if !json_mode {
+                println!(
+                    "  [{badge}] #{:<2} {:<36} {:>9.2} ±{:<6.2} {:<4} ({:>5.2}x vs aos) | {desc}",
+                    rank + 1, r.schedule.name, r.median_score, r.iqr_score, r.unit, speedup
+                );
+            }
+            if is_stage2 {
+                out.push(json_val!({
+                    "rank": (rank + 1),
+                    "name": r.schedule.name.as_str(),
+                    "procs": desc,
+                    "median_score": r.median_score,
+                    "iqr_score": r.iqr_score,
+                    "unit": r.unit.as_str(),
+                    "speedup_vs_aos": speedup,
+                }));
+            } else {
+                out.push(json_val!({
+                    "rank": (rank + 1),
+                    "name": r.schedule.name.as_str(),
+                    "mode": desc,
+                    "median_score": r.median_score,
+                    "iqr_score": r.iqr_score,
+                    "unit": r.unit.as_str(),
+                    "speedup_vs_aos": speedup,
+                }));
+            }
+        }
+        out
+    };
+
+    let results = match run_stage(&candidates) {
+        Ok(r) => r,
+        Err(e) => {
+            emit_autotune_host_error(json_mode, &format!("[AUTOTUNE-HOST ERROR] {e}"));
+            return 1;
+        }
+    };
+    let ref_chk = results.first().and_then(|r| r.checksum);
+    if let Err(e) = check_checksum(ref_chk, &results[0].schedule.name, &results, "") {
+        emit_autotune_host_error(json_mode, &e);
+        return 1;
     }
 
     let aos_baseline = results
@@ -330,37 +358,7 @@ pub fn run_autotune_host_cmd(args: &[String]) -> i32 {
 
     let mut ranked = results.clone();
     ranked.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
-
-    let mut stage1_json: Vec<JsonValue> = Vec::with_capacity(ranked.len());
-    for (rank, r) in ranked.iter().enumerate() {
-        let speedup = if r.median_score > 0.0 {
-            aos_baseline / r.median_score
-        } else {
-            1.0
-        };
-        let badge = if rank == 0 { "LAYOUT" } else { "      " };
-        if !json_mode {
-            println!(
-                "  [{badge}] #{:<2} {:<36} {:>9.2} ±{:<6.2} {:<4} ({:>5.2}x vs aos) | {}",
-                rank + 1,
-                r.schedule.name,
-                r.median_score,
-                r.iqr_score,
-                r.unit,
-                speedup,
-                r.schedule.mode.summary_desc()
-            );
-        }
-        stage1_json.push(json_val!({
-            "rank": (rank + 1),
-            "name": r.schedule.name.as_str(),
-            "mode": r.schedule.mode.summary_desc(),
-            "median_score": r.median_score,
-            "iqr_score": r.iqr_score,
-            "unit": r.unit.as_str(),
-            "speedup_vs_aos": speedup,
-        }));
-    }
+    let stage1_json = report_stage(&ranked, aos_baseline, false, "LAYOUT");
 
     let stage1_winner = ranked[0].clone();
     let mut overall_winner = stage1_winner.clone();
@@ -378,89 +376,25 @@ pub fn run_autotune_host_cmd(args: &[String]) -> i32 {
                     trials
                 );
             }
-            let s2_results = if let (Some(hdr_out), Some(cmd)) = (header_out_path, bench_cmd) {
-                match benchmark_candidates_external(
-                    &spec,
-                    &loop_variants,
-                    hdr_out,
-                    build_cmd,
-                    cmd,
-                    &metric_keys,
-                    trials,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        emit_autotune_host_error(
-                            json_mode,
-                            &format!("[AUTOTUNE-HOST STAGE 2 ERROR] {e}"),
-                        );
-                        return 1;
-                    }
-                }
-            } else {
-                match benchmark_candidates_synthetic(&spec, &loop_variants, trials) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        emit_autotune_host_error(
-                            json_mode,
-                            &format!("[AUTOTUNE-HOST STAGE 2 ERROR] {e}"),
-                        );
-                        return 1;
-                    }
+            let s2_results = match run_stage(&loop_variants) {
+                Ok(r) => r,
+                Err(e) => {
+                    emit_autotune_host_error(
+                        json_mode,
+                        &format!("[AUTOTUNE-HOST STAGE 2 ERROR] {e}"),
+                    );
+                    return 1;
                 }
             };
-
-            if let Some(expected_chk) = ref_chk {
-                for r in &s2_results {
-                    if let Some(c) = r.checksum {
-                        if c != expected_chk {
-                            emit_autotune_host_error(
-                                json_mode,
-                                &format!(
-                                    "[ABORT] Stage-2 checksum mismatch between `{}` (0x{:x}) and `{}` (0x{:x})",
-                                    stage1_winner.schedule.name, expected_chk, r.schedule.name, c
-                                ),
-                            );
-                            return 1;
-                        }
-                    }
-                }
+            if let Err(e) = check_checksum(ref_chk, &stage1_winner.schedule.name, &s2_results, "Stage-2 ") {
+                emit_autotune_host_error(json_mode, &e);
+                return 1;
             }
-
             let mut s2_pool = Vec::with_capacity(1 + s2_results.len());
             s2_pool.push(stage1_winner);
             s2_pool.extend(s2_results);
             s2_pool.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
-
-            for (rank, r) in s2_pool.iter().enumerate() {
-                let speedup = if r.median_score > 0.0 {
-                    aos_baseline / r.median_score
-                } else {
-                    1.0
-                };
-                let badge = if rank == 0 { "WINNER" } else { "      " };
-                if !json_mode {
-                    println!(
-                        "  [{badge}] #{:<2} {:<36} {:>9.2} ±{:<6.2} {:<4} ({:>5.2}x vs aos) | {}",
-                        rank + 1,
-                        r.schedule.name,
-                        r.median_score,
-                        r.iqr_score,
-                        r.unit,
-                        speedup,
-                        r.schedule.proc_summary_desc()
-                    );
-                }
-                stage2_json.push(json_val!({
-                    "rank": (rank + 1),
-                    "name": r.schedule.name.as_str(),
-                    "procs": r.schedule.proc_summary_desc(),
-                    "median_score": r.median_score,
-                    "iqr_score": r.iqr_score,
-                    "unit": r.unit.as_str(),
-                    "speedup_vs_aos": speedup,
-                }));
-            }
+            stage2_json = report_stage(&s2_pool, aos_baseline, true, "WINNER");
             overall_winner = s2_pool[0].clone();
         }
     }
@@ -1081,6 +1015,52 @@ fn generate_single_owner_synthetic_c(
         );
     }
     Ok(c)
+}
+
+pub fn autotune_host_synthetic(
+    spec: &HostSpecModule,
+    trials: usize,
+) -> Result<(HostCandidateMeasurement, Vec<HostCandidateMeasurement>), String> {
+    let cands = synthesize_candidate_host_schedules(spec);
+    let mut results = benchmark_candidates_synthetic(spec, &cands, trials)?;
+    let ref_chk = results.first().and_then(|r| r.checksum);
+    let check_chk = |ref_name: &str, items: &[HostCandidateMeasurement], prefix: &str| -> Result<(), String> {
+        if let Some(expected) = ref_chk {
+            for r in items {
+                if let Some(c) = r.checksum {
+                    if c != expected {
+                        return Err(format!(
+                            "{prefix}checksum mismatch between `{ref_name}` (0x{expected:x}) and `{}` (0x{c:x})",
+                            r.schedule.name
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    if let Some(first) = results.first() {
+        check_chk(&first.schedule.name, &results, "")?;
+    }
+    results.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
+    let mut winner = results
+        .first()
+        .cloned()
+        .ok_or_else(|| "autotune synthesized no candidate schedules".to_string())?;
+    let stage2_variants = synthesize_proc_loop_schedule_variants(spec, &winner.schedule);
+    if !stage2_variants.is_empty() {
+        let mut s2 = benchmark_candidates_synthetic(spec, &stage2_variants, trials)?;
+        check_chk(&winner.schedule.name, &s2, "stage-2 ")?;
+        s2.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
+        if let Some(best_s2) = s2.first() {
+            if best_s2.median_score < winner.median_score {
+                winner = best_s2.clone();
+            }
+        }
+        results.extend(s2);
+        results.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
+    }
+    Ok((winner, results))
 }
 
 fn generate_protocol_synthetic_c(spec: &HostSpecModule) -> Result<String, String> {

@@ -449,10 +449,6 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
     Ok(toks)
 }
 
-/* =========================================================================
- * 1:1 Isomorphic Pratt Infix Expression Parser (`{ ... }`, RFC §4.1-4.4)
- * ========================================================================= */
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InfixTokKind {
     Ident(String),
@@ -1209,174 +1205,17 @@ pub fn parse_sexp_many(src: &str) -> Result<Vec<Sexp>, String> {
     Ok(items)
 }
 
-/// Locates byte ranges `(start..end, rel_path, span)` of `(include "<path>")` forms in `src`
-/// while ignoring comments and string literals.
-pub(crate) fn scan_include_forms(src: &str) -> Result<Vec<(usize, usize, String, Span)>, String> {
-    let bytes = src.as_bytes();
-    let mut i = 0usize;
-    let mut line = 1usize;
-    let mut col = 1usize;
-
-    #[derive(Clone)]
-    struct RawTok {
-        start: usize,
-        end: usize,
-        sp: Span,
-        kind: RawKind,
-    }
-    #[derive(Clone)]
-    enum RawKind {
-        LParen,
-        RParen,
-        Atom(String),
-    }
-
-    let mut toks = Vec::new();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\n' {
-            i += 1;
-            line += 1;
-            col = 1;
-            continue;
-        }
-        if b.is_ascii_whitespace() {
-            i += 1;
-            col += 1;
-            continue;
-        }
-        if b == b';' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-                col += 1;
-            }
-            continue;
-        }
-        if b == b'(' {
-            let sp = Span { line, col };
-            toks.push(RawTok { start: i, end: i + 1, sp, kind: RawKind::LParen });
-            i += 1;
-            col += 1;
-            continue;
-        }
-        if b == b')' {
-            let sp = Span { line, col };
-            toks.push(RawTok { start: i, end: i + 1, sp, kind: RawKind::RParen });
-            i += 1;
-            col += 1;
-            continue;
-        }
-        if b == b'\'' {
-            let sp = Span { line, col };
-            let start = i;
-            i += 1;
-            col += 1;
-            let val = lex_char_lit(bytes, &mut i, &mut col, sp)?;
-            toks.push(RawTok {
-                start,
-                end: i,
-                sp,
-                kind: RawKind::Atom(val.to_string()),
-            });
-            continue;
-        }
-        if b == b'"' {
-            let sp = Span { line, col };
-            let start = i;
-            i += 1;
-            col += 1;
-            let mut buf = String::new();
-            let mut closed = false;
-            while i < bytes.len() {
-                let ch = src[i..].chars().next().unwrap();
-                let ch_len = ch.len_utf8();
-                if ch == '\\' && i + 1 < bytes.len() {
-                    i += 1;
-                    col += 1;
-                    let esc = src[i..].chars().next().unwrap();
-                    buf.push(esc);
-                    i += esc.len_utf8();
-                    col += 1;
-                    continue;
-                }
-                if ch == '"' {
-                    i += 1;
-                    col += 1;
-                    closed = true;
-                    break;
-                }
-                if ch == '\n' {
-                    line += 1;
-                    col = 1;
-                } else {
-                    col += 1;
-                }
-                buf.push(ch);
-                i += ch_len;
-            }
-            if !closed {
-                return Err(format!(
-                    "unterminated string literal starting at {}:{}",
-                    sp.line, sp.col
-                ));
-            }
-            toks.push(RawTok { start, end: i, sp, kind: RawKind::Atom(buf) });
-            continue;
-        }
-        let sp = Span { line, col };
-        let start = i;
-        while i < bytes.len() {
-            let c = bytes[i];
-            if c.is_ascii_whitespace() || c == b'(' || c == b')' || c == b';' || c == b'"' || c == b'\'' {
-                break;
-            }
-            i += 1;
-            col += 1;
-        }
-        let atom = std::str::from_utf8(&bytes[start..i])
-            .map_err(|e| format!("invalid UTF-8 at {}:{}: {e}", sp.line, sp.col))?
-            .to_string();
-        toks.push(RawTok { start, end: i, sp, kind: RawKind::Atom(atom) });
-    }
-
-    let mut out = Vec::new();
-    let mut k = 0usize;
-    while k + 3 < toks.len() {
-        if let (RawKind::LParen, RawKind::Atom(head)) = (&toks[k].kind, &toks[k + 1].kind) {
-            if head == "include" {
-                if let (RawKind::Atom(path), RawKind::RParen) =
-                    (&toks[k + 2].kind, &toks[k + 3].kind)
-                {
-                    out.push((toks[k].start, toks[k + 3].end, path.clone(), toks[k].sp));
-                    k += 4;
-                    continue;
-                }
-            }
-        }
-        k += 1;
-    }
-    Ok(out)
-}
-
-/// Shared integer literal parser supporting optional leading `-`, decimal, `0x`/`0X` hex,
-/// and single-quoted ASCII character literals (`'A'`, `'\n'`, `'\x1b'`).
 pub fn parse_int_literal_i128(s: &str) -> Option<i128> {
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        let v = u128::from_str_radix(hex, 16).ok()?;
-        i128::try_from(v).ok()
+        i128::try_from(u128::from_str_radix(hex, 16).ok()?).ok()
     } else if let Some(hex) = s.strip_prefix("-0x").or_else(|| s.strip_prefix("-0X")) {
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        let v = u128::from_str_radix(hex, 16).ok()?;
-        if v == (i128::MAX as u128) + 1 {
-            Some(i128::MIN)
-        } else {
-            i128::try_from(v).ok()?.checked_neg()
-        }
+        i128::try_from(u128::from_str_radix(hex, 16).ok()?).ok()?.checked_neg()
     } else if s.len() >= 3 && s.starts_with('\'') && s.ends_with('\'') {
         let rest = &s.as_bytes()[1..];
         let mut i = 0usize;

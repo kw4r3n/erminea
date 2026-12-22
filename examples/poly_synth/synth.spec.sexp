@@ -13,13 +13,6 @@
     (col stage      Stage)
     (col started_at u64))
 
-  (action note_on ((note u8) (freq_norm f32) (now u64))
-    (ensures
-      (and (= (col Voices target note) note)
-           (= (col Voices target phase) 0.0)
-           (= (col Voices target phase_inc) freq_norm)
-           (= (col Voices target env) 1.0))))
-
   (kernel render_step
     (table Voices)
     (equivalence (max_abs_err 2.0e-4) (forbid_nan_inf true))

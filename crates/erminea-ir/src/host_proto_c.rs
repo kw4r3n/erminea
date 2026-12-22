@@ -626,70 +626,7 @@ fn emit_single_owner_table_and_passes(
         let cap = tbl.cap;
         let _ = writeln!(out, "#define {tname_up}_CAP ({cap}u)\n");
         out.push_str("typedef struct {\n");
-        match mode {
-            HostLayoutMode::Aos => {
-                let row_align = max_fields_align(&tbl.fields);
-                let _ = writeln!(out, "    alignas({row_align}) {tname}_AosRow _priv_rows[{cap}];");
-            }
-            HostLayoutMode::Soa => {
-                for f in &tbl.fields {
-                    let a = f.align.unwrap_or(64);
-                    match f.ty {
-                        HostFieldTy::Scalar(s) => {
-                            let _ = writeln!(
-                                out,
-                                "    alignas({a}) {} _priv_col_{}[{cap}];",
-                                s.c_type(),
-                                f.name
-                            );
-                        }
-                        HostFieldTy::Array { elem, len } => {
-                            let _ = writeln!(
-                                out,
-                                "    alignas({a}) {} _priv_col_{}[{cap}][{len}];",
-                                elem.c_type(),
-                                f.name
-                            );
-                        }
-                    }
-                }
-            }
-            HostLayoutMode::Groups(gs) => {
-                for g in gs {
-                    if g.fields.len() == 1 {
-                        let f = tbl.find_field(&g.fields[0]).unwrap();
-                        let a = f.align.unwrap_or(64);
-                        match f.ty {
-                            HostFieldTy::Scalar(s) => {
-                                let _ = writeln!(
-                                    out,
-                                    "    alignas({a}) {} _priv_col_{}[{cap}];",
-                                    s.c_type(),
-                                    f.name
-                                );
-                            }
-                            HostFieldTy::Array { elem, len } => {
-                                let _ = writeln!(
-                                    out,
-                                    "    alignas({a}) {} _priv_col_{}[{cap}][{len}];",
-                                    elem.c_type(),
-                                    f.name
-                                );
-                            }
-                        }
-                    } else {
-                        let grp_align = max_fields_align(
-                            g.fields.iter().filter_map(|fnm| tbl.find_field(fnm)),
-                        );
-                        let _ = writeln!(
-                            out,
-                            "    alignas({grp_align}) {tname}_Grp_{} _priv_grp_{}[{cap}];",
-                            g.name, g.name
-                        );
-                    }
-                }
-            }
-        }
+        emit_fixed_table_layout_fields(out, tbl, mode, cap);
         let _ = writeln!(out, "}} {tname};\n");
 
         let _ = writeln!(out, "static inline void {fn_prefix}_init({tname} *t) {{");
@@ -699,6 +636,76 @@ fn emit_single_owner_table_and_passes(
     }
 
     emit_single_owner_accessors_and_passes(out, spec, tbl, so, mode, prefix, true);
+}
+
+fn emit_fixed_table_layout_fields(
+    out: &mut String,
+    tbl: &HostTableDef,
+    mode: &HostLayoutMode,
+    cap: usize,
+) {
+    let tname = &tbl.name;
+    let emit_col = |out: &mut String, f: &erminea_spec::host_proto::HostFieldDef| {
+        let a = f.align.unwrap_or(64);
+        match f.ty {
+            HostFieldTy::Scalar(s) => {
+                let _ = writeln!(out, "    alignas({a}) {} _priv_col_{}[{cap}];", s.c_type(), f.name);
+            }
+            HostFieldTy::Array { elem, len } => {
+                let _ = writeln!(out, "    alignas({a}) {} _priv_col_{}[{cap}][{len}];", elem.c_type(), f.name);
+            }
+        }
+    };
+    match mode {
+        HostLayoutMode::Aos => {
+            let row_align = max_fields_align(&tbl.fields);
+            let _ = writeln!(out, "    alignas({row_align}) {tname}_AosRow _priv_rows[{cap}];");
+        }
+        HostLayoutMode::Soa => {
+            for f in &tbl.fields {
+                emit_col(out, f);
+            }
+        }
+        HostLayoutMode::Groups(gs) => {
+            for g in gs {
+                if g.fields.len() == 1 {
+                    emit_col(out, tbl.find_field(&g.fields[0]).unwrap());
+                } else {
+                    let grp_align = max_fields_align(
+                        g.fields.iter().filter_map(|fnm| tbl.find_field(fnm)),
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    alignas({grp_align}) {tname}_Grp_{} _priv_grp_{}[{cap}];",
+                        g.name, g.name
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn emit_c11_header_preamble(
+    out: &mut String,
+    guard: &str,
+    label: &str,
+    spec: &HostSpecModule,
+    sched: &HostScheduleDef,
+    atomic: bool,
+    stdlib: bool,
+) {
+    let _ = writeln!(out, "/* {label} | spec={} | schedule={} */", spec.name, sched.name);
+    let _ = writeln!(out, "#ifndef {guard}");
+    let _ = writeln!(out, "#define {guard}\n");
+    out.push_str("#include <assert.h>\n#include <stdalign.h>\n");
+    if atomic {
+        out.push_str("#include <stdatomic.h>\n");
+    }
+    out.push_str("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n");
+    if stdlib {
+        out.push_str("#include <stdlib.h>\n");
+    }
+    out.push_str("#include <string.h>\n\n");
 }
 
 fn emit_single_owner_accessors_and_passes(
@@ -943,19 +950,8 @@ fn emit_single_owner_c11_header(
     let guard = format!("ERMINEA_HOST_{prefix_up}_GENERATED_H");
 
     if !so.has_target_table() {
-        let _ = writeln!(
-            out,
-            "/* Auto-generated by erminea emit-host-c (stateless single_owner) | spec={} | schedule={} */",
-            spec.name,
-            sched.name,
-        );
-        let _ = writeln!(out, "#ifndef {guard}");
-        let _ = writeln!(out, "#define {guard}\n");
-        out.push_str("#include <assert.h>\n#include <stdalign.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n");
-        if unemitted_bridge_tables(spec, &[]).iter().any(|t| t.dynamic_cap) {
-            out.push_str("#include <stdlib.h>\n");
-        }
-        out.push_str("#include <string.h>\n\n");
+        let need_stdlib = unemitted_bridge_tables(spec, &[]).iter().any(|t| t.dynamic_cap);
+        emit_c11_header_preamble(&mut out, &guard, "erminea emit-host-c (stateless)", spec, sched, false, need_stdlib);
         let _ = writeln!(out, "#define {prefix_up}_STATELESS 1");
         let _ = writeln!(out, "#define {prefix_up}_SCHEDULE_NAME \"{}\"\n", sched.name);
 
@@ -977,16 +973,7 @@ fn emit_single_owner_c11_header(
     };
     let is_soa = if *mode == HostLayoutMode::Soa { 1 } else { 0 };
 
-    let _ = writeln!(
-        out,
-        "/* Auto-generated by erminea emit-host-c (single_owner) | spec={} | schedule={} (mode={}) */",
-        spec.name,
-        sched.name,
-        mode.label()
-    );
-    let _ = writeln!(out, "#ifndef {guard}");
-    let _ = writeln!(out, "#define {guard}\n");
-    out.push_str("#include <assert.h>\n#include <stdalign.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n\n");
+    emit_c11_header_preamble(&mut out, &guard, "erminea emit-host-c (single_owner)", spec, sched, false, true);
 
     let _ = writeln!(out, "#define {prefix_up}_LAYOUT_MODE \"{}\"", mode.label());
     let _ = writeln!(out, "#define {prefix_up}_SCHEDULE_NAME \"{}\"", sched.name);
@@ -1021,16 +1008,7 @@ fn emit_coexisting_c11_header(
     };
     let guard = format!("ERMINEA_HOST_{prefix_up}_GENERATED_H");
 
-    let _ = writeln!(
-        out,
-        "/* Auto-generated by erminea emit-host-c (protocol + single_owner) | spec={} | schedule={} (mode={}) */",
-        spec.name,
-        sched.name,
-        sched.mode.label()
-    );
-    let _ = writeln!(out, "#ifndef {guard}");
-    let _ = writeln!(out, "#define {guard}\n");
-    out.push_str("#include <assert.h>\n#include <stdalign.h>\n#include <stdatomic.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n\n");
+    emit_c11_header_preamble(&mut out, &guard, "erminea emit-host-c (protocol + single_owner)", spec, sched, true, true);
 
     let _ = writeln!(
         out,
@@ -1090,20 +1068,8 @@ fn emit_concurrent_protocol_c11_header(
     let cap = tbl.cap;
     let guard = format!("ERMINEA_HOST_{prefix_up}_GENERATED_H");
 
-    let _ = writeln!(
-        out,
-        "/* Auto-generated by erminea emit-host-c | spec={} | schedule={} (mode={}) */",
-        spec.name,
-        sched.name,
-        mode.label()
-    );
-    let _ = writeln!(out, "#ifndef {guard}");
-    let _ = writeln!(out, "#define {guard}\n");
-    out.push_str("#include <assert.h>\n#include <stdalign.h>\n#include <stdatomic.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n");
-    if unemitted_bridge_tables(spec, &[tbl.name.as_str()]).iter().any(|t| t.dynamic_cap) {
-        out.push_str("#include <stdlib.h>\n");
-    }
-    out.push_str("#include <string.h>\n\n");
+    let need_stdlib = unemitted_bridge_tables(spec, &[tbl.name.as_str()]).iter().any(|t| t.dynamic_cap);
+    emit_c11_header_preamble(&mut out, &guard, "erminea emit-host-c", spec, sched, true, need_stdlib);
 
     let _ = writeln!(out, "#define {prefix_up}_LAYOUT_MODE \"{}\"", mode.label());
     let _ = writeln!(out, "#define {prefix_up}_SCHEDULE_NAME \"{}\"", sched.name);
@@ -1161,71 +1127,7 @@ fn emit_concurrent_protocol_body(
     let _ = writeln!(out, "    alignas(64) _Atomic uint32_t _priv_state[{cap}];");
     out.push_str("    alignas(64) _Atomic uint32_t _priv_active_epoch;\n");
     let _ = writeln!(out, "    alignas(64) _Atomic uint32_t _priv_slot_epoch[{cap}];");
-    match mode {
-        HostLayoutMode::Aos => {
-            let row_align = max_fields_align(&tbl.fields);
-            let _ = writeln!(out, "    alignas({row_align}) {tname}_AosRow _priv_rows[{cap}];");
-        }
-        HostLayoutMode::Soa => {
-            for f in &tbl.fields {
-                if let HostFieldTy::Scalar(s) = f.ty {
-                    let a = f.align.unwrap_or(64);
-                    let _ = writeln!(
-                        out,
-                        "    alignas({a}) {} _priv_col_{}[{cap}];",
-                        s.c_type(),
-                        f.name
-                    );
-                }
-            }
-            for f in &tbl.fields {
-                if let HostFieldTy::Array { elem, len } = f.ty {
-                    let a = f.align.unwrap_or(64);
-                    let _ = writeln!(
-                        out,
-                        "    alignas({a}) {} _priv_col_{}[{cap}][{len}];",
-                        elem.c_type(),
-                        f.name
-                    );
-                }
-            }
-        }
-        HostLayoutMode::Groups(gs) => {
-            for g in gs {
-                if g.fields.len() == 1 {
-                    let f = tbl.find_field(&g.fields[0]).unwrap();
-                    let a = f.align.unwrap_or(64);
-                    match f.ty {
-                        HostFieldTy::Scalar(s) => {
-                            let _ = writeln!(
-                                out,
-                                "    alignas({a}) {} _priv_col_{}[{cap}];",
-                                s.c_type(),
-                                f.name
-                            );
-                        }
-                        HostFieldTy::Array { elem, len } => {
-                            let _ = writeln!(
-                                out,
-                                "    alignas({a}) {} _priv_col_{}[{cap}][{len}];",
-                                elem.c_type(),
-                                f.name
-                            );
-                        }
-                    }
-                } else {
-                    let grp_align = max_fields_align(
-                        g.fields.iter().filter_map(|fnm| tbl.find_field(fnm)),
-                    );
-                    let _ = writeln!(
-                        out,
-                        "    alignas({grp_align}) {tname}_Grp_{} _priv_grp_{}[{cap}];",
-                        g.name, g.name
-                    );
-                }
-            }
-        }
-    }
+    emit_fixed_table_layout_fields(out, tbl, mode, cap);
     let _ = writeln!(out, "}} {tname};\n");
 
     let init_enum = format!(
@@ -1752,12 +1654,12 @@ __attribute__((no_builtin)) static inline int memcmp(const void *a, const void *
 }
 
 #[cfg(test)]
-mod round4_tests {
+mod tests {
     use super::*;
     use erminea_spec::host_proto::{load_host_schedule_sexp, load_host_spec_sexp};
 
     #[test]
-    fn round4_bridge_emits_typedef_for_non_primary_table() {
+    fn bridge_emits_typedef_for_non_primary_table() {
         let src = r#"
         (host_spec bridge_extra
           (table Primary (cap 4) (field p u32))
@@ -1776,7 +1678,7 @@ mod round4_tests {
     }
 
     #[test]
-    fn round5_aos_outer_alignas_matches_max_field_align() {
+    fn aos_outer_alignas_matches_max_field_align() {
         let src = r#"
         (host_spec align_r5
           (table Ring (cap 8)

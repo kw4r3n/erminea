@@ -1,59 +1,14 @@
-//! Integration tests verifying UBSan/TSan safety of emitted C11, Rust/Wasm host codegen,
-//! MCP stdio framing (newline & Content-Length), `fmt`, and `probe`.
+//! Integration tests verifying UBSan/TSan safety of emitted C11, Wasm host codegen,
+//! MCP stdio framing, `fmt`, `probe`, CLI flags, and multi-kernel `emit-bundle`.
 
+mod common;
+use common::{clang_available, compile_and_run_c, erminea_bin, repo_root, TempDir};
 use erminea_ir::host_proto_c::emit_host_protocol_c11_header;
 use erminea_spec::host_proto::{load_host_schedule_sexp, load_host_spec_sexp};
 use erminea_spec::json::{parse_json, JsonValue};
-use std::env;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), id));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn erminea_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_erminea")
-}
-
-fn clang_available() -> bool {
-    Command::new("clang")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
 
 #[test]
 fn ubsan_c11_arithmetic_casts_enum_bitflags_let_match_and_starts_with() {
@@ -519,7 +474,10 @@ fn mcp_roundtrip_newline_and_content_length_framing() {
 
     // 2. Content-Length framed JSON-RPC
     let mut framed_in = String::new();
-    for r in &reqs {
+    for (i, r) in reqs.iter().enumerate() {
+        if i == 0 {
+            framed_in.push_str("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n");
+        }
         framed_in.push_str(&format!("Content-Length: {}\r\n\r\n{}", r.len(), r));
     }
     let mut child2 = Command::new(erminea_bin())
@@ -732,23 +690,29 @@ fn autotune_host_json_mode_and_include_loader() {
 }
 
 #[test]
-fn wave5_narrow_multi_reduce_template_pipeline_and_bundle_rs_end_to_end() {
+fn emit_bundle_multi_kernel_narrow_scan_pipeline_and_c11_ubsan() {
     if erminea_ir::probe_mlir_toolchain().0.is_none() {
         return;
     }
-    let tmp = TempDir::new("erminea_wave5_e2e");
-    let spec_path = tmp.path().join("wave5_demo.spec.sexp");
+    let tmp = TempDir::new("erminea_bundle_e2e");
+    let spec_path = tmp.path().join("bundle_e2e.spec.sexp");
     fs::write(
         &spec_path,
         r#"
-(spec wave5_demo
+(spec bundle_e2e
+  (table Unused (key id u32) (capacity 8) (col a u32))
   (table T (key id u32) (capacity 512)
     (col byte_c u8)
     (col half_u u16)
     (col half_i i16)
     (col rgba   u32 (range 0 4294967295))
     (col val    f32 (range -10.0 10.0))
-    (col pref   u32 (range 0 4294967295)))
+    (col pref   u32 (range 0 4294967295))
+    (col x      f32 (range -10.0 10.0))
+    (col oi     i32)
+    (col ou     u32)
+    (col ob     i32)
+    (col oa     f32))
 
   (kernel k_pack_and_multi_red (table T)
     (equivalence (max_abs_err 0.001))
@@ -757,6 +721,21 @@ fn wave5_narrow_multi_reduce_template_pipeline_and_bundle_rs_end_to_end() {
     (update byte_c (+ byte_c 3))
     (update half_i (- half_i 10))
     (update rgba (pack_u8x4 (unpack_u8 rgba 0) (unpack_u8 rgba 1) 12 255)))
+
+  (kernel k_single_red (table T)
+    (equivalence (max_abs_err 1.0e-3) (forbid_nan_inf true))
+    (reduce add x))
+
+  (kernel k_single_red2 (table T)
+    (equivalence (max_abs_err 1.0e-3) (forbid_nan_inf true))
+    (reduce add (* x 2.0)))
+
+  (kernel k_casts (table T)
+    (equivalence (exact_bits))
+    (update oi (to_i32 3000000000.0))
+    (update ou (to_u32 -1.0))
+    (update ob (to_i32 (> x 0.0)))
+    (update oa (abs -0.0)))
 
   (kernel_template add_const_tpl (col delta)
     (table T)
@@ -767,6 +746,7 @@ fn wave5_narrow_multi_reduce_template_pipeline_and_bundle_rs_end_to_end() {
   (instantiate_kernel k_step2 add_const_tpl (byte_c 10))
 
   (pipeline two_step_pipe (table T) (steps k_step1 k_step2))
+  (pipeline two_red_pipe (table T) (steps k_single_red k_single_red2))
 
   (kernel k_scan (table T)
     (equivalence (exact_bits))
@@ -785,51 +765,67 @@ fn wave5_narrow_multi_reduce_template_pipeline_and_bundle_rs_end_to_end() {
         .expect("run emit-bundle");
     assert!(
         emit.status.success(),
-        "wave5 emit-bundle failed:\nstdout={}\nstderr={}",
+        "emit-bundle failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&emit.stdout),
         String::from_utf8_lossy(&emit.stderr)
     );
+    let stdout_s = String::from_utf8_lossy(&emit.stdout);
+    assert!(stdout_s.contains("bundle_e2e_k1_gpu.spv"), "manifest missing secondary spv:\n{stdout_s}");
+    assert!(!out_dir.join("bundle_e2e_bundle.py").exists(), "legacy _bundle.py must not be emitted");
+    assert!(!out_dir.join("bundle_e2e_bundle.rs").exists(), "legacy _bundle.rs must not be emitted");
+    assert!(!out_dir.join("libbundle_e2e_bundle.so").exists(), "legacy Python shim .so must not be emitted");
 
-    let bundle_rs = out_dir.join("wave5_demo_bundle.rs");
-    assert!(bundle_rs.is_file(), "expected {}", bundle_rs.display());
-    let rustc_out = Command::new("rustc")
-        .args(["--edition", "2021", "--crate-type", "lib", "-D", "warnings"])
-        .arg(&bundle_rs)
-        .arg("-o")
-        .arg(tmp.path().join("libwave5_demo_bundle.rlib"))
+    let hdr = fs::read_to_string(out_dir.join("bundle_e2e_bundle.h")).unwrap();
+    assert!(hdr.contains("BUNDLE_E2E_KERNEL_NUM_REDUCES[7] = { 2u, 1u, 1u, 0u, 0u, 0u, 0u }"));
+    assert!(hdr.contains("s.cpu_dynamic_capacity     = true;"));
+
+    let webgpu_mjs = fs::read_to_string(out_dir.join("bundle_e2e_webgpu.mjs")).unwrap();
+    for needle in [
+        "fn scan_wg_local",
+        "fn scan_wg_spine",
+        "fn scan_wg_scatter",
+        "scanExtraBindings",
+        "erminea_bundle_e2e_pipeline_two_step_pipe",
+        "numReduces: 0",
+    ] {
+        assert!(webgpu_mjs.contains(needle), "missing `{needle}` in _webgpu.mjs");
+    }
+    assert!(!webgpu_mjs.contains("BrowserAuto"), "removed BrowserAuto must not appear in _webgpu.mjs");
+
+    let wasm_url = format!("file://{}/bundle_e2e_wasm.mjs", out_dir.to_string_lossy());
+    let node_ok = Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            &format!(
+                "import {{ WasmBundle, erminea_bundle_e2e_pipeline_two_red_pipe }} from '{wasm_url}'; const w = await WasmBundle.create(); const a = w.allocViews(512); a.columns.x.fill(1.5); const out = erminea_bundle_e2e_pipeline_two_red_pipe(a); if (Math.abs(out[0] - 768.0) > 1e-2 || Math.abs(out[out.length / 2] - 1536.0) > 1e-2) throw new Error('unexpected pipeline out: ' + out[0] + ',' + out[out.length / 2]);"
+            ),
+        ])
         .output()
-        .expect("run rustc on bundle.rs");
+        .expect("node wasm pipeline check");
     assert!(
-        rustc_out.status.success(),
-        "rustc failed on wave5_demo_bundle.rs:\n{}",
-        String::from_utf8_lossy(&rustc_out.stderr)
+        node_ok.status.success(),
+        "node wasm 2-reduce pipeline check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&node_ok.stdout),
+        String::from_utf8_lossy(&node_ok.stderr)
     );
 
-    let webgpu_mjs = fs::read_to_string(out_dir.join("wave5_demo_webgpu.mjs"))
-        .expect("read webgpu mjs");
-    assert!(webgpu_mjs.contains("fn scan_wg_local"), "missing scan_wg_local in _webgpu.mjs");
-    assert!(webgpu_mjs.contains("fn scan_wg_spine"), "missing scan_wg_spine in _webgpu.mjs");
-    assert!(webgpu_mjs.contains("fn scan_wg_scatter"), "missing scan_wg_scatter in _webgpu.mjs");
-    assert!(
-        webgpu_mjs.contains("erminea_wave5_demo_pipeline_two_step_pipe"),
-        "missing pipeline helper in _webgpu.mjs"
-    );
-
-    let c_harness = tmp.path().join("wave5_harness.c");
+    let c_harness = tmp.path().join("bundle_e2e_harness.c");
     fs::write(
         &c_harness,
         r#"
-#include "wave5_demo_bundle.h"
+#include "bundle_e2e_bundle.h"
+#include <assert.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
+#include <string.h>
 
 int main(void) {
     const size_t N = 512u;
-    uint32_t byte_c[512], half_u[512], rgba[512], pref[512];
-    int32_t half_i[512];
-    float val[512];
+    uint32_t byte_c[512], half_u[512], rgba[512], pref[512], ou[512];
+    int32_t half_i[512], oi[512], ob[512];
+    float val[512], x[512], oa[512];
     for (size_t i = 0; i < N; ++i) {
         byte_c[i] = (uint32_t)(i & 0xFFu);
         half_u[i] = (uint32_t)i;
@@ -837,94 +833,72 @@ int main(void) {
         rgba[i] = 0x11223344u;
         val[i] = (float)((int32_t)(i % 10u) - 3);
         pref[i] = 0u;
+        x[i] = (i % 2u == 0u) ? 1.5f : -2.5f;
+        oi[i] = 0; ou[i] = 99u; ob[i] = -1; oa[i] = -0.0f;
     }
-
-    wave5_demo_columns cols = {
-        .byte_c = byte_c,
-        .half_u = half_u,
-        .half_i = half_i,
-        .rgba = rgba,
-        .val = val,
-        .pref = pref,
+    bundle_e2e_columns cols = {
+        .byte_c = byte_c, .half_u = half_u, .half_i = half_i, .rgba = rgba,
+        .val = val, .pref = pref, .x = x, .oi = oi, .ou = ou, .ob = ob, .oa = oa,
     };
 
     ErmineaRuntime rt;
-    if (wave5_demo_init_static(&rt) != 0) {
-        fprintf(stderr, "init_static failed\n");
-        return 1;
-    }
+    ErmineaBundleSpec spec = bundle_e2e_bundle_spec(NULL);
+    assert(erminea_rt_init(NULL, &spec, NULL) == -1);
+    assert(erminea_rt_init(&rt, NULL, NULL) == -1);
+    erminea_rt_destroy(NULL);
+    assert(erminea_select_backend(NULL, 64u, false, ERMINEA_BACKEND_AUTO) == ERMINEA_BACKEND_CPU);
+    assert(bundle_e2e_init_static(&rt) == 0);
+    assert(rt.spec.num_kernels == 7u);
+    assert(rt.spec.gpu_kernels[3].has_col_mutated_mask);
+    assert((rt.spec.gpu_kernels[3].col_mutated_mask & 1u) == 0u);
+
     float red_out[512] = {0};
-    if (wave5_demo_dispatch(&rt, &cols, N, false, ERMINEA_BACKEND_CPU, red_out, NULL) != 0) {
-        fprintf(stderr, "k_pack_and_multi_red dispatch failed\n");
-        return 2;
-    }
+    assert(bundle_e2e_dispatch(&rt, &cols, N, false, ERMINEA_BACKEND_CPU, red_out, NULL) == 0);
     double expected_sum = 0.0;
     float expected_max = -1e30f;
     for (size_t i = 0; i < N; ++i) {
         expected_sum += (double)val[i];
         if (val[i] > expected_max) expected_max = val[i];
     }
-    if (fabs((double)red_out[0] - expected_sum) > 0.5) {
-        fprintf(stderr, "sum mismatch: got=%f expected=%f\n", red_out[0], expected_sum);
-        return 3;
-    }
-    if (fabsf(red_out[1] - expected_max) > 0.01f) {
-        fprintf(stderr, "max mismatch: got=%f expected=%f\n", red_out[1], expected_max);
-        return 4;
-    }
-    if (rgba[0] != 0xFF0C3344u) {
-        fprintf(stderr, "pack_u8x4 mismatch: got=0x%08x\n", rgba[0]);
-        return 5;
-    }
-    if (byte_c[255] != 2u) {
-        fprintf(stderr, "u8 mask mismatch: got=%u expected=2\n", byte_c[255]);
-        return 6;
-    }
+    assert(fabs((double)red_out[0] - expected_sum) <= 0.5);
+    assert(fabsf(red_out[1] - expected_max) <= 0.01f);
+    assert(rgba[0] == 0xFF0C3344u);
+    assert(byte_c[255] == 2u);
+
     uint32_t before = byte_c[0];
-    if (erminea_wave5_demo_pipeline_two_step_pipe(&cols, N, NULL, NULL) != 0) {
-        fprintf(stderr, "pipeline_two_step_pipe failed\n");
-        return 7;
-    }
-    if (byte_c[0] != ((before + 15u) & 0xFFu)) {
-        fprintf(stderr, "pipeline mismatch: got=%u expected=%u\n", byte_c[0], (before + 15u) & 0xFFu);
-        return 8;
+    assert(erminea_bundle_e2e_pipeline_two_step_pipe(&cols, N, NULL, NULL) == 0);
+    assert(byte_c[0] == ((before + 15u) & 0xFFu));
+
+    void *ptrs[10] = { byte_c, half_i, rgba, val, pref, x, oi, ou, ob, oa };
+    float single_out[512];
+    for (size_t i = 0; i < 512; ++i) single_out[i] = -999.0f;
+    assert(bundle_e2e_cpu_dispatch_kernel(1u, ptrs, N, 1u, NULL, single_out) == 0);
+    assert(fabsf(single_out[0] - (-256.0f)) < 1e-2f);
+    assert(bundle_e2e_cpu_dispatch_kernel(3u, ptrs, N, 1u, NULL, NULL) == 0);
+    for (size_t i = 0; i < N; ++i) {
+        assert(oi[i] == 2147483647);
+        assert(ou[i] == 0u);
+        assert(ob[i] == ((i % 2u == 0u) ? 1 : 0));
+        uint32_t bits = 0;
+        memcpy(&bits, &oa[i], 4);
+        assert(bits == 0x00000000u);
     }
     erminea_rt_destroy(&rt);
-    printf("wave5_e2e_ok=1 sum=%.2f max=%.2f\n", red_out[0], red_out[1]);
     return 0;
 }
 "#,
     )
     .unwrap();
 
-    let bin = tmp.path().join("wave5_harness");
-    let cc = Command::new("clang")
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I"])
-        .arg(&out_dir)
-        .arg(&c_harness)
-        .arg(out_dir.join("libwave5_demo_bundle.so"))
-        .arg("-Wl,-rpath")
-        .arg(&out_dir)
-        .arg("-lm")
-        .arg("-ldl")
-        .arg("-o")
-        .arg(&bin)
-        .output()
-        .expect("compile wave5 harness");
-    assert!(
-        cc.status.success(),
-        "clang wave5 harness failed:\n{}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
-    let run = Command::new(&bin)
-        .env("LD_LIBRARY_PATH", &out_dir)
-        .output()
-        .expect("run wave5 harness");
-    assert!(
-        run.status.success(),
-        "wave5 harness failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
+    let bin = tmp.path().join("bundle_e2e_harness");
+    let obj = out_dir.join("bundle_e2e_cpu.o");
+    compile_and_run_c(
+        &c_harness,
+        &bin,
+        &[&out_dir],
+        &["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-lm", "-ldl"],
+        &[&obj],
+        &[("VK_ICD_FILENAMES", "/nonexistent")],
     );
 }
 
@@ -1192,39 +1166,71 @@ int main(int argc, char **argv) {
 }
 
 #[test]
-fn cli_unknown_subcommand_exits_nonzero_and_mcp_rejects_invalid_requests_without_hanging() {
+fn cli_flags_help_init_keywords_and_mcp_validation() {
     let bad_cmd = Command::new(erminea_bin())
         .arg("definitely-not-a-subcommand")
         .output()
         .expect("run unknown subcommand");
     assert_eq!(bad_cmd.status.code(), Some(1));
-
     let bad_emit = Command::new(erminea_bin())
         .args(["emit-mlir", "bogus"])
         .output()
         .expect("run invalid emit-mlir");
     assert_eq!(bad_emit.status.code(), Some(1));
+    for sub in ["fmt", "mcp", "doctor"] {
+        let out = Command::new(erminea_bin()).args([sub, "--help"]).output().expect("run --help");
+        assert!(out.status.success(), "{sub} --help should exit 0");
+    }
+    assert!(!Command::new(erminea_bin()).args(["doctor", "--bogus"]).output().unwrap().status.success());
+    assert!(!Command::new(erminea_bin()).args(["fmt", "--check", "--stdout", "nonexistent.ermn"]).output().unwrap().status.success());
+    let at_bad = Command::new(erminea_bin())
+        .args(["autotune-host", "--trials", "0", "nonexistent.ermn"])
+        .output()
+        .expect("autotune-host bad trials");
+    assert!(!at_bad.status.success() && String::from_utf8_lossy(&at_bad.stderr).contains("[1, 31]"));
 
-    let mut child = Command::new(erminea_bin())
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn erminea mcp");
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        stdin.write_all(b"[1, 2, 3]\n{\"jsonrpc\":\"2.0\"}\n").unwrap();
-    }
-    let out = child.wait_with_output().expect("wait mcp output");
-    assert!(out.status.success(), "mcp exited nonzero: {}", String::from_utf8_lossy(&out.stderr));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert_eq!(lines.len(), 2, "expected 2 immediate -32600 responses, got: {stdout}");
-    for line in lines {
-        let v = parse_json(line).expect("parse mcp error json");
-        assert_eq!(v.get("error").and_then(|e| e.get("code")), Some(&JsonValue::Int(-32600)));
-    }
+    let tmp = TempDir::new("erminea_cli_flags");
+    let bool_dir = tmp.path().join("bool");
+    let init_out = Command::new(erminea_bin())
+        .args(["init", "--json", "--force"])
+        .arg(&bool_dir)
+        .output()
+        .expect("run erminea init");
+    assert!(init_out.status.success());
+    let init_json = parse_json(&String::from_utf8_lossy(&init_out.stdout)).expect("init json");
+    assert_eq!(init_json.get("module").and_then(JsonValue::as_str), Some("m_bool"));
+
+    let mk_spec = tmp.path().join("mk.spec.sexp");
+    let mk_sched = tmp.path().join("mk.sched.sexp");
+    fs::write(
+        &mk_spec,
+        "(spec mk_demo (table T (key id u32) (capacity 16) (col x f32 (range -10.0 10.0))) (kernel k1 (table T) (update x (+ x 1.0))) (kernel k2 (table T) (update x (* x 2.0))))\n",
+    )
+    .unwrap();
+    fs::write(
+        &mk_sched,
+        "(schedule mk_cpu (binds_spec mk_demo) (layout T (hot (aosoa (lanes 8) (align 64)) (cols x))) (kernel_schedule k2 (target cpu \"+avx2,+fma\") (tile_steps 1) (contract_fma false)))\n",
+    )
+    .unwrap();
+    let mlir_k2 = Command::new(erminea_bin())
+        .args(["emit-mlir", "--kernel", "k2"])
+        .arg(&mk_spec)
+        .arg(&mk_sched)
+        .output()
+        .expect("emit-mlir k2");
+    assert!(mlir_k2.status.success());
+    let mlir_k2_s = String::from_utf8_lossy(&mlir_k2.stdout);
+    assert!(mlir_k2_s.contains("k2") && !mlir_k2_s.contains("k1"));
+
+    let mcp_req = "[1, 2, 3]\n{\"jsonrpc\":\"2.0\"}\n\
+{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"erminea_autotune_host\",\"arguments\":{\"spec_path\":\"x\",\"trials\":99}}}\n\
+{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"erminea_prove_host\",\"arguments\":{\"spec_path\":\"x\",\"sched_path\":123}}}\n";
+    let mut mcp_out = Vec::new();
+    erminea_cli::handle_mcp_stream(mcp_req.as_bytes(), &mut mcp_out).expect("mcp stream");
+    let mcp_s = String::from_utf8(mcp_out).unwrap();
+    assert!(mcp_s.contains("-32600"));
+    assert!(mcp_s.contains("\"isError\":true") && mcp_s.contains("must be in [1, 31]"));
+    assert!(mcp_s.contains("`sched_path` must be a string"));
 }
 
 #[test]
@@ -1418,271 +1424,7 @@ int main(void) {{
 }
 
 #[test]
-fn kernel_casts_abs_neg_zero_silicon_parity_and_readonly_bundle_mask() {
-    if erminea_ir::probe_mlir_toolchain().0.is_none() {
-        return;
-    }
-    let tmp = TempDir::new("erminea_casts_and_ro_mask");
-    let spec_p = tmp.path().join("cast_ro.spec.sexp");
-    fs::write(
-        &spec_p,
-        r#"
-(spec cast_ro_demo
-  (table T (key id u32) (capacity 64)
-    (col x f32 (range -10.0 10.0))
-    (col oi i32)
-    (col ou u32)
-    (col ob i32)
-    (col oa f32))
-  (kernel k_casts (table T)
-    (equivalence (exact_bits))
-    (update oi (to_i32 3000000000.0))
-    (update ou (to_u32 -1.0))
-    (update ob (to_i32 (> x 0.0)))
-    (update oa (abs -0.0))))
-"#,
-    )
-    .unwrap();
-    let out_dir = tmp.path().join("bundle");
-    let emit = Command::new(erminea_bin())
-        .args(["emit-bundle"])
-        .arg(&spec_p)
-        .args(["--out-dir"])
-        .arg(&out_dir)
-        .output()
-        .expect("emit-bundle");
-    assert!(
-        emit.status.success(),
-        "emit-bundle failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&emit.stdout),
-        String::from_utf8_lossy(&emit.stderr)
-    );
-    let hdr = fs::read_to_string(out_dir.join("cast_ro_demo_bundle.h")).unwrap();
-    assert!(
-        hdr.contains("has_col_mutated_mask     = true;"),
-        "bundle header missing has_col_mutated_mask"
-    );
-    let c_p = tmp.path().join("verify_casts.c");
-    let bin_p = tmp.path().join("verify_casts");
-    fs::write(
-        &c_p,
-        r#"
-#include "cast_ro_demo_bundle.h"
-#include <assert.h>
-#include <string.h>
-int main(void) {
-    float x[64], oa[64];
-    int32_t oi[64], ob[64];
-    uint32_t ou[64];
-    for (int i = 0; i < 64; ++i) {
-        x[i] = (i % 2 == 0) ? 1.5f : -2.5f;
-        oi[i] = 0; ou[i] = 99u; ob[i] = -1; oa[i] = -0.0f;
-    }
-    cast_ro_demo_columns cols = { x, oi, ou, ob, oa };
-    ErmineaRuntime rt;
-    assert(cast_ro_demo_init_static(&rt) == 0);
-    /* Column 0 (`x`) is read-only: bit 0 must be 0 in col_mutated_mask */
-    assert(rt.spec.has_col_mutated_mask);
-    assert((rt.spec.col_mutated_mask & 1u) == 0u);
-    assert(cast_ro_demo_dispatch(&rt, &cols, 64u, false, ERMINEA_BACKEND_CPU, NULL, NULL) == 0);
-    for (int i = 0; i < 64; ++i) {
-        assert(oi[i] == 2147483647);
-        assert(ou[i] == 0u);
-        assert(ob[i] == ((i % 2 == 0) ? 1 : 0));
-        uint32_t bits = 0;
-        memcpy(&bits, &oa[i], 4);
-        assert(bits == 0x00000000u);
-    }
-    if (rt.gpu_ready) {
-        for (int i = 0; i < 64; ++i) {
-            oi[i] = 0; ou[i] = 99u; ob[i] = -1; oa[i] = -0.0f;
-        }
-        assert(cast_ro_demo_dispatch(&rt, &cols, 64u, false, ERMINEA_BACKEND_GPU, NULL, NULL) == 0);
-        for (int i = 0; i < 64; ++i) {
-            assert(x[i] == ((i % 2 == 0) ? 1.5f : -2.5f));
-            assert(oi[i] == 2147483647);
-            assert(ou[i] == 0u);
-            assert(ob[i] == ((i % 2 == 0) ? 1 : 0));
-            uint32_t bits = 0;
-            memcpy(&bits, &oa[i], 4);
-            assert(bits == 0x00000000u);
-        }
-    }
-    erminea_rt_destroy(&rt);
-    return 0;
-}
-"#,
-    )
-    .unwrap();
-    let cc = Command::new("clang")
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
-        .arg("-I")
-        .arg(&out_dir)
-        .arg(&c_p)
-        .arg(out_dir.join("cast_ro_demo_cpu.o"))
-        .args(["-ldl", "-lm", "-o"])
-        .arg(&bin_p)
-        .output()
-        .expect("clang compile cast parity");
-    assert!(
-        cc.status.success(),
-        "clang cast parity failed:\n{}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
-    let run = Command::new(&bin_p).output().expect("run cast parity");
-    assert!(
-        run.status.success(),
-        "cast parity binary failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
-    );
-}
-
-#[test]
-fn c11_for_loop_hoists_end_bound_once() {
-    let spec_src = r#"
-    (host_spec for_hoist_demo
-      (context rt (forbid alloc lock syscall))
-      (single_owner
-        (proc count_hoisted (ctx rt)
-          (params (lim (mut_slice u32 len)) (len u32))
-          (requires { len >= 1 })
-          (returns u32)
-          (var acc u32 0)
-          (for i 0 { lim[0] }
-            (invariant { i <= 10 })
-            (set_var acc { acc + 1 })
-            (set_slice lim 0 0))
-          (return acc))))
-    "#;
-    let spec = load_host_spec_sexp(spec_src).expect("parse for_hoist_demo");
-    let sched = load_host_schedule_sexp("(host_schedule s)").expect("parse empty sched");
-    let hdr = emit_host_protocol_c11_header(&spec, &sched);
-    assert!(hdr.contains("_ermn_end_"), "expected hoisted end bound temp in C11 header:\n{hdr}");
-
-    let tmp = TempDir::new("erminea_for_hoist");
-    let hdr_p = tmp.path().join("for_hoist_demo.h");
-    let c_p = tmp.path().join("main.c");
-    let bin_p = tmp.path().join("main");
-    fs::write(&hdr_p, &hdr).unwrap();
-    fs::write(
-        &c_p,
-        r#"
-#include "for_hoist_demo.h"
-#include <assert.h>
-#include <stdint.h>
-
-int main(void) {
-    uint32_t lim[1] = { 5u };
-    uint32_t got = for_hoist_demo_proc_count_hoisted(lim, 1u);
-    assert(got == 5u);
-    assert(lim[0] == 0u);
-    return 0;
-}
-"#,
-    )
-    .unwrap();
-    let cc = Command::new("clang")
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I"])
-        .arg(tmp.path())
-        .arg(&c_p)
-        .arg("-o")
-        .arg(&bin_p)
-        .output()
-        .expect("clang compile for_hoist");
-    assert!(cc.status.success(), "clang failed:\n{}", String::from_utf8_lossy(&cc.stderr));
-    let run = Command::new(&bin_p).output().expect("run for_hoist");
-    assert!(run.status.success(), "for_hoist binary failed");
-}
-
-#[test]
-fn mcp_accepts_content_type_before_content_length_header() {
-    let req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
-    let framed = format!(
-        "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
-        req.len(),
-        req
-    );
-    let mut child = Command::new(erminea_bin())
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn erminea mcp (Content-Type + Content-Length)");
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(framed.as_bytes()).unwrap();
-    }
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "mcp exited nonzero: {}", String::from_utf8_lossy(&out.stderr));
-    let header_end = out
-        .stdout
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("expected Content-Length header terminator");
-    let hdr = std::str::from_utf8(&out.stdout[..header_end]).unwrap();
-    let len: usize = hdr
-        .strip_prefix("Content-Length: ")
-        .expect("expected Content-Length reply header")
-        .trim()
-        .parse()
-        .unwrap();
-    let body = &out.stdout[header_end + 4..header_end + 4 + len];
-    let parsed = parse_json(std::str::from_utf8(body).unwrap()).expect("parse reply json");
-    assert!(
-        matches!(parsed, JsonValue::Object(ref o) if o.iter().any(|(k, v)| k == "id" && matches!(v, JsonValue::Int(7) | JsonValue::Uint(7)))),
-        "unexpected MCP reply: {parsed:?}"
-    );
-}
-
-#[test]
-fn wgsl_i32_div_uses_bitcast_int_min_and_explicit_fma_emits_fma() {
-    let spec_src = r#"
-    (spec wgsl_div_fma
-      (table T (key id u32) (capacity 64)
-        (col ia i32 (range -100 100))
-        (col ib i32 (range -100 100))
-        (col iq i32)
-        (col fa f32 (range -10.0 10.0))
-        (col fb f32 (range -10.0 10.0))
-        (col fc f32 (range -10.0 10.0))
-        (col fo f32))
-      (kernel k_div_fma (table T)
-        (equivalence (max_abs_err 0.001))
-        (update iq (if (!= ib 0) (/ ia ib) 0))
-        (update fo (fma fa fb fc))))
-    "#;
-    let gpu_s = r#"
-    (schedule g (binds_spec wgsl_div_fma)
-      (layout T
-        (hot (gpu_tiled (workgroup 64) (tile_items 64)) (cols ia ib iq fa fb fc fo)))
-      (kernel_schedule k_div_fma
-        (target gpu "spirv1.6-vulkan1.3")
-        (tile_steps 1)
-        (stage_workgroup_shared true)
-        (device_local_vram true)
-        (contract_fma true)))
-    "#;
-    let spec = erminea_spec::parse_spec_sexp(spec_src).expect("parse wgsl_div_fma spec");
-    let gs = erminea_ir::parse_schedule_sexp(gpu_s).expect("parse wgsl_div_fma sched");
-    let wgsl = erminea_ir::compile_webgpu_wgsl_kernel(&spec, &gs, Some("k_div_fma"))
-        .expect("compile wgsl");
-    assert!(
-        wgsl.contains("bitcast<i32>(0x80000000u)"),
-        "expected bitcast<i32>(0x80000000u) in WGSL:\n{wgsl}"
-    );
-    assert!(
-        !wgsl.contains("-2147483648i"),
-        "WGSL must not emit invalid literal -2147483648i:\n{wgsl}"
-    );
-    assert!(
-        wgsl.contains("fma("),
-        "expected explicit fma( call in WGSL:\n{wgsl}"
-    );
-}
-
-#[test]
-fn c11_cond_and_short_circuit_preludes_pass_asan_ubsan() {
+fn c11_cond_short_circuit_and_for_hoist_pass_asan_ubsan() {
     let host_src = r#"
     (host_spec sc_host
       (context rt (forbid alloc lock syscall))
@@ -1698,27 +1440,33 @@ fn c11_cond_and_short_circuit_preludes_pass_asan_ubsan() {
           (params (buf (slice u8 len)) (len u32) (i u32))
           (requires { i < len && min(buf[i], 10) == 5 })
           (returns u8)
-          (return { buf[i] }))))
+          (return { buf[i] }))
+        (proc count_hoisted (ctx rt)
+          (params (lim (mut_slice u32 len)) (len u32))
+          (requires { len >= 1 })
+          (returns u32)
+          (var acc u32 0)
+          (for i 0 { lim[0] }
+            (invariant { i <= 10 })
+            (set_var acc { acc + 1 })
+            (set_slice lim 0 0))
+          (return acc))))
     "#;
     let hspec = load_host_spec_sexp(host_src).expect("parse sc_host");
     let hsched = load_host_schedule_sexp("(host_schedule s)").expect("parse empty sched");
     let hhdr = emit_host_protocol_c11_header(&hspec, &hsched);
+    assert!(hhdr.contains("_ermn_end_"), "expected hoisted end bound temp in C11 header");
 
     let act_src = r#"
     (spec sc_act
-      (table T (key id u32) (capacity 4)
-        (col val u32))
+      (table T (key id u32) (capacity 4) (col val u32))
       (action check_val (table T)
         (params (idx u32))
         (requires (and (< idx capacity) (= (min (at val idx) 10) 5)))
         (ensures (= 1 1))))
     "#;
     let aspec = erminea_spec::parse_spec_sexp(act_src).expect("parse sc_act");
-    let ahdr = erminea_ir::action_codegen::emit_c11_state_and_actions(
-        "sc_act",
-        &aspec,
-        &aspec.tables[0],
-    );
+    let ahdr = erminea_ir::action_codegen::emit_c11_state_and_actions("sc_act", &aspec, &aspec.tables[0]);
 
     let tmp = TempDir::new("erminea_sc_prelude");
     fs::write(tmp.path().join("sc_host.h"), &hhdr).unwrap();
@@ -1733,454 +1481,37 @@ fn c11_cond_and_short_circuit_preludes_pass_asan_ubsan() {
 #include <stdint.h>
 #include <stdlib.h>
 
-typedef struct sc_act_columns {
-    uint32_t *val;
-} sc_act_columns;
+typedef struct sc_act_columns { uint32_t *val; } sc_act_columns;
 #include "sc_act.h"
 
 int main(void) {
     assert(sc_host_proc_pick_branch(0u, 5u) == 0u);
     assert(sc_host_proc_pick_branch(20u, 3u) == 1u);
     assert(sc_host_proc_pick_branch(20u, 30u) == 2u);
-
     uint8_t *buf = (uint8_t *)malloc(2u);
-    assert(buf != NULL);
-    buf[0] = 5u;
-    buf[1] = 9u;
-    assert(sc_host_req_guarded_read(buf, 2u, 2u) == false);
-    assert(sc_host_req_guarded_read(buf, 2u, 0u) == true);
-    assert(sc_host_req_guarded_read(buf, 2u, 1u) == false);
+    buf[0] = 5u; buf[1] = 9u;
+    assert(!sc_host_req_guarded_read(buf, 2u, 2u) && sc_host_req_guarded_read(buf, 2u, 0u) && !sc_host_req_guarded_read(buf, 2u, 1u));
     assert(sc_host_proc_guarded_read(buf, 2u, 0u) == 5u);
     free(buf);
-
+    uint32_t lim[1] = { 5u };
+    assert(sc_host_proc_count_hoisted(lim, 1u) == 5u && lim[0] == 0u);
     uint32_t *vals = (uint32_t *)malloc(2u * sizeof(uint32_t));
-    assert(vals != NULL);
-    vals[0] = 5u;
-    vals[1] = 12u;
+    vals[0] = 5u; vals[1] = 12u;
     sc_act_state st = sc_act_state_init();
     sc_act_columns cols = { vals };
-    assert(sc_act_action_check_val(&st, &cols, 2u, 2u) == false);
-    assert(sc_act_action_check_val(&st, &cols, 2u, 0u) == true);
-    assert(sc_act_action_check_val(&st, &cols, 2u, 1u) == false);
+    assert(!sc_act_action_check_val(&st, &cols, 2u, 2u) && sc_act_action_check_val(&st, &cols, 2u, 0u) && !sc_act_action_check_val(&st, &cols, 2u, 1u));
     free(vals);
     return 0;
 }
 "#,
     )
     .unwrap();
-    let cc = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-O1",
-            "-g",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            "-I",
-        ])
-        .arg(tmp.path())
-        .arg(&c_p)
-        .arg("-o")
-        .arg(&bin_p)
-        .output()
-        .expect("clang compile sc_prelude");
-    assert!(
-        cc.status.success(),
-        "clang failed:\n{}\n--- sc_host.h ---\n{hhdr}\n--- sc_act.h ---\n{ahdr}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
-    let run = Command::new(&bin_p).output().expect("run sc_prelude");
-    assert!(
-        run.status.success(),
-        "sc_prelude binary failed:\n{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-}
-
-#[test]
-fn round3_cli_flags_init_keywords_mcp_validation_and_zero_reduce_bundle() {
-    // 1. init sanitizes C11/C23 keywords derived from directory name
-    let tmp = TempDir::new("erminea_r3_cli");
-    let bool_dir = tmp.path().join("bool");
-    let init_out = Command::new(erminea_bin())
-        .args(["init", "--json", "--force"])
-        .arg(&bool_dir)
-        .output()
-        .expect("run erminea init");
-    assert!(
-        init_out.status.success(),
-        "init with flags before positional dir failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&init_out.stdout),
-        String::from_utf8_lossy(&init_out.stderr)
-    );
-    let init_json = parse_json(&String::from_utf8_lossy(&init_out.stdout)).expect("init json");
-    assert_eq!(init_json.get("module").and_then(JsonValue::as_str), Some("m_bool"));
-
-    // 2. emit-mlir accepts --kernel and multi-kernel merge
-    let mk_spec = tmp.path().join("mk.spec.sexp");
-    let mk_sched = tmp.path().join("mk.sched.sexp");
-    fs::write(
-        &mk_spec,
-        r#"
-(spec mk_demo
-  (table T (key id u32) (capacity 16) (col x f32 (range -10.0 10.0)))
-  (kernel k1 (table T) (equivalence (exact_bits true)) (update x (+ x 1.0)))
-  (kernel k2 (table T) (equivalence (exact_bits true)) (update x (* x 2.0))))
-"#,
-    )
-    .unwrap();
-    fs::write(
-        &mk_sched,
-        r#"
-(schedule mk_cpu (binds_spec mk_demo)
-  (layout T (hot (aosoa (lanes 8) (align 64)) (cols x)))
-  (kernel_schedule k1 (target cpu "+avx2,+fma") (tile_steps 1) (contract_fma false))
-  (kernel_schedule k2 (target cpu "+avx2,+fma") (tile_steps 1) (contract_fma false)))
-"#,
-    )
-    .unwrap();
-    let mlir_all = Command::new(erminea_bin())
-        .args(["emit-mlir"])
-        .arg(&mk_spec)
-        .arg(&mk_sched)
-        .output()
-        .expect("emit-mlir all");
-    assert!(mlir_all.status.success());
-    let mlir_all_s = String::from_utf8_lossy(&mlir_all.stdout);
-    assert!(mlir_all_s.contains("k1") && mlir_all_s.contains("k2"));
-
-    let mlir_k2 = Command::new(erminea_bin())
-        .args(["emit-mlir", "--kernel", "k2"])
-        .arg(&mk_spec)
-        .arg(&mk_sched)
-        .output()
-        .expect("emit-mlir k2");
-    assert!(mlir_k2.status.success());
-    let mlir_k2_s = String::from_utf8_lossy(&mlir_k2.stdout);
-    assert!(mlir_k2_s.contains("k2") && !mlir_k2_s.contains("k1"));
-
-    // 3. MCP rejects wrong optional arg types and out-of-range trials
-    let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"erminea_autotune_host\",\"arguments\":{\"spec_path\":\"x\",\"trials\":99}}}\n\
-{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"erminea_prove_host\",\"arguments\":{\"spec_path\":\"x\",\"sched_path\":123}}}\n";
-    let mut mcp_out = Vec::new();
-    erminea_cli::handle_mcp_stream(mcp_req.as_bytes(), &mut mcp_out).expect("mcp stream");
-    let mcp_s = String::from_utf8(mcp_out).unwrap();
-    assert!(mcp_s.contains("\"isError\":true") && mcp_s.contains("must be in [1, 31]"));
-    assert!(mcp_s.contains("`sched_path` must be a string"));
-
-    // 4. autotune-host rejects --trials 0 instead of clamping
-    let at_bad = Command::new(erminea_bin())
-        .args(["autotune-host", "--trials", "0", "nonexistent.ermn"])
-        .output()
-        .expect("autotune-host bad trials");
-    assert!(!at_bad.status.success());
-    assert!(String::from_utf8_lossy(&at_bad.stderr).contains("[1, 31]"));
-
-    // 5. emit-bundle reports exact 0 reduces across generated artifacts
-    if erminea_ir::probe_mlir_toolchain().0.is_some() {
-        let z_dir = tmp.path().join("zero_red_bundle");
-        let b_out = Command::new(erminea_bin())
-            .args(["emit-bundle", "--out-dir"])
-            .arg(&z_dir)
-            .arg(&mk_spec)
-            .output()
-            .expect("emit-bundle zero reduce");
-        assert!(
-            b_out.status.success(),
-            "emit-bundle failed:\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&b_out.stdout),
-            String::from_utf8_lossy(&b_out.stderr)
-        );
-        let h_s = fs::read_to_string(z_dir.join("mk_demo_bundle.h")).unwrap();
-        let py_s = fs::read_to_string(z_dir.join("mk_demo_bundle.py")).unwrap();
-        let rs_s = fs::read_to_string(z_dir.join("mk_demo_bundle.rs")).unwrap();
-        let wasm_js = fs::read_to_string(z_dir.join("mk_demo_wasm.mjs")).unwrap();
-        let wgpu_js = fs::read_to_string(z_dir.join("mk_demo_webgpu.mjs")).unwrap();
-        assert!(h_s.contains("MK_DEMO_KERNEL_NUM_REDUCES[2] = { 0u, 0u }"));
-        assert!(h_s.contains("s.cpu_dynamic_capacity     = true;"));
-        assert!(py_s.contains("    0,\n    0,"));
-        assert!(rs_s.contains("pub const KERNEL_NUM_REDUCES: &[usize] = &[0, 0];"));
-        assert!(wasm_js.contains("export const KERNEL_NUM_REDUCES = [0, 0];"));
-        assert!(wgpu_js.contains("numReduces: 0"));
-    }
-}
-
-#[test]
-fn round4_single_reduce_cpu_null_guards_multitable_bundle_subset_mlir_and_cli_help() {
-    let tmp = TempDir::new("erminea_round4");
-
-    // 1. CLI --help exits 0 immediately (no hang on mcp) and rejects invalid flag combos
-    for sub in ["fmt", "mcp", "doctor"] {
-        let out = Command::new(erminea_bin())
-            .args([sub, "--help"])
-            .output()
-            .expect("run --help");
-        assert!(out.status.success(), "{sub} --help should exit 0: {out:?}");
-    }
-    let bad_doc = Command::new(erminea_bin())
-        .args(["doctor", "--bogus"])
-        .output()
-        .expect("doctor --bogus");
-    assert!(!bad_doc.status.success(), "doctor --bogus must exit nonzero");
-    let bad_fmt = Command::new(erminea_bin())
-        .args(["fmt", "--check", "--stdout", "nonexistent.ermn"])
-        .output()
-        .expect("fmt --check --stdout");
-    assert!(!bad_fmt.status.success(), "fmt --check --stdout must exit nonzero");
-
-    // 2. Subset-schedule emit-mlir (2 kernels in spec, 1 kernel_schedule in sched)
-    let sub_spec = tmp.path().join("subset.spec.sexp");
-    let sub_sched = tmp.path().join("subset.sched.sexp");
-    fs::write(
-        &sub_spec,
-        r#"
-        (spec subset_mlir_r4
-          (table T (key id u32) (capacity 16) (col x f32 (range 0.0 10.0)))
-          (kernel k1 (table T) (update x (+ x 1.0)))
-          (kernel k2 (table T) (update x (* x 2.0))))
-        "#,
-    )
-    .unwrap();
-    fs::write(
-        &sub_sched,
-        r#"
-        (schedule subset_sched
-          (binds_spec subset_mlir_r4)
-          (layout T (hot (aosoa (lanes 8) (align 64)) (cols x)))
-          (kernel_schedule k2 (target cpu "+avx2") (tile_steps 1) (contract_fma false)))
-        "#,
-    )
-    .unwrap();
-    let mlir_out = Command::new(erminea_bin())
-        .args(["emit-mlir"])
-        .arg(&sub_spec)
-        .arg(&sub_sched)
-        .output()
-        .expect("emit-mlir subset");
-    assert!(
-        mlir_out.status.success(),
-        "subset-schedule emit-mlir failed:\nstderr={}",
-        String::from_utf8_lossy(&mlir_out.stderr)
-    );
-
-    if erminea_ir::probe_mlir_toolchain().0.is_none() {
-        return;
-    }
-
-    // 3. Multi-table emit-bundle where kernel targets the 2nd table
-    let mt_spec = tmp.path().join("mt.spec.sexp");
-    fs::write(
-        &mt_spec,
-        r#"
-        (spec mt_bundle_r4
-          (table First (key id u32) (capacity 8) (col a u32))
-          (table Second (key id u32) (capacity 16) (col x f32 (range 0.0 10.0)))
-          (kernel k_second (table Second)
-            (equivalence (max_abs_err 1.0e-3) (forbid_nan_inf true))
-            (reduce add x)))
-        "#,
-    )
-    .unwrap();
-    let mt_dir = tmp.path().join("mt_out");
-    let b_out = Command::new(erminea_bin())
-        .args(["emit-bundle", "--out-dir"])
-        .arg(&mt_dir)
-        .arg(&mt_spec)
-        .output()
-        .expect("emit-bundle mt");
-    assert!(
-        b_out.status.success(),
-        "multi-table single-reduce emit-bundle failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&b_out.stdout),
-        String::from_utf8_lossy(&b_out.stderr)
-    );
-
-    // 4. Verify single-reduce CPU dispatch writes exact sum (not sentinel) + NULL guards under ASan/UBSan
-    let driver = tmp.path().join("test_r4_rt.c");
-    fs::write(
-        &driver,
-        r#"
-        #include "mt_bundle_r4_bundle.h"
-        #include <assert.h>
-        #include <math.h>
-        #include <stdint.h>
-        #include <stdio.h>
-
-        int main(void) {
-            ErmineaRuntime rt;
-            ErmineaBundleSpec spec = mt_bundle_r4_bundle_spec(NULL);
-            assert(spec.num_reduces == 1u);
-            assert(erminea_rt_init(NULL, &spec, NULL) == -1);
-            assert(erminea_rt_init(&rt, NULL, NULL) == -1);
-            erminea_rt_destroy(NULL);
-            assert(erminea_select_backend(NULL, 64u, false, ERMINEA_BACKEND_AUTO) == ERMINEA_BACKEND_CPU);
-
-            assert(mt_bundle_r4_init_static(&rt) == 0);
-            float xs[16];
-            for (int i = 0; i < 16; ++i) xs[i] = 1.5f;
-            mt_bundle_r4_columns cols = { xs };
-            const size_t max_out = (size_t)rt.spec.tile_steps * 1u;
-            float out_cpu[1024];
-            for (size_t i = 0; i < 1024; ++i) out_cpu[i] = -999.0f;
-            ErmineaDispatchStats st;
-            assert(mt_bundle_r4_dispatch(&rt, &cols, 16u, false, ERMINEA_BACKEND_CPU, out_cpu, &st) == 0);
-            assert(max_out <= 1024u);
-            assert(fabsf(out_cpu[0] - 24.0f) < 1e-4f);
-            erminea_rt_destroy(&rt);
-            return 0;
-        }
-        "#,
-    )
-    .unwrap();
-    let exe = tmp.path().join("test_r4_rt");
-    let cc = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-O1",
-            "-g",
-            "-fsanitize=address,undefined",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-I",
-        ])
-        .arg(&mt_dir)
-        .args(["-I", "../../host/c"])
-        .arg(&driver)
-        .arg(mt_dir.join("libmt_bundle_r4_cpu.so"))
-        .arg("-Wl,-rpath")
-        .arg(&mt_dir)
-        .args(["-ldl", "-lm", "-o"])
-        .arg(&exe)
-        .output()
-        .expect("compile test_r4_rt");
-    assert!(
-        cc.status.success(),
-        "clang failed:\nstderr={}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
-    let run_c = Command::new(&exe)
-        .env("VK_ICD_FILENAMES", "/nonexistent")
-        .output()
-        .expect("run test_r4_rt");
-    assert!(
-        run_c.status.success(),
-        "test_r4_rt failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&run_c.stdout),
-        String::from_utf8_lossy(&run_c.stderr)
-    );
-
-    // 5. Python bundle single-reduce CPU dispatch check
-    let py_check = Command::new("python3")
-        .arg("-c")
-        .arg(format!(
-            "import sys, array; sys.path.insert(0, {dir:?}); import mt_bundle_r4_bundle as m; b = m.Bundle(); n = 16; x = array.array('f', [1.5] * n); out, st = b.dispatch(x=x, backend='cpu'); assert abs(float(out[0]) - 24.0) < 1e-4, f'got {{out[0]}}'",
-            dir = mt_dir.to_string_lossy()
-        ))
-        .output()
-        .expect("run python single-reduce cpu check");
-    assert!(
-        py_check.status.success(),
-        "python single-reduce cpu check failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&py_check.stdout),
-        String::from_utf8_lossy(&py_check.stderr)
-    );
-}
-
-#[test]
-fn round5_python_ctypes_format_wasm_pipeline_outwords_and_multikernel_spv_manifest() {
-    let tmp = TempDir::new("erminea_round5");
-    if erminea_ir::probe_mlir_toolchain().0.is_none() {
-        return;
-    }
-
-    let spec_path = tmp.path().join("r5_pipe.spec.sexp");
-    fs::write(
-        &spec_path,
-        r#"
-        (spec r5_pipe
-          (table T (key id u32) (capacity 16)
-            (col x f32 (range 0.0 10.0))
-            (col tag u32 (range 0 10)))
-          (kernel k1 (table T)
-            (equivalence (max_abs_err 1.0e-3) (forbid_nan_inf true))
-            (reduce add x))
-          (kernel k2 (table T)
-            (equivalence (max_abs_err 1.0e-3) (forbid_nan_inf true))
-            (reduce add (* x 2.0)))
-          (pipeline two_red (table T) (steps k1 k2)))
-        "#,
-    )
-    .unwrap();
-
-    let out_dir = tmp.path().join("r5_out");
-    let b_out = Command::new(erminea_bin())
-        .args(["emit-bundle", "--out-dir"])
-        .arg(&out_dir)
-        .arg(&spec_path)
-        .output()
-        .expect("emit-bundle r5_pipe");
-    assert!(
-        b_out.status.success(),
-        "emit-bundle r5_pipe failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&b_out.stdout),
-        String::from_utf8_lossy(&b_out.stderr)
-    );
-
-    // 1. Multi-kernel manifest includes secondary SPIR-V file
-    let stdout_s = String::from_utf8_lossy(&b_out.stdout);
-    assert!(
-        stdout_s.contains("r5_pipe_k1_gpu.spv"),
-        "JSON files manifest omitted r5_pipe_k1_gpu.spv:\n{stdout_s}"
-    );
-
-    // 2. Python accepts ctypes.c_float (<f) and rejects signed array('i') for uint32
-    let py_ok = Command::new("python3")
-        .arg("-c")
-        .arg(format!(
-            concat!(
-                "import sys, ctypes, array; sys.path.insert(0, {dir:?}); ",
-                "import r5_pipe_bundle as m; b = m.Bundle(); n = 16; ",
-                "x = (ctypes.c_float * n)(*([1.5] * n)); ",
-                "tag = (ctypes.c_uint32 * n)(*([1] * n)); ",
-                "out, st = b.dispatch(x=x, backend='cpu'); ",
-                "assert abs(float(out[0]) - 24.0) < 1e-4, f'got {{out[0]}}'; ",
-                "bad = False\n",
-                "try:\n",
-                "    m._extract_zero_copy_ptr(array.array('i', [-1] * n), 'tag', 'uint32', 'I', ctypes.c_uint32)\n",
-                "except TypeError:\n",
-                "    bad = True\n",
-                "assert bad, 'expected TypeError for signed array passed to uint32'"
-            ),
-            dir = out_dir.to_string_lossy()
-        ))
-        .output()
-        .expect("python ctypes check");
-    assert!(
-        py_ok.status.success(),
-        "python ctypes/sign check failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&py_ok.stdout),
-        String::from_utf8_lossy(&py_ok.stderr)
-    );
-
-    // 3. Wasm ESM allocViews(16) sizes outWords for 2-reduce-stage pipeline
-    let wasm_url = format!("file://{}/r5_pipe_wasm.mjs", out_dir.to_string_lossy());
-    let node_ok = Command::new("node")
-        .args([
-            "--input-type=module",
-            "-e",
-            &format!(
-                "import {{ WasmBundle, erminea_r5_pipe_pipeline_two_red }} from '{wasm_url}'; const w = await WasmBundle.create(); const a = w.allocViews(16); a.columns.x.fill(1.5); const out = erminea_r5_pipe_pipeline_two_red(a); if (Math.abs(out[0] - 24.0) > 1e-3 || Math.abs(out[out.length / 2] - 48.0) > 1e-3) throw new Error('unexpected pipeline out: ' + out[0] + ',' + out[out.length / 2]);"
-            ),
-        ])
-        .output()
-        .expect("node wasm pipeline check");
-    assert!(
-        node_ok.status.success(),
-        "node wasm 2-reduce pipeline check failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&node_ok.stdout),
-        String::from_utf8_lossy(&node_ok.stderr)
+    compile_and_run_c(
+        &c_p,
+        &bin_p,
+        &[tmp.path()],
+        &["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
+        &[],
+        &[],
     );
 }

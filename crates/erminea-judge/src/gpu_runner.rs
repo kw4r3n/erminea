@@ -942,6 +942,68 @@ unsafe fn load_device_fns(gipa: PfnGetInstanceProcAddr, inst: VkHandle) -> Resul
     })
 }
 
+fn vk_alloc_buffer(
+    device: VkHandle,
+    dfns: &VkDeviceFns,
+    mem_props: &VkPhysicalDeviceMemoryProperties,
+    byte_size: VkDeviceSize,
+    usage: u32,
+    pure_device_local: bool,
+    label: &str,
+) -> Result<(VkNonDispatch, VkNonDispatch), String> {
+    let info = VkBufferCreateInfo {
+        s_type: STYPE_BUFFER_CREATE_INFO,
+        p_next: null(),
+        flags: 0,
+        size: byte_size,
+        usage,
+        sharing_mode: 0,
+        queue_family_index_count: 0,
+        p_queue_family_indices: null(),
+    };
+    let mut buf: VkNonDispatch = 0;
+    let rc = unsafe { (dfns.create_buffer)(device, &info, null(), &mut buf) };
+    if rc != VK_SUCCESS {
+        return Err(format!("vkCreateBuffer ({label}) failed (code {rc})"));
+    }
+    let mut req = VkMemoryRequirements::default();
+    unsafe { (dfns.get_buffer_memory_requirements)(device, buf, &mut req) };
+    let mem_type = if pure_device_local {
+        find_pure_device_local_memory_type(&req, mem_props)
+    } else {
+        find_memory_type_index(
+            &req,
+            mem_props,
+            VK_MEM_HOST_VISIBLE_BIT | VK_MEM_HOST_COHERENT_BIT,
+            0,
+        )
+    };
+    let Some(mem_type_idx) = mem_type else {
+        unsafe { (dfns.destroy_buffer)(device, buf, null()) };
+        return Err(format!("no compatible memory type for {label}"));
+    };
+    let alloc = VkMemoryAllocateInfo {
+        s_type: STYPE_MEMORY_ALLOCATE_INFO,
+        p_next: null(),
+        allocation_size: req.size,
+        memory_type_index: mem_type_idx,
+    };
+    let mut mem: VkNonDispatch = 0;
+    let rc_a = unsafe { (dfns.allocate_memory)(device, &alloc, null(), &mut mem) };
+    if rc_a != VK_SUCCESS {
+        unsafe { (dfns.destroy_buffer)(device, buf, null()) };
+        return Err(format!("vkAllocateMemory ({label}) failed (code {rc_a})"));
+    }
+    if unsafe { (dfns.bind_buffer_memory)(device, buf, mem, 0) } != VK_SUCCESS {
+        unsafe {
+            (dfns.destroy_buffer)(device, buf, null());
+            (dfns.free_memory)(device, mem, null());
+        }
+        return Err(format!("vkBindBufferMemory ({label}) failed"));
+    }
+    Ok((buf, mem))
+}
+
 struct GpuStorageSlot<'a, T: Copy> {
     device: VkHandle,
     dfns: &'a VkDeviceFns,
@@ -970,62 +1032,15 @@ impl<'a, T: Copy> GpuStorageSlot<'a, T> {
             VK_BUF_STORAGE_BUFFER_BIT
         };
 
-        let stg_info = VkBufferCreateInfo {
-            s_type: STYPE_BUFFER_CREATE_INFO,
-            p_next: null(),
-            flags: 0,
-            size: byte_size,
-            usage: staging_usage,
-            sharing_mode: 0,
-            queue_family_index_count: 0,
-            p_queue_family_indices: null(),
-        };
-        let mut staging_buffer: VkNonDispatch = 0;
-        let rc = unsafe { (dfns.create_buffer)(device, &stg_info, null(), &mut staging_buffer) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkCreateBuffer (staging) failed (code {rc})"));
-        }
-
-        let mut stg_req = VkMemoryRequirements::default();
-        unsafe {
-            (dfns.get_buffer_memory_requirements)(device, staging_buffer, &mut stg_req);
-        }
-        let Some(stg_type) = find_memory_type_index(
-            &stg_req,
+        let (staging_buffer, staging_memory) = vk_alloc_buffer(
+            device,
+            dfns,
             mem_props,
-            VK_MEM_HOST_VISIBLE_BIT | VK_MEM_HOST_COHERENT_BIT,
-            0,
-        ) else {
-            unsafe {
-                (dfns.destroy_buffer)(device, staging_buffer, null());
-            }
-            return Err("no HOST_VISIBLE | HOST_COHERENT memory type available".to_string());
-        };
-
-        let stg_alloc = VkMemoryAllocateInfo {
-            s_type: STYPE_MEMORY_ALLOCATE_INFO,
-            p_next: null(),
-            allocation_size: stg_req.size,
-            memory_type_index: stg_type,
-        };
-        let mut staging_memory: VkNonDispatch = 0;
-        let rc_a = unsafe { (dfns.allocate_memory)(device, &stg_alloc, null(), &mut staging_memory) };
-        if rc_a != VK_SUCCESS {
-            unsafe {
-                (dfns.destroy_buffer)(device, staging_buffer, null());
-            }
-            return Err(format!("vkAllocateMemory (staging) failed (code {rc_a})"));
-        }
-
-        if unsafe { (dfns.bind_buffer_memory)(device, staging_buffer, staging_memory, 0) }
-            != VK_SUCCESS
-        {
-            unsafe {
-                (dfns.destroy_buffer)(device, staging_buffer, null());
-                (dfns.free_memory)(device, staging_memory, null());
-            }
-            return Err("vkBindBufferMemory (staging) failed".to_string());
-        }
+            byte_size,
+            staging_usage,
+            false,
+            "staging",
+        )?;
 
         let mut raw_map: *mut c_void = null_mut();
         if unsafe { (dfns.map_memory)(device, staging_memory, 0, byte_size, 0, &mut raw_map) }
@@ -1045,59 +1060,22 @@ impl<'a, T: Copy> GpuStorageSlot<'a, T> {
             }
         }
 
-        let mut device_buffer = None;
-        let mut device_memory = None;
-
-        if request_device_local {
-            let dev_info = VkBufferCreateInfo {
-                s_type: STYPE_BUFFER_CREATE_INFO,
-                p_next: null(),
-                flags: 0,
-                size: byte_size,
-                usage: VK_BUF_STORAGE_BUFFER_BIT | VK_BUF_TRANSFER_SRC_BIT | VK_BUF_TRANSFER_DST_BIT,
-                sharing_mode: 0,
-                queue_family_index_count: 0,
-                p_queue_family_indices: null(),
-            };
-            let mut dbuf: VkNonDispatch = 0;
-            if unsafe { (dfns.create_buffer)(device, &dev_info, null(), &mut dbuf) } == VK_SUCCESS {
-                let mut dreq = VkMemoryRequirements::default();
-                unsafe {
-                    (dfns.get_buffer_memory_requirements)(device, dbuf, &mut dreq);
-                }
-                if let Some(dtype) = find_pure_device_local_memory_type(&dreq, mem_props) {
-                    let dalloc = VkMemoryAllocateInfo {
-                        s_type: STYPE_MEMORY_ALLOCATE_INFO,
-                        p_next: null(),
-                        allocation_size: dreq.size,
-                        memory_type_index: dtype,
-                    };
-                    let mut dmem: VkNonDispatch = 0;
-                    if unsafe { (dfns.allocate_memory)(device, &dalloc, null(), &mut dmem) }
-                        == VK_SUCCESS
-                    {
-                        if unsafe { (dfns.bind_buffer_memory)(device, dbuf, dmem, 0) } == VK_SUCCESS
-                        {
-                            device_buffer = Some(dbuf);
-                            device_memory = Some(dmem);
-                        } else {
-                            unsafe {
-                                (dfns.destroy_buffer)(device, dbuf, null());
-                                (dfns.free_memory)(device, dmem, null());
-                            }
-                        }
-                    } else {
-                        unsafe {
-                            (dfns.destroy_buffer)(device, dbuf, null());
-                        }
-                    }
-                } else {
-                    unsafe {
-                        (dfns.destroy_buffer)(device, dbuf, null());
-                    }
-                }
+        let (device_buffer, device_memory) = if request_device_local {
+            match vk_alloc_buffer(
+                device,
+                dfns,
+                mem_props,
+                byte_size,
+                VK_BUF_STORAGE_BUFFER_BIT | VK_BUF_TRANSFER_SRC_BIT | VK_BUF_TRANSFER_DST_BIT,
+                true,
+                "device_local",
+            ) {
+                Ok((dbuf, dmem)) => (Some(dbuf), Some(dmem)),
+                Err(_) => (None, None),
             }
-        }
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             device,
@@ -1669,22 +1647,16 @@ impl VulkanComputeRunner {
                     );
                 }
 
+                let barrier = |src, dst, b| {
+                    (self.dfns.cmd_pipeline_barrier)(
+                        self.command_buffer, src, dst, 0, 1, b, 0, null(), 0, null(),
+                    );
+                };
                 if vram_device_local {
                     for slot in &gpu_slots {
                         slot.record_upload(self.command_buffer);
                     }
-                    (self.dfns.cmd_pipeline_barrier)(
-                        self.command_buffer,
-                        VK_STAGE_TRANSFER_BIT,
-                        VK_STAGE_COMPUTE_SHADER_BIT,
-                        0,
-                        1,
-                        &h2d_barrier,
-                        0,
-                        null(),
-                        0,
-                        null(),
-                    );
+                    barrier(VK_STAGE_TRANSFER_BIT, VK_STAGE_COMPUTE_SHADER_BIT, &h2d_barrier);
                 }
 
                 if has_timestamps {
@@ -1723,46 +1695,13 @@ impl VulkanComputeRunner {
                 }
 
                 if vram_device_local {
-                    (self.dfns.cmd_pipeline_barrier)(
-                        self.command_buffer,
-                        VK_STAGE_COMPUTE_SHADER_BIT,
-                        VK_STAGE_TRANSFER_BIT,
-                        0,
-                        1,
-                        &d2h_pre_barrier,
-                        0,
-                        null(),
-                        0,
-                        null(),
-                    );
+                    barrier(VK_STAGE_COMPUTE_SHADER_BIT, VK_STAGE_TRANSFER_BIT, &d2h_pre_barrier);
                     for slot in &gpu_slots {
                         slot.record_download(self.command_buffer);
                     }
-                    (self.dfns.cmd_pipeline_barrier)(
-                        self.command_buffer,
-                        VK_STAGE_TRANSFER_BIT,
-                        VK_STAGE_HOST_BIT,
-                        0,
-                        1,
-                        &d2h_host_barrier,
-                        0,
-                        null(),
-                        0,
-                        null(),
-                    );
+                    barrier(VK_STAGE_TRANSFER_BIT, VK_STAGE_HOST_BIT, &d2h_host_barrier);
                 } else {
-                    (self.dfns.cmd_pipeline_barrier)(
-                        self.command_buffer,
-                        VK_STAGE_COMPUTE_SHADER_BIT,
-                        VK_STAGE_HOST_BIT,
-                        0,
-                        1,
-                        &direct_host_barrier,
-                        0,
-                        null(),
-                        0,
-                        null(),
-                    );
+                    barrier(VK_STAGE_COMPUTE_SHADER_BIT, VK_STAGE_HOST_BIT, &direct_host_barrier);
                 }
 
                 if has_timestamps {

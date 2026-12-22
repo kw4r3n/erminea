@@ -4,10 +4,10 @@
 //! wire codecs, `copy_slice`/`fill_slice`, `(returns void)`, `(proc_schedule ...)` loop pragmas,
 //! and compositional intra-module `proc` calls.
 
-use crate::host_c_common::{emit_c11_domains, find_group_for_field};
+use crate::host_c_common::{emit_c11_domains, find_group_for_field, strip_outer_parens};
 use erminea_spec::host_proc::{
     ByteCodecOp, CallAssignKind, HostConstVal, HostForeignTableDef, HostProcDef, ProcBinOp, ProcCallArg,
-    ProcExpr, ProcLogicOp, ProcParamTy, ProcRelOp, ProcRetTy, ProcStmt,
+    ProcExpr, ProcLogicOp, ProcParamTy, ProcRetTy, ProcStmt,
 };
 use erminea_spec::host_proto::{
     HostFieldTy, HostLayoutMode, HostProcSchedule, HostScalarTy, HostScheduleDef,
@@ -475,12 +475,12 @@ fn emit_proc_expr_c_env(
             let lc = emit_proc_expr_c_env(spec, lhs, mode, env, prelude, seq, indent);
             let rc = emit_proc_expr_c_env(spec, rhs, mode, env, prelude, seq, indent);
             let sym = match rop {
-                ProcRelOp::Eq => "==",
-                ProcRelOp::Ne => "!=",
-                ProcRelOp::Lt => "<",
-                ProcRelOp::Le => "<=",
-                ProcRelOp::Gt => ">",
-                ProcRelOp::Ge => ">=",
+                erminea_spec::RelOp::Eq => "==",
+                erminea_spec::RelOp::Ne => "!=",
+                erminea_spec::RelOp::Lt => "<",
+                erminea_spec::RelOp::Le => "<=",
+                erminea_spec::RelOp::Gt => ">",
+                erminea_spec::RelOp::Ge => ">=",
             };
             format!("(({lc}) {sym} ({rc}))")
         }
@@ -572,47 +572,6 @@ fn emit_forwarded_out_syncs(out: &mut String, pad: &str, args: &[ProcCallArg]) {
         } = a
         {
             let _ = writeln!(out, "{pad}_v_{name} = *_out_{name};");
-        }
-    }
-}
-
-fn strip_outer_parens(mut s: &str) -> &str {
-    loop {
-        let bytes = s.as_bytes();
-        if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
-            return s;
-        }
-        let mut depth = 0i32;
-        let mut wraps_all = true;
-        let mut in_str: Option<u8> = None;
-        let mut escaped = false;
-        for (i, &b) in bytes.iter().enumerate() {
-            if let Some(q) = in_str {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == q {
-                    in_str = None;
-                }
-                continue;
-            }
-            if b == b'"' || b == b'\'' {
-                in_str = Some(b);
-            } else if b == b'(' {
-                depth += 1;
-            } else if b == b')' {
-                depth -= 1;
-                if depth == 0 && i + 1 < bytes.len() {
-                    wraps_all = false;
-                    break;
-                }
-            }
-        }
-        if wraps_all && depth == 0 && in_str.is_none() {
-            s = &s[1..s.len() - 1];
-        } else {
-            return s;
         }
     }
 }

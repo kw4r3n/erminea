@@ -1,11 +1,7 @@
 mod browser;
-mod wrappers;
 use browser::*;
-use wrappers::*;
 
-use crate::action_codegen::{
-    emit_c11_state_and_actions, emit_js_state_and_actions, emit_python_state_and_actions,
-};
+use crate::action_codegen::{emit_c11_state_and_actions, emit_js_state_and_actions};
 use erminea_ir::{
     compile_dynamic_kernel_plan, compile_webgpu_wgsl_kernel, probe_mlir_toolchain,
     CompiledKernelPlan, MlirToolchain,
@@ -19,7 +15,6 @@ use erminea_spec::{
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::time::Instant;
 
 fn c_reduce_enum(op: Option<ReduceOp>) -> &'static str {
@@ -32,73 +27,43 @@ fn c_reduce_enum(op: Option<ReduceOp>) -> &'static str {
     }
 }
 
-struct ScalarBundleMeta {
-    c_col_ty: &'static str,
-    c_scalar_ty: &'static str,
-    rust_ty: &'static str,
-    py_meta: (&'static str, &'static str, &'static str),
-    param_kind: &'static str,
-    js_typed_array: &'static str,
+pub(super) struct ScalarBundleMeta {
+    pub(super) c_col_ty: &'static str,
+    pub(super) c_scalar_ty: &'static str,
+    pub(super) param_kind: &'static str,
+    pub(super) js_typed_array: &'static str,
 }
 
-fn scalar_bundle_meta(ty: ScalarType) -> ScalarBundleMeta {
+pub(super) fn scalar_bundle_meta(ty: ScalarType) -> ScalarBundleMeta {
     match ty {
         ScalarType::F32 => ScalarBundleMeta {
             c_col_ty: "float *",
             c_scalar_ty: "float",
-            rust_ty: "f32",
-            py_meta: ("float32", "f", "ctypes.c_float"),
             param_kind: "f32",
             js_typed_array: "Float32Array",
         },
         ScalarType::I32 | ScalarType::I16 => ScalarBundleMeta {
             c_col_ty: "int32_t *",
             c_scalar_ty: "int32_t",
-            rust_ty: "i32",
-            py_meta: ("int32", "i", "ctypes.c_int32"),
             param_kind: "i32",
             js_typed_array: "Int32Array",
         },
         ScalarType::U32 | ScalarType::U16 | ScalarType::U8 | ScalarType::Bool => ScalarBundleMeta {
             c_col_ty: "uint32_t *",
             c_scalar_ty: "uint32_t",
-            rust_ty: "u32",
-            py_meta: ("uint32", "I", "ctypes.c_uint32"),
             param_kind: "u32",
             js_typed_array: "Uint32Array",
         },
         _ => ScalarBundleMeta {
             c_col_ty: "void *",
             c_scalar_ty: "uint32_t",
-            rust_ty: "u32",
-            py_meta: ("uint32", "I", "ctypes.c_uint32"),
             param_kind: "u32",
             js_typed_array: "Uint32Array",
         },
     }
 }
 
-fn c_col_type(ty: ScalarType) -> &'static str {
-    scalar_bundle_meta(ty).c_col_ty
-}
-
-fn rust_scalar_type(ty: ScalarType) -> &'static str {
-    scalar_bundle_meta(ty).rust_ty
-}
-
-fn c_scalar_type(ty: ScalarType) -> &'static str {
-    scalar_bundle_meta(ty).c_scalar_ty
-}
-
-fn py_col_meta(ty: ScalarType) -> (&'static str, &'static str, &'static str) {
-    scalar_bundle_meta(ty).py_meta
-}
-
-fn param_kind_str(ty: ScalarType) -> &'static str {
-    scalar_bundle_meta(ty).param_kind
-}
-
-fn format_param_default_js_py(p: &ParamSpec) -> String {
+fn format_param_default_js(p: &ParamSpec) -> String {
     match p.ty {
         ScalarType::F32 => {
             let v = f32::from_bits(p.default_bits) as f64;
@@ -111,10 +76,6 @@ fn format_param_default_js_py(p: &ParamSpec) -> String {
         ScalarType::I32 | ScalarType::I16 => format!("{}", p.default_bits as i32),
         _ => format!("{}", p.default_bits),
     }
-}
-
-fn js_typed_array_name(ty: ScalarType) -> &'static str {
-    scalar_bundle_meta(ty).js_typed_array
 }
 
 fn arena_32bit_columns(
@@ -134,21 +95,7 @@ fn arena_32bit_columns(
 }
 
 fn to_pascal_case(snake: &str) -> String {
-    let mut out = String::with_capacity(snake.len());
-    for part in snake.split('_').filter(|p| !p.is_empty()) {
-        let mut chars = part.chars();
-        if let Some(first) = chars.next() {
-            out.push(first.to_ascii_uppercase());
-            for c in chars {
-                out.push(c);
-            }
-        }
-    }
-    if out.is_empty() {
-        "ErmineaKernel".to_string()
-    } else {
-        out
-    }
+    crate::to_pascal_ident(snake)
 }
 
 pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
@@ -183,65 +130,33 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
                 idx += 2;
             }
             "--sweep-capacities" => {
-                let Some(v) = args.get(idx + 1) else {
-                    crate::emit_cli_error(
-                        json_out,
-                        "`--sweep-capacities` requires comma-separated integers",
-                    );
-                    return 1;
-                };
-                match v
-                    .split(',')
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.trim().parse::<usize>())
-                    .collect::<Result<Vec<_>, _>>()
-                {
-                    Ok(list) if !list.is_empty() && list.iter().all(|&n| n > 0) => {
+                match crate::parse_sweep_capacities_flag(args, idx) {
+                    Ok((list, next_idx)) => {
                         sweep_caps = list;
+                        idx = next_idx;
                     }
-                    _ => {
-                        crate::emit_cli_error(json_out, &format!("invalid `--sweep-capacities {v}`"));
+                    Err(e) => {
+                        crate::emit_cli_error(json_out, &e);
                         return 1;
                     }
                 }
-                idx += 2;
             }
-            "--forbid-assumed" => {
-                if saw_lock {
-                    crate::emit_cli_error(
-                        json_out,
-                        "cannot combine `--forbid-assumed` and `--lock-assumed`",
-                    );
-                    return 1;
+            "--forbid-assumed" | "--lock-assumed" => {
+                match crate::parse_assumed_lock_flag(
+                    args,
+                    idx,
+                    &mut saw_forbid,
+                    &mut saw_lock,
+                ) {
+                    Ok((lock, next_idx)) => {
+                        locked_assumed = Some(lock);
+                        idx = next_idx;
+                    }
+                    Err(e) => {
+                        crate::emit_cli_error(json_out, &e);
+                        return 1;
+                    }
                 }
-                saw_forbid = true;
-                locked_assumed = Some(Vec::new());
-                idx += 1;
-            }
-            "--lock-assumed" => {
-                if saw_forbid {
-                    crate::emit_cli_error(
-                        json_out,
-                        "cannot combine `--forbid-assumed` and `--lock-assumed`",
-                    );
-                    return 1;
-                }
-                let Some(v) = args.get(idx + 1) else {
-                    crate::emit_cli_error(
-                        json_out,
-                        "`--lock-assumed` requires comma-separated action names",
-                    );
-                    return 1;
-                };
-                saw_lock = true;
-                locked_assumed = Some(
-                    v.split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect(),
-                );
-                idx += 2;
             }
             other if other.starts_with('-') => {
                 crate::emit_cli_error(
@@ -548,9 +463,6 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
     let spv_path = out_dir.join(format!("{stem}_gpu.spv"));
     let hdr_path = out_dir.join(format!("{stem}_bundle.h"));
     let rt_dst_path = out_dir.join("erminea_rt.h");
-    let bundle_so_path = out_dir.join(format!("lib{stem}_bundle.so"));
-    let py_bundle_path = out_dir.join(format!("{stem}_bundle.py"));
-    let rs_bundle_path = out_dir.join(format!("{stem}_bundle.rs"));
     let wasm_path = out_dir.join(format!("{stem}_simd128.wasm"));
     let wasm_mjs_path = out_dir.join(format!("{stem}_wasm.mjs"));
     let wgsl_path = out_dir.join(format!("{stem}_gpu.wgsl"));
@@ -582,7 +494,6 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         all_spv_words.push(words);
         spv_paths.push(g_path);
     }
-    let spv_words = &all_spv_words[0];
 
     let default_param_words: Vec<u32> = table.params.iter().map(|p| p.default_bits).collect();
     let wasm_entry_syms: Vec<String> = wasm_plans.iter().map(|p| p.entry_symbol.clone()).collect();
@@ -650,7 +561,7 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         );
         let _ = writeln!(h, "typedef struct {stem}_params {{");
         for p in &table.params {
-            let _ = writeln!(h, "    {} {};", c_scalar_type(p.ty), p.name);
+            let _ = writeln!(h, "    {} {};", scalar_bundle_meta(p.ty).c_scalar_ty, p.name);
         }
         let _ = writeln!(h, "}} {stem}_params;\n");
         let _ = writeln!(
@@ -730,7 +641,7 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
     let arena_cols = arena_32bit_columns(table, &union_hot_cols);
     let _ = writeln!(h, "typedef struct {stem}_columns {{");
     for (cname, cty) in &arena_cols {
-        let _ = writeln!(h, "    {} {};", c_col_type(*cty), cname);
+        let _ = writeln!(h, "    {} {};", scalar_bundle_meta(*cty).c_col_ty, cname);
     }
     let _ = writeln!(h, "}} {stem}_columns;\n");
 
@@ -856,23 +767,9 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
     let _ = writeln!(h, "    s.kernel_name              = \"{}\";", cpu_plan0.kernel_name);
     let _ = writeln!(h, "    s.cpu_so_path              = optional_so_path;");
     let _ = writeln!(h, "    s.cpu_ciface_symbol        = \"{ciface_sym0}\";");
-    let _ = writeln!(h, "    s.spirv_words              = {upper}_SPIRV_WORDS;");
-    let _ = writeln!(h, "    s.spirv_word_count         = {}u;", spv_words.len());
-    let _ = writeln!(h, "    s.gpu_entry_name           = \"{}\";", gpu_plan0.entry_symbol);
     let _ = writeln!(h, "    s.num_hot_columns          = {k}u;");
     let _ = writeln!(h, "    s.tile_steps               = {unified_tile_steps}u;");
     let _ = writeln!(h, "    s.cpu_simd_lanes           = {}u;", cpu_plan0.simd_lanes);
-    let _ = writeln!(h, "    s.gpu_workgroup_size       = {}u;", gpu_plan0.gpu_workgroup_size);
-    let _ = writeln!(
-        h,
-        "    s.gpu_tree_reduce          = {};",
-        if gpu_plan0.gpu_tree_reduce { "true" } else { "false" }
-    );
-    let _ = writeln!(
-        h,
-        "    s.gpu_single_workgroup     = {};",
-        if gpu_plan0.gpu_single_workgroup { "true" } else { "false" }
-    );
     let _ = writeln!(h, "    s.device_local_vram        = true;");
     let _ = writeln!(h, "    s.gpu_dynamic_capacity     = true;");
     let _ = writeln!(h, "    s.cpu_dynamic_capacity     = true;");
@@ -890,14 +787,6 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         let _ = writeln!(h, "    s.num_params               = {num_params}u;");
         let _ = writeln!(h, "    s.default_param_words      = {upper}_DEFAULT_PARAMS;");
     }
-    let mut k0_mut_mask: u32 = 0;
-    for (ci, hc) in gpu_plan0.hot_columns.iter().enumerate() {
-        if hc.mutated && ci < 32 {
-            k0_mut_mask |= 1u32 << ci;
-        }
-    }
-    let _ = writeln!(h, "    s.has_col_mutated_mask     = true;");
-    let _ = writeln!(h, "    s.col_mutated_mask         = 0x{k0_mut_mask:08x}u;");
     let _ = writeln!(h, "    s.num_kernels              = {}u;", gpu_plans.len());
     let _ = writeln!(h, "    s.gpu_kernels              = {upper}_GPU_KERNELS;");
     let _ = writeln!(h, "    return s;");
@@ -979,43 +868,6 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         return 1;
     }
 
-    if let Err(e) =
-        compile_bundle_shared_lib(&tc.clang, out_dir, stem, &obj_path, &bundle_so_path)
-    {
-        crate::emit_cli_error(json_out, &e);
-        return 1;
-    }
-
-    let py_src = generate_python_zero_copy_module(
-        stem,
-        &cpu_plans,
-        &union_hot_cols,
-        unified_tile_steps,
-        cpu_plan0.simd_lanes,
-        gpu_plan0.gpu_workgroup_size,
-        vram_be,
-        pcie_be,
-        &spec,
-        table,
-    );
-    if let Err(e) = fs::write(&py_bundle_path, py_src) {
-        crate::emit_cli_error(json_out, &format!("failed to write `{py_bundle_path:?}`: {e}"));
-        return 1;
-    }
-
-    let rs_src = generate_rust_zero_copy_module(
-        stem,
-        &cpu_plans,
-        &union_hot_cols,
-        unified_tile_steps,
-        &spec,
-        table,
-    );
-    if let Err(e) = fs::write(&rs_bundle_path, rs_src) {
-        crate::emit_cli_error(json_out, &format!("failed to write `{rs_bundle_path:?}`: {e}"));
-        return 1;
-    }
-
     let wasm_mjs_src = generate_wasm_esm_loader(
         stem,
         &cpu_plans,
@@ -1087,9 +939,6 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         erminea_spec::json::JsonValue::Str(wasm_mjs_path.to_string_lossy().into_owned()),
         erminea_spec::json::JsonValue::Str(hdr_path.to_string_lossy().into_owned()),
         erminea_spec::json::JsonValue::Str(rt_dst_path.to_string_lossy().into_owned()),
-        erminea_spec::json::JsonValue::Str(bundle_so_path.to_string_lossy().into_owned()),
-        erminea_spec::json::JsonValue::Str(py_bundle_path.to_string_lossy().into_owned()),
-        erminea_spec::json::JsonValue::Str(rs_bundle_path.to_string_lossy().into_owned()),
     ]);
 
     println!(

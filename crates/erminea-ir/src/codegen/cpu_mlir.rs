@@ -34,33 +34,7 @@ pub(super) fn emit_cpu_scan_compact_plan(
         .unwrap_or(0.0);
 
     let mut out = String::new();
-    let _ = writeln!(out, "module {{");
-    let _ = writeln!(out, "  func.func @{entry_sym}(");
-    for col in hot_cols {
-        let elem = col.ir_ty.mlir_storage_scalar();
-        let _ = writeln!(
-            out,
-            "    %col_{}: memref<{cap_dim}x{elem}> {{llvm.noalias}},",
-            col.name
-        );
-    }
-    if dynamic_capacity && !params.is_empty() {
-        let _ = writeln!(
-            out,
-            "    %out: memref<{out_len}xf32> {{llvm.noalias}},"
-        );
-        let _ = writeln!(
-            out,
-            "    %params: memref<{}xi32> {{llvm.noalias}}",
-            params.len()
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "    %out: memref<{out_len}xf32> {{llvm.noalias}}"
-        );
-    }
-    let _ = writeln!(out, "  ) attributes {{ llvm.emit_c_interface }} {{");
+    emit_cpu_mlir_func_header(&mut out, entry_sym, &cap_dim, out_len, hot_cols, params, dynamic_capacity);
     let _ = writeln!(out, "    %c0 = arith.constant 0 : index");
     let _ = writeln!(out, "    %c1 = arith.constant 1 : index");
     let _ = writeln!(out, "    %c_steps = arith.constant {tile_steps} : index");
@@ -599,33 +573,7 @@ pub(super) fn emit_cpu_vector_plan(
         .unwrap_or(0.0);
 
     let mut out = String::new();
-    let _ = writeln!(out, "module {{");
-    let _ = writeln!(out, "  func.func @{entry_sym}(");
-    for col in hot_cols {
-        let elem = col.ir_ty.mlir_storage_scalar();
-        let _ = writeln!(
-            out,
-            "    %col_{}: memref<{cap_dim}x{elem}> {{llvm.noalias}},",
-            col.name
-        );
-    }
-    if dynamic_capacity && !params.is_empty() {
-        let _ = writeln!(
-            out,
-            "    %out: memref<{out_len}xf32> {{llvm.noalias}},"
-        );
-        let _ = writeln!(
-            out,
-            "    %params: memref<{}xi32> {{llvm.noalias}}",
-            params.len()
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "    %out: memref<{out_len}xf32> {{llvm.noalias}}"
-        );
-    }
-    let _ = writeln!(out, "  ) attributes {{ llvm.emit_c_interface }} {{");
+    emit_cpu_mlir_func_header(&mut out, entry_sym, &cap_dim, out_len, hot_cols, params, dynamic_capacity);
     let _ = writeln!(out, "    %c0 = arith.constant 0 : index");
     let _ = writeln!(out, "    %c1 = arith.constant 1 : index");
     let _ = writeln!(out, "    %c_steps = arith.constant {tile_steps} : index");

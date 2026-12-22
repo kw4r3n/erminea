@@ -2,6 +2,7 @@
 //! and bounded imperative `(proc ...)` prover.
 
 use crate::host_proc_smt::prove_host_proc_smt;
+use crate::smt_util::{flatten_model, smt_or_all as smt_or};
 use crate::{check_smtlib2_satisfiable, run_smtlib2_query, SmtProofOutcome};
 use erminea_spec::host_proto::{
     HostInvariantKind, HostProtocolDef, HostSingleOwnerDef, HostSpecModule, HostTransitionKind,
@@ -29,41 +30,6 @@ fn bv8(v: usize) -> String {
 
 fn bv16(v: usize) -> String {
     format!("(_ bv{v} 16)")
-}
-
-fn smt_or(terms: &[String]) -> String {
-    match terms.len() {
-        0 => "false".to_string(),
-        1 => terms[0].clone(),
-        _ => format!("(or {})", terms.join(" ")),
-    }
-}
-
-fn run_smt_stdin(smt2: &str) -> Result<(String, f64), String> {
-    let t0 = Instant::now();
-    let wants_model = smt2.contains("(get-value") || smt2.contains("(get-model");
-    let outcome = if wants_model {
-        run_smtlib2_query(smt2)
-    } else {
-        check_smtlib2_satisfiable(smt2)
-    };
-    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    match outcome {
-        SmtProofOutcome::UnsatProved { .. } => Ok(("unsat\n".to_string(), ms)),
-        SmtProofOutcome::SatCounterexample { model, .. } => {
-            if model.is_empty() {
-                Ok(("sat\n".to_string(), ms))
-            } else {
-                Ok((format!("sat\n{model}\n"), ms))
-            }
-        }
-        SmtProofOutcome::SolverUnavailable => {
-            Err("SMT solver (bitwuzla/z3) unavailable".to_string())
-        }
-        SmtProofOutcome::SolverError { solver, detail } => {
-            Err(format!("SMT solver `{solver}` error: {detail}"))
-        }
-    }
 }
 
 fn prove_host_protocol_inner(proto: &HostProtocolDef) -> Result<Vec<HostObligationResult>, String> {
@@ -159,9 +125,15 @@ fn check_protocol_step_vacuity(
     let mut dead_steps = Vec::new();
     for (si, step) in proto.steps.iter().enumerate() {
         let smt = build_protocol_step_vacuity_query(proto, si, false);
-        let (out, _) = run_smt_stdin(&smt)?;
-        if out.lines().next().unwrap_or("").trim() != "sat" {
-            dead_steps.push(step.name.clone());
+        match check_smtlib2_satisfiable(&smt) {
+            SmtProofOutcome::SatCounterexample { .. } => {}
+            SmtProofOutcome::UnsatProved { .. } => dead_steps.push(step.name.clone()),
+            SmtProofOutcome::SolverUnavailable => {
+                return Err("SMT solver (bitwuzla/z3) unavailable".to_string());
+            }
+            SmtProofOutcome::SolverError { solver, detail } => {
+                return Err(format!("SMT solver `{solver}` error: {detail}"));
+            }
         }
     }
     if let Some((bump_name, _)) = &proto.epoch_bump {
@@ -179,9 +151,15 @@ fn check_protocol_step_vacuity(
             &cep_vars,
         );
         smt.push_str(&format!("(assert {step_valid})\n(check-sat)\n"));
-        let (out, _) = run_smt_stdin(&smt)?;
-        if out.lines().next().unwrap_or("").trim() != "sat" {
-            dead_steps.push(bump_name.clone());
+        match check_smtlib2_satisfiable(&smt) {
+            SmtProofOutcome::SatCounterexample { .. } => {}
+            SmtProofOutcome::UnsatProved { .. } => dead_steps.push(bump_name.clone()),
+            SmtProofOutcome::SolverUnavailable => {
+                return Err("SMT solver (bitwuzla/z3) unavailable".to_string());
+            }
+            SmtProofOutcome::SolverError { solver, detail } => {
+                return Err(format!("SMT solver `{solver}` error: {detail}"));
+            }
         }
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -208,8 +186,7 @@ pub(crate) fn probe_protocol_steps_smt(
         let smt = build_protocol_step_vacuity_query(proto, si, true);
         match run_smtlib2_query(&smt) {
             SmtProofOutcome::SatCounterexample { model, .. } => {
-                let flat = model.split_whitespace().collect::<Vec<_>>().join(" ");
-                results.push((step.name.clone(), Some(flat)));
+                results.push((step.name.clone(), Some(flatten_model(&model))));
             }
             SmtProofOutcome::UnsatProved { .. } => {
                 results.push((step.name.clone(), None));
@@ -509,13 +486,24 @@ fn check_inductive_invariants(
     );
     smt.push_str(&format!("(assert {step_valid})\n(assert {})\n(check-sat)\n", viol[0]));
 
-    let (out, ms) = run_smt_stdin(&smt)?;
-    let first = out.lines().next().unwrap_or("").trim();
+    let t0 = Instant::now();
+    let outcome = check_smtlib2_satisfiable(&smt);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let proved = match outcome {
+        SmtProofOutcome::UnsatProved { .. } => true,
+        SmtProofOutcome::SatCounterexample { .. } => false,
+        SmtProofOutcome::SolverUnavailable => {
+            return Err("SMT solver (bitwuzla/z3) unavailable".to_string());
+        }
+        SmtProofOutcome::SolverError { solver, detail } => {
+            return Err(format!("SMT solver `{solver}` error: {detail}"));
+        }
+    };
     Ok(HostObligationResult {
         name: "inductive_safety_unbounded".to_string(),
-        proved: first == "unsat",
+        proved,
         solver_ms: ms,
-        detail: if first == "unsat" {
+        detail: if proved {
             format!(
                 "unsat across all symbolic states (slots={n_slots}, states={}, steps={})",
                 proto.states.len(),
@@ -546,13 +534,24 @@ fn check_inductive_deadlock_freedom(
     );
     smt.push_str(&format!("(assert (not {any_enabled}))\n(check-sat)\n"));
 
-    let (out, ms) = run_smt_stdin(&smt)?;
-    let first = out.lines().next().unwrap_or("").trim();
+    let t0 = Instant::now();
+    let outcome = check_smtlib2_satisfiable(&smt);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let proved = match outcome {
+        SmtProofOutcome::UnsatProved { .. } => true,
+        SmtProofOutcome::SatCounterexample { .. } => false,
+        SmtProofOutcome::SolverUnavailable => {
+            return Err("SMT solver (bitwuzla/z3) unavailable".to_string());
+        }
+        SmtProofOutcome::SolverError { solver, detail } => {
+            return Err(format!("SMT solver `{solver}` error: {detail}"));
+        }
+    };
     Ok(HostObligationResult {
         name: "deadlock_freedom_unbounded".to_string(),
-        proved: first == "unsat",
+        proved,
         solver_ms: ms,
-        detail: if first == "unsat" {
+        detail: if proved {
             "unsat (progress guaranteed from every valid ring & epoch configuration)".to_string()
         } else {
             "sat (ring can wedge into a deadlocked state with zero enabled transitions)".to_string()
@@ -629,15 +628,27 @@ fn run_bmc_horizon(
         smt.push_str(&format!("(get-value ({}))\n", act_names.join(" ")));
     }
 
-    let (out, ms) = run_smt_stdin(&smt)?;
-    let mut lines = out.lines();
-    if lines.next().unwrap_or("").trim() != "sat" {
-        return Ok((false, ms, String::new()));
-    }
+    let t0 = Instant::now();
+    let outcome = if extract_model {
+        run_smtlib2_query(&smt)
+    } else {
+        check_smtlib2_satisfiable(&smt)
+    };
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let model = match outcome {
+        SmtProofOutcome::UnsatProved { .. } => return Ok((false, ms, String::new())),
+        SmtProofOutcome::SatCounterexample { model, .. } => model,
+        SmtProofOutcome::SolverUnavailable => {
+            return Err("SMT solver (bitwuzla/z3) unavailable".to_string());
+        }
+        SmtProofOutcome::SolverError { solver, detail } => {
+            return Err(format!("SMT solver `{solver}` error: {detail}"));
+        }
+    };
     if !extract_model {
         return Ok((true, ms, String::new()));
     }
-    let rest: String = lines.collect::<Vec<_>>().join(" ");
+    let rest = flatten_model(&model);
     let mut steps_desc = Vec::new();
     for (t, aname) in act_names.iter().enumerate() {
         if let Some(aid) = parse_bv_value(&rest, aname) {
@@ -686,7 +697,7 @@ mod tests {
     use erminea_spec::host_proto::load_host_spec_sexp;
 
     #[test]
-    fn round3_lease_pin_field_triggers_forbid_access_in_state() {
+    fn lease_pin_field_triggers_forbid_access_in_state() {
         let src = r#"
         (host_spec lease_forbid_demo
           (table Ring (cap 4)
@@ -706,6 +717,28 @@ mod tests {
         assert!(
             !rep.all_proved,
             "Lease pinning pcm_buf while in forbidden state Free must fail SMT proof: {rep:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_unguarded_proto_self_loop() {
+        let proto_src = r#"
+        (host_spec proto_self_loop
+          (table T (cap 4) (field data u32))
+          (context rt (forbid alloc lock syscall))
+          (protocol lease_p (target T) (proof_slots 1)
+            (epoch_bump bump (ctx rt))
+            (states Idle Active)
+            (init Idle)
+            (invariant no_stale (forbid_state_epoch_mismatch Active))
+            (step acquire (ctx rt) (from Idle) (to Active) (capture_epoch true))
+            (step refresh (ctx rt) (from Active) (to Active) (write data))))
+        "#;
+        let pspec = load_host_spec_sexp(proto_src).expect("parse proto_self_loop");
+        let prep = prove_host_protocol_smt(&pspec).expect("prove proto_self_loop");
+        assert!(
+            !prep.all_proved,
+            "unguarded self-loop after epoch_bump must violate forbid_state_epoch_mismatch: {prep:?}"
         );
     }
 }

@@ -14,6 +14,47 @@ pub(crate) fn find_group_for_field<'a>(
         .expect("validated group partition must cover every field")
 }
 
+pub(crate) fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let bytes = s.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+            return s;
+        }
+        let mut depth = 0i32;
+        let mut wraps_all = true;
+        let mut in_str: Option<u8> = None;
+        let mut escaped = false;
+        for (i, &b) in bytes.iter().enumerate() {
+            if let Some(q) = in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    in_str = None;
+                }
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                in_str = Some(b);
+            } else if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 && i + 1 < bytes.len() {
+                    wraps_all = false;
+                    break;
+                }
+            }
+        }
+        if wraps_all && depth == 0 && in_str.is_none() {
+            s = &s[1..s.len() - 1];
+        } else {
+            return s;
+        }
+    }
+}
+
 pub(crate) fn emit_c11_domains(
     out: &mut String,
     guard_kind: &str,

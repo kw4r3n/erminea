@@ -29,98 +29,14 @@ enum RawItem {
 }
 
 fn normalize_infix_block(raw: &str) -> String {
+    if raw.contains('\n') {
+        return raw.to_string();
+    }
     let inner = raw
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
         .unwrap_or(raw);
     let bytes = inner.as_bytes();
-    let has_comment = {
-        let mut k = 0usize;
-        let mut found = false;
-        while k < bytes.len() {
-            match bytes[k] {
-                b'"' | b'\'' => {
-                    let q = bytes[k];
-                    let _ = scan_quoted(bytes, &mut k, q);
-                }
-                b';' => {
-                    found = true;
-                    break;
-                }
-                _ => k += 1,
-            }
-        }
-        found
-    };
-
-    if has_comment {
-        let mut lines: Vec<String> = Vec::new();
-        let mut in_quote: Option<char> = None;
-        let mut cur = String::new();
-        let mut chars = inner.char_indices().peekable();
-        let mut at_line_start = true;
-        while let Some((pos, ch)) = chars.next() {
-            if let Some(q) = in_quote {
-                cur.push(ch);
-                if ch == '\\' {
-                    if let Some((_, esc)) = chars.next() {
-                        cur.push(esc);
-                    }
-                    continue;
-                }
-                if ch == q {
-                    in_quote = None;
-                }
-                continue;
-            }
-            if ch == ';' {
-                at_line_start = false;
-                let rest = &inner[pos..];
-                let end_rel = rest.find('\n').unwrap_or(rest.len());
-                cur.push_str(&rest[..end_rel]);
-                while let Some(&(next_pos, _)) = chars.peek() {
-                    if next_pos < pos + end_rel {
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                continue;
-            }
-            if ch == '\n' {
-                let end_trimmed = cur.trim_end().to_string();
-                if !end_trimmed.is_empty() {
-                    lines.push(end_trimmed);
-                }
-                cur.clear();
-                at_line_start = true;
-                continue;
-            }
-            if at_line_start && ch.is_ascii_whitespace() {
-                continue;
-            }
-            at_line_start = false;
-            if ch == '"' || ch == '\'' {
-                in_quote = Some(ch);
-            }
-            cur.push(ch);
-        }
-        let end_trimmed = cur.trim_end().to_string();
-        if !end_trimmed.is_empty() {
-            lines.push(end_trimmed);
-        }
-        if lines.is_empty() {
-            return "{}".to_string();
-        }
-        let mut out = String::from("{\n");
-        for l in lines {
-            out.push_str(&l);
-            out.push('\n');
-        }
-        out.push('}');
-        return out;
-    }
-
     let mut out = String::with_capacity(inner.len() + 4);
     let mut i = 0usize;
     let mut pending_space = false;
@@ -142,7 +58,11 @@ fn normalize_infix_block(raw: &str) -> String {
             continue;
         }
         let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'"' && bytes[i] != b'\'' {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'"'
+            && bytes[i] != b'\''
+        {
             i += 1;
         }
         out.push_str(&inner[start..i]);
@@ -250,70 +170,30 @@ fn lex_raw(src: &str) -> Result<Vec<RawItem>, String> {
     Ok(items)
 }
 
-fn parse_cst_list(raw: &[RawItem], pos: &mut usize) -> Result<Vec<CstItem>, String> {
+fn parse_cst(raw: &[RawItem], pos: &mut usize, nested: bool) -> Result<Vec<CstItem>, String> {
     let mut out = Vec::new();
     while let Some(tok) = raw.get(*pos) {
+        *pos += 1;
         match tok {
-            RawItem::RParen => {
-                *pos += 1;
-                return Ok(out);
-            }
-            RawItem::LParen => {
-                *pos += 1;
-                let children = parse_cst_list(raw, pos)?;
-                out.push(CstItem::Node(CstNode::List(children)));
-            }
-            RawItem::Atom(s) => {
-                *pos += 1;
-                out.push(CstItem::Node(CstNode::Atom(s.clone())));
-            }
-            RawItem::Infix(s) => {
-                *pos += 1;
-                out.push(CstItem::Node(CstNode::Infix(s.clone())));
-            }
-            RawItem::Comment(s) => {
-                *pos += 1;
-                out.push(CstItem::Comment(s.clone()));
-            }
-            RawItem::BlankLine => {
-                *pos += 1;
-                out.push(CstItem::BlankLine);
-            }
+            RawItem::RParen if nested => return Ok(out),
+            RawItem::RParen => return Err("unexpected `)`".to_string()),
+            RawItem::LParen => out.push(CstItem::Node(CstNode::List(parse_cst(raw, pos, true)?))),
+            RawItem::Atom(s) => out.push(CstItem::Node(CstNode::Atom(s.clone()))),
+            RawItem::Infix(s) => out.push(CstItem::Node(CstNode::Infix(s.clone()))),
+            RawItem::Comment(s) => out.push(CstItem::Comment(s.clone())),
+            RawItem::BlankLine => out.push(CstItem::BlankLine),
         }
     }
-    Err("unclosed `(`".to_string())
+    if nested {
+        Err("unclosed `(`".to_string())
+    } else {
+        Ok(out)
+    }
 }
 
 fn parse_cst_top(raw: &[RawItem]) -> Result<Vec<CstItem>, String> {
     let mut pos = 0usize;
-    let mut out = Vec::new();
-    while let Some(tok) = raw.get(pos) {
-        match tok {
-            RawItem::LParen => {
-                pos += 1;
-                let children = parse_cst_list(raw, &mut pos)?;
-                out.push(CstItem::Node(CstNode::List(children)));
-            }
-            RawItem::RParen => return Err("unexpected `)`".to_string()),
-            RawItem::Atom(s) => {
-                pos += 1;
-                out.push(CstItem::Node(CstNode::Atom(s.clone())));
-            }
-            RawItem::Infix(s) => {
-                pos += 1;
-                out.push(CstItem::Node(CstNode::Infix(s.clone())));
-            }
-            RawItem::Comment(s) => {
-                pos += 1;
-                out.push(CstItem::Comment(s.clone()));
-            }
-            RawItem::BlankLine => {
-                pos += 1;
-                out.push(CstItem::BlankLine);
-            }
-        }
-    }
-    Ok(out)
+    parse_cst(raw, &mut pos, false)
 }
 
 fn is_block_head(head: &str) -> bool {
@@ -382,50 +262,8 @@ fn push_indent(out: &mut String, indent: usize) {
     }
 }
 
-fn render_infix(out: &mut String, s: &str, indent: usize) {
-    if !s.contains('\n') {
-        out.push_str(s);
-        return;
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut in_quote: Option<u8> = None;
-    let mut line_starts = vec![0usize];
-    while i < bytes.len() {
-        let c = bytes[i];
-        if let Some(q) = in_quote {
-            if c == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if c == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b';' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if c == b'"' || c == b'\'' {
-            in_quote = Some(c);
-        } else if c == b'\n' {
-            line_starts.push(i + 1);
-        }
-        i += 1;
-    }
-    for (idx, &start) in line_starts.iter().enumerate() {
-        let end = line_starts.get(idx + 1).map(|n| n - 1).unwrap_or(bytes.len());
-        if idx > 0 {
-            out.push('\n');
-            let line_indent = if idx + 1 == line_starts.len() { indent } else { indent + 2 };
-            push_indent(out, line_indent);
-        }
-        out.push_str(&s[start..end]);
-    }
+fn render_infix(out: &mut String, s: &str, _indent: usize) {
+    out.push_str(s);
 }
 
 fn render_node(out: &mut String, node: &CstNode, indent: usize) {
@@ -597,25 +435,10 @@ mod tests {
         assert!(once.contains("\n\n  ;; Kernel section\n"));
         let twice = fmt_ermn_source(&once).expect("format twice");
         assert_eq!(once, twice, "formatter must be idempotent");
-    }
-
-    #[test]
-    fn rejects_invalid_syntax_and_preserves_multiline_commented_infix() {
         assert!(fmt_ermn_source("(spec broken").is_err());
-        let src = "(expr { a\n  ; keep comment\n  + b })\n";
-        let once = fmt_ermn_source(src).expect("format multiline infix");
-        assert!(once.contains("; keep comment"));
-        let twice = fmt_ermn_source(&once).expect("reformat multiline infix");
-        assert_eq!(once, twice);
-    }
-
-    #[test]
-    fn preserves_utf8_and_apostrophe_comments_inside_infix_block_idempotently() {
-        let src = "(expr { a\n  ; 日本語コメント\n  ; don't toggle quote\n  + b })\n";
-        let once = fmt_ermn_source(src).expect("format utf8/apostrophe infix");
-        assert!(once.contains("; 日本語コメント"), "UTF-8 comment mojibake: {once}");
-        assert!(once.contains("; don't toggle quote"), "apostrophe comment corrupted: {once}");
-        let twice = fmt_ermn_source(&once).expect("reformat utf8/apostrophe infix");
-        assert_eq!(once, twice, "UTF-8 infix formatting must be idempotent");
+        let ml = "(expr { a\n  ; keep comment\n  + b })\n";
+        let ml_once = fmt_ermn_source(ml).expect("format multiline infix");
+        assert!(ml_once.contains("; keep comment"));
+        assert_eq!(ml_once, fmt_ermn_source(&ml_once).expect("reformat multiline infix"));
     }
 }

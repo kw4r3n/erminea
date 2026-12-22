@@ -219,11 +219,8 @@ fn parse_action_expr_impl(
                 Ok(ActionExpr::LitBool(true))
             } else if s == "false" {
                 Ok(ActionExpr::LitBool(false))
-            } else if !bound.iter().any(|b| b == s)
-                && consts.iter().any(|(n, _)| n == s)
-            {
-                let cv = consts.iter().find(|(n, _)| n == s).unwrap().1;
-                Ok(ActionExpr::LitInt(cv as i64))
+            } else if let Some((_, cv)) = consts.iter().find(|(n, _)| n == s) {
+                Ok(ActionExpr::LitInt(*cv as i64))
             } else if let Some(iv) = parse_i64_str(s) {
                 Ok(ActionExpr::LitInt(iv))
             } else if crate::ast::looks_like_numeric_float(s) {
@@ -264,23 +261,6 @@ fn parse_action_expr_impl(
                         idx: Box::new(idx),
                     })
                 }
-                "col" => {
-                    arity(3)?;
-                    let tbl = args[0].as_atom()?;
-                    if let Some(exp_tbl) = expected_table {
-                        if tbl != exp_tbl {
-                            return Err(args[0].err(format!(
-                                "`(col {tbl} ...)` does not match bound table `{exp_tbl}`"
-                            )));
-                        }
-                    }
-                    let idx = parse(&args[1])?;
-                    let col = args[2].as_atom()?.to_string();
-                    Ok(ActionExpr::At {
-                        col,
-                        idx: Box::new(idx),
-                    })
-                }
                 "old" => {
                     arity(1)?;
                     Ok(ActionExpr::Old(Box::new(parse(&args[0])?)))
@@ -296,6 +276,11 @@ fn parse_action_expr_impl(
                             return Err(b.err("`(let ((var expr) ...) body)` binding expects 2 items"));
                         }
                         let vname = pair[0].as_atom()?.to_string();
+                        if consts.iter().any(|(n, _)| n == &vname) {
+                            return Err(pair[0].err(format!(
+                                "`let` binding `{vname}` collides with domain constant `{vname}`"
+                            )));
+                        }
                         let val_e =
                             parse_action_expr_impl(&pair[1], consts, expected_table, &local_bound)?;
                         if !local_bound.iter().any(|x| x == &vname) {
@@ -714,28 +699,14 @@ pub(crate) fn parse_discrete_action_with_consts(
     }
     let name = body[0].as_atom()?.to_string();
     let mut table = default_table.map(str::to_string);
-    let mut act_bound: Vec<String> = state_names.to_vec();
+    let act_bound: Vec<String> = state_names.to_vec();
     for clause in &body[1..] {
         let items = clause.as_list()?;
-        match items.first().and_then(|x| x.as_atom().ok()) {
-            Some("table") => {
-                if items.len() != 2 {
-                    return Err(format!("`(table <Name>)` invalid in `(action {name})`"));
-                }
-                table = Some(items[1].as_atom()?.to_string());
+        if items.first().and_then(|x| x.as_atom().ok()) == Some("table") {
+            if items.len() != 2 {
+                return Err(format!("`(table <Name>)` invalid in `(action {name})`"));
             }
-            Some("params") => {
-                for pnode in &items[1..] {
-                    if let Ok(plist) = pnode.as_list() {
-                        if let Some(Ok(pname)) = plist.first().map(|p| p.as_atom()) {
-                            if !act_bound.iter().any(|b| b == pname) {
-                                act_bound.push(pname.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
+            table = Some(items[1].as_atom()?.to_string());
         }
     }
     let expected_tbl = table.as_deref();
@@ -772,6 +743,11 @@ pub(crate) fn parse_discrete_action_with_consts(
                     if params.iter().any(|p| p.name == pname) {
                         return Err(plist[0].err(format!(
                             "duplicate parameter `{pname}` in `(action {name})`"
+                        )));
+                    }
+                    if consts.iter().any(|(n, _)| n == &pname) {
+                        return Err(plist[0].err(format!(
+                            "parameter `{pname}` in `(action {name})` collides with domain constant `{pname}`"
                         )));
                     }
                     let pty = ScalarType::parse(plist[1].as_atom()?);
@@ -975,6 +951,7 @@ fn validate_expr_symbols(
     ctx: &str,
 ) -> Result<(), String> {
     validate_expr_symbols_scoped(expr, table, states, params, &[], allow_old, allow_witness_k, ctx)
+        .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -987,29 +964,39 @@ fn validate_expr_symbols_scoped(
     allow_old: bool,
     allow_witness_k: bool,
     ctx: &str,
-) -> Result<(), String> {
-    let typed_locals = |b: &[(String, Option<ScalarType>)]| -> Vec<(String, ScalarType)> {
-        b.iter()
-            .filter_map(|(n, t)| t.map(|ty| (n.clone(), ty)))
-            .collect()
+) -> Result<Option<ScalarType>, String> {
+    let join_num = |a: Option<ScalarType>, b: Option<ScalarType>| match (a, b) {
+        (Some(ScalarType::F32), _) | (_, Some(ScalarType::F32)) => Some(ScalarType::F32),
+        (Some(ScalarType::U32), _) | (_, Some(ScalarType::U32)) => Some(ScalarType::U32),
+        (Some(ScalarType::I32), _) | (_, Some(ScalarType::I32)) => Some(ScalarType::I32),
+        _ => a.or(b),
+    };
+    let rec = |e: &ActionExpr, b: &[(String, Option<ScalarType>)], old_ok: bool| {
+        validate_expr_symbols_scoped(e, table, states, params, b, old_ok, allow_witness_k, ctx)
     };
     match expr {
         ActionExpr::Var(v) => {
-            if bound.iter().any(|(b, _)| b == v) || v == "capacity" {
-                Ok(())
+            if let Some((_, ty)) = bound.iter().rev().find(|(b, _)| b == v) {
+                Ok(*ty)
+            } else if v == "capacity" {
+                Ok(Some(ScalarType::U32))
             } else if v == "k" {
                 if allow_witness_k {
-                    Ok(())
+                    Ok(Some(ScalarType::U32))
                 } else {
                     Err(format!("witness row `k` is only valid in `invariant` or `ensures` (found in {ctx})"))
                 }
-            } else if params.iter().any(|p| p.name == *v) || states.iter().any(|s| s.name == *v) {
-                Ok(())
+            } else if let Some(p) = params.iter().find(|p| p.name == *v) {
+                Ok(Some(p.ty))
+            } else if let Some(s) = states.iter().find(|s| s.name == *v) {
+                Ok(Some(s.ty))
             } else {
                 Err(format!("unknown identifier `{v}` in {ctx}"))
             }
         }
-        ActionExpr::LitBool(_) | ActionExpr::LitInt(_) | ActionExpr::LitF32(_) => Ok(()),
+        ActionExpr::LitBool(_) => Ok(Some(ScalarType::Bool)),
+        ActionExpr::LitInt(i) => Ok(Some(if *i < 0 { ScalarType::I32 } else { ScalarType::U32 })),
+        ActionExpr::LitF32(_) => Ok(Some(ScalarType::F32)),
         ActionExpr::At { col, idx } => {
             let cs = table.find_column(col).ok_or_else(|| {
                 format!("unknown column `{col}` on table `{}` in {ctx}", table.name)
@@ -1020,34 +1007,39 @@ fn validate_expr_symbols_scoped(
                     cs.ty
                 ));
             }
-            validate_expr_symbols_scoped(idx, table, states, params, bound, allow_old, allow_witness_k, ctx)
+            rec(idx, bound, allow_old)?;
+            Ok(Some(cs.ty))
         }
         ActionExpr::Old(inner) => {
             if !allow_old {
                 return Err(format!("`(old ...)` is only valid inside `(ensures ...)` (found in {ctx})"));
             }
-            validate_expr_symbols_scoped(inner, table, states, params, bound, false, allow_witness_k, ctx)
+            rec(inner, bound, false)
         }
         ActionExpr::Not(a) => {
-            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            let lt = typed_locals(bound);
-            if infer_action_expr_type_scoped(a, table, states, params, &lt) != Some(ScalarType::Bool) {
+            if rec(a, bound, allow_old)? != Some(ScalarType::Bool) {
                 return Err(format!("`not` operand must be `bool` in {ctx}"));
             }
-            Ok(())
+            Ok(Some(ScalarType::Bool))
         }
-        ActionExpr::ToF32(a)
-        | ActionExpr::ToI32(a)
-        | ActionExpr::ToU32(a) => {
-            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)
+        ActionExpr::ToF32(a) => {
+            rec(a, bound, allow_old)?;
+            Ok(Some(ScalarType::F32))
+        }
+        ActionExpr::ToI32(a) => {
+            rec(a, bound, allow_old)?;
+            Ok(Some(ScalarType::I32))
+        }
+        ActionExpr::ToU32(a) => {
+            rec(a, bound, allow_old)?;
+            Ok(Some(ScalarType::U32))
         }
         ActionExpr::Neg(a) | ActionExpr::Abs(a) | ActionExpr::BitNot(a) => {
-            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            let lt = typed_locals(bound);
-            if infer_action_expr_type_scoped(a, table, states, params, &lt) == Some(ScalarType::Bool) {
+            let ta = rec(a, bound, allow_old)?;
+            if ta == Some(ScalarType::Bool) {
                 return Err(format!("numeric/bitwise unary operator cannot be applied to `bool` in {ctx}"));
             }
-            Ok(())
+            Ok(ta)
         }
         ActionExpr::Add(a, b)
         | ActionExpr::Sub(a, b)
@@ -1056,22 +1048,16 @@ fn validate_expr_symbols_scoped(
         | ActionExpr::Min(a, b)
         | ActionExpr::Max(a, b)
         | ActionExpr::BitOp(_, a, b) => {
-            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            validate_expr_symbols_scoped(b, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            let lt = typed_locals(bound);
-            if infer_action_expr_type_scoped(a, table, states, params, &lt) == Some(ScalarType::Bool)
-                || infer_action_expr_type_scoped(b, table, states, params, &lt) == Some(ScalarType::Bool)
-            {
+            let ta = rec(a, bound, allow_old)?;
+            let tb = rec(b, bound, allow_old)?;
+            if ta == Some(ScalarType::Bool) || tb == Some(ScalarType::Bool) {
                 return Err(format!("numeric/bitwise binary operator cannot be applied to `bool` in {ctx}"));
             }
-            Ok(())
+            Ok(join_num(ta, tb))
         }
         ActionExpr::Cmp(op, a, b) => {
-            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            validate_expr_symbols_scoped(b, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            let lt = typed_locals(bound);
-            let ta = infer_action_expr_type_scoped(a, table, states, params, &lt);
-            let tb = infer_action_expr_type_scoped(b, table, states, params, &lt);
+            let ta = rec(a, bound, allow_old)?;
+            let tb = rec(b, bound, allow_old)?;
             if !matches!(op, RelOp::Eq | RelOp::Ne) {
                 if ta == Some(ScalarType::Bool) || tb == Some(ScalarType::Bool) {
                     return Err(format!("ordering comparison `{op:?}` cannot be applied to `bool` in {ctx}"));
@@ -1079,47 +1065,42 @@ fn validate_expr_symbols_scoped(
             } else if (ta == Some(ScalarType::Bool)) != (tb == Some(ScalarType::Bool)) {
                 return Err(format!("equality comparison `{op:?}` cannot mix `bool` with non-`bool` in {ctx}"));
             }
-            Ok(())
+            Ok(Some(ScalarType::Bool))
         }
-        ActionExpr::Logic(_, a, b)
-        | ActionExpr::Implies(a, b) => {
-            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            validate_expr_symbols_scoped(b, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            let lt = typed_locals(bound);
-            if infer_action_expr_type_scoped(a, table, states, params, &lt) != Some(ScalarType::Bool)
-                || infer_action_expr_type_scoped(b, table, states, params, &lt) != Some(ScalarType::Bool)
+        ActionExpr::Logic(_, a, b) | ActionExpr::Implies(a, b) => {
+            if rec(a, bound, allow_old)? != Some(ScalarType::Bool)
+                || rec(b, bound, allow_old)? != Some(ScalarType::Bool)
             {
                 return Err(format!("boolean logical operator requires `bool` operands in {ctx}"));
             }
-            Ok(())
+            Ok(Some(ScalarType::Bool))
         }
         ActionExpr::Clamp(a, b, c) => {
-            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            validate_expr_symbols_scoped(b, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            validate_expr_symbols_scoped(c, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            let lt = typed_locals(bound);
-            if infer_action_expr_type_scoped(a, table, states, params, &lt) == Some(ScalarType::Bool)
-                || infer_action_expr_type_scoped(b, table, states, params, &lt) == Some(ScalarType::Bool)
-                || infer_action_expr_type_scoped(c, table, states, params, &lt) == Some(ScalarType::Bool)
+            let ta = rec(a, bound, allow_old)?;
+            let tb = rec(b, bound, allow_old)?;
+            let tc = rec(c, bound, allow_old)?;
+            if ta == Some(ScalarType::Bool)
+                || tb == Some(ScalarType::Bool)
+                || tc == Some(ScalarType::Bool)
             {
                 return Err(format!("`clamp` cannot be applied to `bool` in {ctx}"));
             }
-            Ok(())
+            Ok(join_num(join_num(ta, tb), tc))
         }
         ActionExpr::If(a, b, c) => {
-            validate_expr_symbols_scoped(a, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            validate_expr_symbols_scoped(b, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            validate_expr_symbols_scoped(c, table, states, params, bound, allow_old, allow_witness_k, ctx)?;
-            let lt = typed_locals(bound);
-            if infer_action_expr_type_scoped(a, table, states, params, &lt) != Some(ScalarType::Bool) {
+            if rec(a, bound, allow_old)? != Some(ScalarType::Bool) {
                 return Err(format!("`if` condition must be `bool` in {ctx}"));
             }
-            let tb = infer_action_expr_type_scoped(b, table, states, params, &lt);
-            let tc = infer_action_expr_type_scoped(c, table, states, params, &lt);
+            let tb = rec(b, bound, allow_old)?;
+            let tc = rec(c, bound, allow_old)?;
             if (tb == Some(ScalarType::Bool)) != (tc == Some(ScalarType::Bool)) {
                 return Err(format!("`if` branches cannot mix `bool` and non-`bool` in {ctx}"));
             }
-            Ok(())
+            Ok(if tb == Some(ScalarType::Bool) {
+                Some(ScalarType::Bool)
+            } else {
+                join_num(tb, tc)
+            })
         }
         ActionExpr::Let(bindings, body) => {
             let mut local_bound = bound.to_vec();
@@ -1127,31 +1108,10 @@ fn validate_expr_symbols_scoped(
                 if is_reserved_spec_ident(var) {
                     return Err(format!("`let {var}` uses reserved identifier `{var}` in {ctx}"));
                 }
-                validate_expr_symbols_scoped(
-                    ve,
-                    table,
-                    states,
-                    params,
-                    &local_bound,
-                    allow_old,
-                    allow_witness_k,
-                    ctx,
-                )?;
-                let lt = typed_locals(&local_bound);
-                let inferred = infer_action_expr_type_scoped(ve, table, states, params, &lt)
-                    .or(Some(ScalarType::U32));
+                let inferred = rec(ve, &local_bound, allow_old)?.or(Some(ScalarType::U32));
                 local_bound.push((var.clone(), inferred));
             }
-            validate_expr_symbols_scoped(
-                body,
-                table,
-                states,
-                params,
-                &local_bound,
-                allow_old,
-                allow_witness_k,
-                ctx,
-            )
+            rec(body, &local_bound, allow_old)
         }
     }
 }

@@ -649,7 +649,7 @@ pub(super) fn infer_expr_ir_type_ext(
             ),
             infer_expr_ir_type_ext(c, table, locals),
         ),
-        Expr::If(_, t, f) | Expr::SelectGe(_, _, t, f) => join_ir_types(
+        Expr::If(_, t, f) => join_ir_types(
             infer_expr_ir_type_ext(t, table, locals),
             infer_expr_ir_type_ext(f, table, locals),
         ),
@@ -1174,25 +1174,6 @@ impl<'a> LowerCtx<'a> {
                     filter_identity: false,
                 })
             }
-            Expr::SelectGe(a, b, t, f) => {
-                let ch = join_ir_types(self.infer_ty(a), self.infer_ty(b))
-                    .unwrap_or(IrType::I32);
-                let vh = join_ir_types(self.infer_ty(t), self.infer_ty(f))
-                    .or(hint)
-                    .unwrap_or(IrType::I32);
-                let la = self.lower(a, Some(ch))?;
-                let lb = self.lower(b, Some(ch))?;
-                let lt = coerce_to_type(self.lower(t, Some(vh))?, vh);
-                let lf = coerce_to_type(self.lower(f, Some(vh))?, vh);
-                let cmp = make_cmp(RelOp::Ge, la, lb);
-                Ok(LoweredExpr::Select {
-                    ty: vh,
-                    cond: Box::new(cmp),
-                    then_e: Box::new(lt),
-                    else_e: Box::new(lf),
-                    filter_identity: false,
-                })
-            }
             Expr::BitOp(op, a, b) => {
                 let h = self.infer_ty(a)
                     .or_else(|| self.infer_ty(b))
@@ -1590,7 +1571,7 @@ impl SsaEmitter {
         }
     }
 
-    pub(super) fn emit_bounded_coord(&mut self, coord_reg: &str, dim_reg: &str, mode: LookupMode) -> String {
+    pub(crate) fn emit_bounded_coord(&mut self, coord_reg: &str, dim_reg: &str, mode: LookupMode) -> String {
         let ity = self.mlir_ty(IrType::I32);
         let z0 = self.emit_int_const(0);
         let c1 = self.emit_int_const(1);
@@ -2858,47 +2839,150 @@ pub fn compile_dynamic_kernel_plan(
     compile_kernel_plan_ext(spec, sched, requested_kernel, true)
 }
 
-pub fn compile_kernel_plan_ext(
-    spec: &SpecModule,
-    sched: &ScheduleModule,
-    requested_kernel: Option<&str>,
+pub(crate) fn emit_cpu_mlir_func_header(
+    out: &mut String,
+    entry_sym: &str,
+    cap_dim: &str,
+    out_len: usize,
+    hot_cols: &[HotColPlan],
+    params: &[ParamSpec],
     dynamic_capacity: bool,
-) -> Result<CompiledKernelPlan, String> {
+) {
+    let _ = writeln!(out, "module {{");
+    let _ = writeln!(out, "  func.func @{entry_sym}(");
+    for col in hot_cols {
+        let elem = col.ir_ty.mlir_storage_scalar();
+        let _ = writeln!(
+            out,
+            "    %col_{}: memref<{cap_dim}x{elem}> {{llvm.noalias}},",
+            col.name
+        );
+    }
+    if dynamic_capacity && !params.is_empty() {
+        let _ = writeln!(out, "    %out: memref<{out_len}xf32> {{llvm.noalias}},");
+        let _ = writeln!(out, "    %params: memref<{}xi32> {{llvm.noalias}}", params.len());
+    } else {
+        let _ = writeln!(out, "    %out: memref<{out_len}xf32> {{llvm.noalias}}");
+    }
+    let _ = writeln!(out, "  ) attributes {{ llvm.emit_c_interface }} {{");
+}
+
+pub(crate) fn emit_gpu_spirv_func_header(
+    out: &mut String,
+    entry_sym: &str,
+    col_dim: &str,
+    out_dim: &str,
+    meta_len: usize,
+    wg_size: usize,
+    hot_cols: &[HotColPlan],
+    dynamic_capacity: bool,
+) {
+    let _ = writeln!(out, "module attributes {{");
+    let _ = writeln!(out, "  gpu.container_module,");
+    let _ = writeln!(
+        out,
+        "  spirv.target_env = #spirv.target_env<#spirv.vce<v1.3, [Shader], [SPV_KHR_storage_buffer_storage_class]>, #spirv.resource_limits<>>"
+    );
+    let _ = writeln!(out, "}} {{");
+    let _ = writeln!(out, "  gpu.module @kernels {{");
+    let _ = writeln!(out, "    gpu.func @{entry_sym}(");
+    for (b_idx, col) in hot_cols.iter().enumerate() {
+        let elem = col.ir_ty.mlir_storage_scalar();
+        let _ = writeln!(
+            out,
+            "      %col_{}: memref<{col_dim}x{elem}, #spirv.storage_class<StorageBuffer>> {{spirv.interface_var_abi = #spirv.interface_var_abi<(0, {b_idx})>}},",
+            col.name
+        );
+    }
+    let out_binding = hot_cols.len();
+    if dynamic_capacity {
+        let meta_binding = out_binding + 1;
+        let _ = writeln!(
+            out,
+            "      %out: memref<{out_dim}xf32, #spirv.storage_class<StorageBuffer>> {{spirv.interface_var_abi = #spirv.interface_var_abi<(0, {out_binding})>}},"
+        );
+        let _ = writeln!(
+            out,
+            "      %meta: memref<{meta_len}xi32, #spirv.storage_class<StorageBuffer>> {{spirv.interface_var_abi = #spirv.interface_var_abi<(0, {meta_binding})>}}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "      %out: memref<{out_dim}xf32, #spirv.storage_class<StorageBuffer>> {{spirv.interface_var_abi = #spirv.interface_var_abi<(0, {out_binding})>}}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "    ) kernel attributes {{ spirv.entry_point_abi = #spirv.entry_point_abi<workgroup_size = [{wg_size}, 1, 1]> }} {{"
+    );
+}
+
+pub(crate) fn emit_bounded_coord_scalar(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    coord_i32: &str,
+    dim_i32: &str,
+    mode: LookupMode,
+) -> String {
+    let mut em = SsaEmitter::new_scalar("");
+    em.set_prefix(&format!("{tag}_"));
+    let reg = em.emit_bounded_coord(coord_i32, dim_i32, mode);
+    for line in em.buf.lines() {
+        out.push_str(indent);
+        out.push_str(line);
+        out.push('\n');
+    }
+    reg
+}
+
+pub(crate) struct LoweredKernelPlan<'a> {
+    pub k_sched: &'a KernelSchedule,
+    pub k_spec: &'a KernelSpec,
+    pub tbl: &'a TableSpec,
+    pub layout: &'a crate::LayoutBinding,
+    pub hot_columns: Vec<HotColPlan>,
+    pub lowered_reduces: Vec<(ReduceOp, LoweredExpr)>,
+    pub lowered_updates: Vec<(String, LoweredExpr)>,
+    pub lowered_scans: Vec<LoweredScan>,
+    pub lowered_compacts: Vec<LoweredCompact>,
+}
+
+pub(crate) fn prepare_lowered_kernel_plan<'a>(
+    spec: &'a SpecModule,
+    sched: &'a ScheduleModule,
+    requested_kernel: Option<&str>,
+) -> Result<LoweredKernelPlan<'a>, String> {
     if sched.binds_spec != spec.name {
         return Err(format!(
             "schedule `{}` binds_spec `{}`, which does not match spec `{}`",
             sched.name, sched.binds_spec, spec.name
         ));
     }
-
-    let k_sched: &KernelSchedule = if let Some(kname) = requested_kernel {
+    let k_sched = if let Some(kname) = requested_kernel {
         sched
             .find_kernel_schedule(kname)
             .ok_or_else(|| format!("kernel_schedule `{kname}` not found in `{}`", sched.name))?
     } else {
         sched.kernel_schedules.first().ok_or_else(|| {
-            format!(
-                "schedule `{}` contains no `(kernel_schedule ...)`",
-                sched.name
-            )
+            format!("schedule `{}` contains no `(kernel_schedule ...)`", sched.name)
         })?
     };
-
-    let k_spec: &KernelSpec = spec.find_kernel(&k_sched.kernel_name).ok_or_else(|| {
-        format!(
-            "kernel `{}` not found in spec `{}`",
-            k_sched.kernel_name, spec.name
-        )
+    let k_spec = spec.find_kernel(&k_sched.kernel_name).ok_or_else(|| {
+        format!("kernel `{}` not found in spec `{}`", k_sched.kernel_name, spec.name)
     })?;
-
-    let tbl: &TableSpec = spec
+    let tbl = spec
         .find_table(&k_spec.table)
         .ok_or_else(|| format!("table `{}` not found in spec `{}`", k_spec.table, spec.name))?;
-
     let layout = sched
         .find_layout(&tbl.name)
         .ok_or_else(|| format!("missing `(layout {})` in schedule `{}`", tbl.name, sched.name))?;
-
+    if k_sched.tile_steps == 0 || k_sched.tile_steps > 65_536 {
+        return Err(format!(
+            "`tile_steps` ({}) in schedule `{}` must be in 1..=65536",
+            k_sched.tile_steps, sched.name
+        ));
+    }
     for ref_col in k_spec.referenced_table_columns(tbl) {
         if !layout.hot_columns.iter().any(|c| c == &ref_col) {
             return Err(format!(
@@ -2916,62 +3000,54 @@ pub fn compile_kernel_plan_ext(
             ));
         }
     }
-
-    let mut hot_columns: Vec<HotColPlan> = Vec::with_capacity(layout.hot_columns.len());
+    let mut hot_columns = Vec::with_capacity(layout.hot_columns.len());
     for c in &layout.hot_columns {
         let cs = tbl
             .find_column(c)
             .ok_or_else(|| format!("hot layout column `{c}` not found in table `{}`", tbl.name))?;
-        let ir_ty = IrType::from_scalar(cs.ty)?;
         hot_columns.push(HotColPlan {
             name: c.clone(),
             ty: cs.ty,
-            ir_ty,
+            ir_ty: IrType::from_scalar(cs.ty)?,
             mutated: k_spec.is_column_mutated(c),
         });
     }
-
     if hot_columns.is_empty() {
         return Err(format!(
             "schedule layout for table `{}` must specify at least one hot column",
             tbl.name
         ));
     }
-
     let all_reds = k_spec.all_reduces();
-    let mut lowered_reduces: Vec<(ReduceOp, LoweredExpr)> = Vec::with_capacity(all_reds.len());
+    let mut lowered_reduces = Vec::with_capacity(all_reds.len());
     for &(red_op, ref expr) in &all_reds {
-        let ident = red_op.identity_f32();
         let low = lower_typed_expr_with_monoid_for_mlir(
             tbl,
             expr,
             IrType::F32,
             k_sched.contract_fma,
             k_sched.sin_approx,
-            ident,
+            red_op.identity_f32(),
             Some(*red_op),
         )?;
         lowered_reduces.push((*red_op, low));
     }
-
-    let mut lowered_updates: Vec<(String, LoweredExpr)> = Vec::with_capacity(k_spec.updates.len());
+    let mut lowered_updates = Vec::with_capacity(k_spec.updates.len());
     for (col_name, expr) in &k_spec.updates {
         let cs = tbl
             .find_column(col_name)
             .ok_or_else(|| format!("update target `{col_name}` missing from table `{}`", tbl.name))?;
-        let target_ir_ty = IrType::from_scalar(cs.ty)?;
         let low = lower_typed_expr_for_mlir(
             tbl,
             expr,
-            target_ir_ty,
+            IrType::from_scalar(cs.ty)?,
             k_sched.contract_fma,
             k_sched.sin_approx,
             0.0,
         )?;
         lowered_updates.push((col_name.clone(), wrap_narrow_store(low, cs.ty)));
     }
-
-    let mut lowered_scans: Vec<LoweredScan> = Vec::with_capacity(k_spec.scans.len());
+    let mut lowered_scans = Vec::with_capacity(k_spec.scans.len());
     for sc in &k_spec.scans {
         let cs = tbl
             .find_column(&sc.dst_col)
@@ -2995,8 +3071,7 @@ pub fn compile_kernel_plan_ext(
             expr: low,
         });
     }
-
-    let mut lowered_compacts: Vec<LoweredCompact> = Vec::with_capacity(k_spec.compacts.len());
+    let mut lowered_compacts = Vec::with_capacity(k_spec.compacts.len());
     for cp in &k_spec.compacts {
         let low = lower_typed_expr_for_mlir(
             tbl,
@@ -3011,6 +3086,34 @@ pub fn compile_kernel_plan_ext(
             pred: low,
         });
     }
+    Ok(LoweredKernelPlan {
+        k_sched,
+        k_spec,
+        tbl,
+        layout,
+        hot_columns,
+        lowered_reduces,
+        lowered_updates,
+        lowered_scans,
+        lowered_compacts,
+    })
+}
+
+pub fn compile_kernel_plan_ext(
+    spec: &SpecModule,
+    sched: &ScheduleModule,
+    requested_kernel: Option<&str>,
+    dynamic_capacity: bool,
+) -> Result<CompiledKernelPlan, String> {
+    let lowered = prepare_lowered_kernel_plan(spec, sched, requested_kernel)?;
+    let (k_sched, k_spec, tbl, layout) = (lowered.k_sched, lowered.k_spec, lowered.tbl, lowered.layout);
+    let (hot_columns, lowered_reduces, lowered_updates, lowered_scans, lowered_compacts) = (
+        lowered.hot_columns,
+        lowered.lowered_reduces,
+        lowered.lowered_updates,
+        lowered.lowered_scans,
+        lowered.lowered_compacts,
+    );
 
     let lowered_stencil = if let Some(st_spec) = k_spec.stencils.first() {
         Some(lower_stencil2d_for_mlir(
@@ -3024,12 +3127,6 @@ pub fn compile_kernel_plan_ext(
     };
     let has_scan_or_compact = !lowered_scans.is_empty() || !lowered_compacts.is_empty();
     let cap = tbl.capacity;
-    if k_sched.tile_steps == 0 || k_sched.tile_steps > 65_536 {
-        return Err(format!(
-            "`tile_steps` ({}) in schedule `{}` must be in 1..=65536",
-            k_sched.tile_steps, sched.name
-        ));
-    }
     let tile_steps = k_sched.tile_steps;
     if lowered_stencil.is_some()
         && matches!(k_sched.target, ExecutionTarget::Gpu { .. })
@@ -3267,93 +3364,13 @@ pub fn compile_kernel_plan_ext(
 }
 
 #[cfg(test)]
-mod round4_tests {
+mod tests {
     use super::*;
     use crate::sched_ast::parse_schedule_sexp;
     use erminea_spec::parse_spec_sexp;
 
     #[test]
-    fn round4_where_i32_mixed_cmp_and_select_ge_types() {
-        let src = r#"
-        (spec ir_typing_r4
-          (table T (key id u32) (capacity 4)
-            (col c bool)
-            (col xi i32 (range -10 20000000))
-            (col xu u32 (range 0 10))
-            (col xf f32 (range -10.0 20000000.0))
-            (col out_i i32))
-          (kernel k (table T)
-            (update out_i (where c xi))))
-        "#;
-        let spec = parse_spec_sexp(src).expect("parse ir_typing_r4");
-        let tbl = &spec.tables[0];
-
-        let where_e = Expr::Where(
-            Box::new(Expr::Col("c".into())),
-            Box::new(Expr::Col("xi".into())),
-        );
-        let low_w = lower_typed_expr_for_mlir(
-            tbl,
-            &where_e,
-            IrType::I32,
-            false,
-            SinApproxMode::ChebyshevDeg7Fma,
-            0.0,
-        )
-        .expect("lower where i32");
-        match low_w {
-            LoweredExpr::Select { ty, then_e, .. } => {
-                assert_eq!(ty, IrType::I32);
-                assert_eq!(then_e.ty(), IrType::I32);
-            }
-            other => panic!("expected Select, got {other:?}"),
-        }
-
-        let cmp_e = Expr::Cmp(
-            RelOp::Lt,
-            Box::new(Expr::Col("xi".into())),
-            Box::new(Expr::Col("xu".into())),
-        );
-        let low_c = lower_typed_expr_for_mlir(
-            tbl,
-            &cmp_e,
-            IrType::Bool,
-            false,
-            SinApproxMode::ChebyshevDeg7Fma,
-            0.0,
-        )
-        .expect("lower mixed cmp");
-        assert!(
-            matches!(low_c, LoweredExpr::CmpInt(IntCmpPred::Slt, _, _)),
-            "expected signed I32 comparison, got {low_c:?}"
-        );
-
-        let sel_e = Expr::SelectGe(
-            Box::new(Expr::Col("xi".into())),
-            Box::new(Expr::Col("xf".into())),
-            Box::new(Expr::LitInt(1)),
-            Box::new(Expr::LitInt(0)),
-        );
-        let low_s = lower_typed_expr_for_mlir(
-            tbl,
-            &sel_e,
-            IrType::I32,
-            false,
-            SinApproxMode::ChebyshevDeg7Fma,
-            0.0,
-        )
-        .expect("lower select_ge mixed");
-        match low_s {
-            LoweredExpr::Select { cond, .. } => assert!(
-                matches!(*cond, LoweredExpr::CmpFloat(FloatCmpPred::Oge, _, _)),
-                "expected float comparison in SelectGe(i32, f32), got {cond:?}"
-            ),
-            other => panic!("expected Select, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn round5_mixed_int_f32_mul_wgsl_guards_and_sched_bounds() {
+    fn mixed_int_f32_mul_wgsl_guards_and_sched_bounds() {
         let src = r#"
         (spec ir_r5
           (table T (key id u32) (capacity 8) (col y f32))

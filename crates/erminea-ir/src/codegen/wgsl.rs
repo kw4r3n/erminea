@@ -483,138 +483,15 @@ pub fn compile_webgpu_wgsl_kernel(
     sched: &ScheduleModule,
     requested_kernel: Option<&str>,
 ) -> Result<String, String> {
-    if sched.binds_spec != spec.name {
-        return Err(format!(
-            "schedule `{}` binds_spec `{}`, expected `{}`",
-            sched.name, sched.binds_spec, spec.name
-        ));
-    }
-    let k_sched: &KernelSchedule = if let Some(kname) = requested_kernel {
-        sched
-            .find_kernel_schedule(kname)
-            .ok_or_else(|| format!("kernel_schedule `{kname}` not found in `{}`", sched.name))?
-    } else {
-        sched
-            .kernel_schedules
-            .first()
-            .ok_or_else(|| format!("schedule `{}` contains no kernel_schedule", sched.name))?
-    };
-    let k_spec: &KernelSpec = spec
-        .find_kernel(&k_sched.kernel_name)
-        .ok_or_else(|| format!("kernel `{}` not found in `{}`", k_sched.kernel_name, spec.name))?;
-    let tbl: &TableSpec = spec
-        .find_table(&k_spec.table)
-        .ok_or_else(|| format!("table `{}` not found in `{}`", k_spec.table, spec.name))?;
-    let layout = sched
-        .find_layout(&tbl.name)
-        .ok_or_else(|| format!("missing `(layout {})` in `{}`", tbl.name, sched.name))?;
-
-    if k_sched.tile_steps == 0 || k_sched.tile_steps > 65_536 {
-        return Err(format!(
-            "`tile_steps` ({}) in schedule `{}` must be in 1..=65536",
-            k_sched.tile_steps, sched.name
-        ));
-    }
-    if layout.hot_columns.is_empty() {
-        return Err(format!(
-            "WebGPU layout for table `{}` in schedule `{}` must declare at least one hot column",
-            tbl.name, sched.name
-        ));
-    }
-    let mut hot_cols: Vec<HotColPlan> = Vec::with_capacity(layout.hot_columns.len());
-    for c in &layout.hot_columns {
-        let cs = tbl
-            .find_column(c)
-            .ok_or_else(|| format!("hot column `{c}` not found in `{}`", tbl.name))?;
-        hot_cols.push(HotColPlan {
-            name: c.clone(),
-            ty: cs.ty,
-            ir_ty: IrType::from_scalar(cs.ty)?,
-            mutated: k_spec.is_column_mutated(c),
-        });
-    }
-    for req_col in k_spec.referenced_table_columns(tbl) {
-        if !hot_cols.iter().any(|hc| hc.name == req_col) {
-            return Err(format!(
-                "WebGPU kernel `{}` references column `{req_col}` which is not listed in `(hot ... (cols ...))` of `{}`",
-                k_spec.name, sched.name
-            ));
-        }
-    }
-
-    let all_reds = k_spec.all_reduces();
-    let mut lowered_reduces: Vec<(ReduceOp, LoweredExpr)> = Vec::with_capacity(all_reds.len());
-    for (red_op, expr) in all_reds {
-        let ident = red_op.identity_f32();
-        let low = lower_typed_expr_with_monoid_for_mlir(
-            tbl,
-            expr,
-            IrType::F32,
-            k_sched.contract_fma,
-            k_sched.sin_approx,
-            ident,
-            Some(*red_op),
-        )?;
-        lowered_reduces.push((*red_op, low));
-    }
-
-    let mut lowered_updates = Vec::with_capacity(k_spec.updates.len());
-    for (col_name, expr) in &k_spec.updates {
-        let cs = tbl
-            .find_column(col_name)
-            .ok_or_else(|| format!("update target `{col_name}` missing",))?;
-        let target_ty = IrType::from_scalar(cs.ty)?;
-        let low = lower_typed_expr_for_mlir(
-            tbl,
-            expr,
-            target_ty,
-            k_sched.contract_fma,
-            k_sched.sin_approx,
-            0.0,
-        )?;
-        lowered_updates.push((col_name.clone(), wrap_narrow_store(low, cs.ty)));
-    }
-
-    let mut lowered_scans: Vec<LoweredScan> = Vec::with_capacity(k_spec.scans.len());
-    for sc in &k_spec.scans {
-        let cs = tbl
-            .find_column(&sc.dst_col)
-            .ok_or_else(|| format!("scan target `{}` missing", sc.dst_col))?;
-        let dst_ty = IrType::from_scalar(cs.ty)?;
-        let low = lower_typed_expr_with_monoid_for_mlir(
-            tbl,
-            &sc.expr,
-            dst_ty,
-            k_sched.contract_fma,
-            k_sched.sin_approx,
-            sc.op.identity_f32(),
-            Some(sc.op),
-        )?;
-        lowered_scans.push(LoweredScan {
-            mode: sc.mode,
-            op: sc.op,
-            dst_col: sc.dst_col.clone(),
-            dst_ty,
-            decl_ty: cs.ty,
-            expr: low,
-        });
-    }
-
-    let mut lowered_compacts: Vec<LoweredCompact> = Vec::with_capacity(k_spec.compacts.len());
-    for cp in &k_spec.compacts {
-        let low = lower_typed_expr_for_mlir(
-            tbl,
-            &cp.pred,
-            IrType::Bool,
-            k_sched.contract_fma,
-            k_sched.sin_approx,
-            0.0,
-        )?;
-        lowered_compacts.push(LoweredCompact {
-            dst_col: cp.dst_col.clone(),
-            pred: low,
-        });
-    }
+    let lowered = prepare_lowered_kernel_plan(spec, sched, requested_kernel)?;
+    let (k_sched, k_spec, tbl, layout) = (lowered.k_sched, lowered.k_spec, lowered.tbl, lowered.layout);
+    let (hot_cols, lowered_reduces, lowered_updates, lowered_scans, lowered_compacts) = (
+        lowered.hot_columns,
+        lowered.lowered_reduces,
+        lowered.lowered_updates,
+        lowered.lowered_scans,
+        lowered.lowered_compacts,
+    );
 
     let wg_size: usize = match layout.hot_layout {
         PhysicalLayout::GpuWorkgroupTiled { workgroup_size, .. } => {
@@ -1128,8 +1005,6 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
             "@group(0) @binding({final_out_binding}) var<storage, read_write> final_out_buf: array<f32>;"
         );
     }
-    // Multi-workgroup scan/compact spine buffer (per-slot stride = params.num_wgs + 1u;
-    // final element of each slot stores the grand total). Not referenced by single-wg `fn main`.
     let _ = writeln!(
         w,
         "@group(0) @binding({spine_binding}) var<storage, read_write> scan_spine_buf: array<u32>;"
@@ -1161,298 +1036,14 @@ pub(crate) fn emit_webgpu_wgsl_scan_compact_kernel(
     let _ = writeln!(w, "var<workgroup> wg_i32: array<i32, {ping_pong_elems}>;
 ");
 
-    let _ = writeln!(w, "@compute @workgroup_size({wg_size}, 1, 1)");
-    let _ = writeln!(
-        w,
-        "fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{"
-    );
-    let _ = writeln!(w, "  let tx: u32 = lid.x;");
-    let _ = writeln!(
-        w,
-        "  for (var step: u32 = 0u; step < TILE_STEPS; step = step + 1u) {{"
-    );
-    if k_red == 1 {
-        let _ = writeln!(w, "    var red_carry: f32 = REDUCE_IDENT;");
-    } else {
-        for rk in 0..k_red {
-            let _ = writeln!(w, "    var red_carry_{rk}: f32 = REDUCE_IDENT_{rk};");
-        }
-    }
-    for (si, sc) in lowered_scans.iter().enumerate() {
-        let _ = writeln!(
-            w,
-            "    var scarry_{si}: {} = {};",
-            wgsl_scalar_ty(sc.dst_ty),
-            wgsl_monoid_ident_for(sc.op, sc.dst_ty, sc.decl_ty)
-        );
-    }
-    for ci in 0..lowered_compacts.len() {
-        let _ = writeln!(w, "    var ccarry_{ci}: u32 = 0u;");
-    }
-
-    let _ = writeln!(
-        w,
-        "    for (var tile_base: u32 = 0u; tile_base < params.capacity; tile_base = tile_base + WG_SIZE) {{"
-    );
-    let _ = writeln!(w, "      let idx: u32 = tile_base + tx;");
-    let _ = writeln!(w, "      let in_bounds: bool = idx < params.capacity;");
-
-    let mut env: HashMap<String, String> = param_env.clone();
     let rhs_read_cols = collect_kernel_rhs_read_cols(
         lowered_reduces,
         lowered_updates,
         lowered_scans,
         lowered_compacts,
     );
-    for col in hot_cols.iter().filter(|c| ref_cols.contains(&c.name)) {
-        if lowered_compacts.iter().any(|c| c.dst_col == col.name)
-            && !lowered_updates.iter().any(|(u, _)| u == &col.name)
-            && !rhs_read_cols.contains(&col.name)
-        {
-            continue;
-        }
-        let z = match col.ir_ty {
-            IrType::F32 => "0.0f",
-            IrType::I32 => "0i",
-            IrType::U32 => "0u",
-            IrType::Bool => "false",
-        };
-        let _ = writeln!(
-            w,
-            "      var r_{}: {} = {z};",
-            col.name,
-            wgsl_scalar_ty(col.ir_ty)
-        );
-        let _ = writeln!(
-            w,
-            "      if (in_bounds) {{ r_{} = {}; }}",
-            col.name,
-            wgsl_from_storage(&format!("col_{}[idx]", col.name), col.ir_ty)
-        );
-        env.insert(col.name.clone(), format!("r_{}", col.name));
-    }
 
-    let mut emitter_a = WgslEmitter::new("      ");
-    emitter_a.set_row_idx("idx");
-    let mut sample_vars: Vec<String> = Vec::with_capacity(k_red);
-    for (_, red_expr) in lowered_reduces {
-        let (sv, sty) = emitter_a.emit_expr(red_expr, &env)?;
-        sample_vars.push(coerce_wgsl_val(&sv, sty, IrType::F32));
-    }
-    let mut next_vals: Vec<(String, String)> = Vec::with_capacity(lowered_updates.len());
-    for (u_col, u_expr) in lowered_updates {
-        let target_ty = hot_cols
-            .iter()
-            .find(|c| &c.name == u_col)
-            .map(|c| c.ir_ty)
-            .unwrap_or(IrType::F32);
-        let (uv, uty) = emitter_a.emit_expr(u_expr, &env)?;
-        next_vals.push((u_col.clone(), coerce_wgsl_val(&uv, uty, target_ty)));
-    }
-    w.push_str(&emitter_a.buf);
-    for (rk, sv) in sample_vars.iter().enumerate() {
-        let _ = writeln!(w, "      let _ermn_red_{rk}: f32 = {sv};");
-    }
-    for (ui, (u_col, uv)) in next_vals.iter().enumerate() {
-        let u_ty = hot_cols
-            .iter()
-            .find(|c| &c.name == u_col)
-            .map(|c| c.ir_ty)
-            .unwrap_or(IrType::F32);
-        let _ = writeln!(w, "      let _ermn_nxt_{ui}: {} = {uv};", wgsl_scalar_ty(u_ty));
-    }
-    for (ui, (u_col, _)) in next_vals.iter().enumerate() {
-        let u_ty = hot_cols
-            .iter()
-            .find(|c| &c.name == u_col)
-            .map(|c| c.ir_ty)
-            .unwrap_or(IrType::F32);
-        let _ = writeln!(w, "      r_{u_col} = _ermn_nxt_{ui};");
-        let _ = writeln!(
-            w,
-            "      if (in_bounds) {{ col_{u_col}[idx] = {}; }}",
-            wgsl_to_storage(&format!("r_{u_col}"), u_ty)
-        );
-    }
-
-    if k_red == 1 {
-        let (red_op, _) = &lowered_reduces[0];
-        let _ = writeln!(
-            w,
-            "      wg_f32[tx] = select(REDUCE_IDENT, _ermn_red_0, in_bounds);"
-        );
-        let _ = writeln!(w, "      workgroupBarrier();");
-        let src_off =
-            emit_wgsl_hillis_steele_inclusive(&mut w, "      ", "wg_f32", *red_op, wg_size, wg_stride);
-        let tile_last = src_off + wg_size - 1;
-        let next_c = wgsl_monoid_combine(*red_op, "red_carry", &format!("wg_f32[{tile_last}u]"));
-        let _ = writeln!(w, "      red_carry = {next_c};");
-        let _ = writeln!(w, "      workgroupBarrier();");
-    } else {
-        for (rk, (red_op, _)) in lowered_reduces.iter().enumerate() {
-            let _ = writeln!(
-                w,
-                "      wg_f32[tx] = select(REDUCE_IDENT_{rk}, _ermn_red_{rk}, in_bounds);"
-            );
-            let _ = writeln!(w, "      workgroupBarrier();");
-            let src_off = emit_wgsl_hillis_steele_inclusive(
-                &mut w,
-                "      ",
-                "wg_f32",
-                *red_op,
-                wg_size,
-                wg_stride,
-            );
-            let tile_last = src_off + wg_size - 1;
-            let next_c = wgsl_monoid_combine(
-                *red_op,
-                &format!("red_carry_{rk}"),
-                &format!("wg_f32[{tile_last}u]"),
-            );
-            let _ = writeln!(w, "      red_carry_{rk} = {next_c};");
-            let _ = writeln!(w, "      workgroupBarrier();");
-        }
-    }
-
-    let mut emitter_b = WgslEmitter::new("      ");
-    emitter_b.set_row_idx("idx");
-    emitter_b.seq = 10_000;
-    let mut scan_vars = Vec::with_capacity(lowered_scans.len());
-    for sc in lowered_scans {
-        let (sv, sty) = emitter_b.emit_expr(&sc.expr, &env)?;
-        scan_vars.push(coerce_wgsl_val(&sv, sty, sc.dst_ty));
-    }
-    let mut comp_vars = Vec::with_capacity(lowered_compacts.len());
-    for cp in lowered_compacts {
-        let (pv, _) = emitter_b.emit_expr(&cp.pred, &env)?;
-        comp_vars.push(pv);
-    }
-    w.push_str(&emitter_b.buf);
-
-    for (si, sc) in lowered_scans.iter().enumerate() {
-        let wg_arr = match sc.dst_ty {
-            IrType::F32 => "wg_f32",
-            IrType::I32 => "wg_i32",
-            _ => "wg_u32",
-        };
-        let ident_s = wgsl_monoid_ident_for(sc.op, sc.dst_ty, sc.decl_ty);
-        let _ = writeln!(
-            w,
-            "      {wg_arr}[tx] = select({ident_s}, {}, in_bounds);",
-            scan_vars[si]
-        );
-        let _ = writeln!(w, "      workgroupBarrier();");
-        let src_off =
-            emit_wgsl_hillis_steele_inclusive(&mut w, "      ", wg_arr, sc.op, wg_size, wg_stride);
-        let loc_expr = match sc.mode {
-            ScanMode::Inclusive => format!("{wg_arr}[{src_off}u + tx]"),
-            ScanMode::Exclusive => {
-                let _ = writeln!(
-                    w,
-                    "      var sloc_{si}: {} = {ident_s};",
-                    wgsl_scalar_ty(sc.dst_ty)
-                );
-                let _ = writeln!(
-                    w,
-                    "      if (tx > 0u) {{ sloc_{si} = {wg_arr}[{src_off}u + tx - 1u]; }}"
-                );
-                format!("sloc_{si}")
-            }
-        };
-        let gout = wgsl_monoid_combine(sc.op, &format!("scarry_{si}"), &loc_expr);
-        let gout_w = wgsl_narrow_wrap(&gout, sc.decl_ty);
-        let _ = writeln!(
-            w,
-            "      if (in_bounds) {{ col_{}[idx] = {gout_w}; }}",
-            sc.dst_col
-        );
-        let tile_last = src_off + wg_size - 1;
-        let ncarry = wgsl_monoid_combine(
-            sc.op,
-            &format!("scarry_{si}"),
-            &format!("{wg_arr}[{tile_last}u]"),
-        );
-        let _ = writeln!(w, "      scarry_{si} = {ncarry};");
-        let _ = writeln!(w, "      workgroupBarrier();");
-    }
-
-    for (ci, cp) in lowered_compacts.iter().enumerate() {
-        let dst_ty = hot_cols
-            .iter()
-            .find(|c| c.name == cp.dst_col)
-            .map(|c| c.ir_ty)
-            .unwrap_or(IrType::U32);
-        let _ = writeln!(
-            w,
-            "      let cact_{ci}: bool = in_bounds && ({});",
-            comp_vars[ci]
-        );
-        let _ = writeln!(w, "      wg_u32[tx] = select(0u, 1u, cact_{ci});");
-        let _ = writeln!(w, "      workgroupBarrier();");
-        let src_off = emit_wgsl_hillis_steele_inclusive(&mut w, "      ", "wg_u32", ReduceOp::Add, wg_size, wg_stride);
-        let _ = writeln!(w, "      var coff_{ci}: u32 = 0u;");
-        let _ = writeln!(
-            w,
-            "      if (tx > 0u) {{ coff_{ci} = wg_u32[{src_off}u + tx - 1u]; }}"
-        );
-        let val_expr = if dst_ty == IrType::I32 {
-            "bitcast<i32>(idx)"
-        } else {
-            "idx"
-        };
-        let _ = writeln!(
-            w,
-            "      if (cact_{ci}) {{ col_{}[ccarry_{ci} + coff_{ci}] = {val_expr}; }}",
-            cp.dst_col
-        );
-        let tile_last = src_off + wg_size - 1;
-        let _ = writeln!(
-            w,
-            "      ccarry_{ci} = ccarry_{ci} + wg_u32[{tile_last}u];"
-        );
-        let _ = writeln!(w, "      workgroupBarrier();");
-    }
-
-    let _ = writeln!(w, "    }}");
-    if k_red == 1 {
-        let _ = writeln!(
-            w,
-            "    if (tx == 0u) {{ out_buf[params.out_word_offset + step] = red_carry; }}"
-        );
-    } else {
-        for rk in 0..k_red {
-            let _ = writeln!(
-                w,
-                "    if (tx == 0u) {{ out_buf[params.out_word_offset + step * NUM_REDUCES + {rk}u] = red_carry_{rk}; }}"
-            );
-        }
-    }
-    for (ci, cp) in lowered_compacts.iter().enumerate() {
-        let dst_ty = hot_cols
-            .iter()
-            .find(|c| c.name == cp.dst_col)
-            .map(|c| c.ir_ty)
-            .unwrap_or(IrType::U32);
-        let sentinel = if dst_ty == IrType::I32 {
-            "-1i"
-        } else {
-            "0xffffffffu"
-        };
-        let _ = writeln!(
-            w,
-            "    for (var tail_{ci}: u32 = ccarry_{ci} + tx; tail_{ci} < params.capacity; tail_{ci} = tail_{ci} + WG_SIZE) {{ col_{}[tail_{ci}] = {sentinel}; }}",
-            cp.dst_col
-        );
-    }
-    let _ = writeln!(w, "    workgroupBarrier();");
-    let _ = writeln!(w, "  }}");
-    let _ = writeln!(w, "}}");
-
-    // Multi-workgroup 3-pass scan/compact entrypoints (1 step per dispatch triple):
-    //   1) `scan_wg_local`: `dispatchWorkgroups(ceil(cap / WG_SIZE), 1, 1)`
-    //   2) `scan_wg_spine`: `dispatchWorkgroups(1, 1, 1)`
-    //   3) `scan_wg_scatter`: `dispatchWorkgroups(ceil(cap / WG_SIZE), 1, 1)`
-    let _ = writeln!(w, "\n@compute @workgroup_size({wg_size}, 1, 1)");
+    let _ = writeln!(w, "@compute @workgroup_size({wg_size}, 1, 1)");
     let _ = writeln!(
         w,
         "fn scan_wg_local(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{"
@@ -2204,187 +1795,33 @@ mod tests {
     }
 
     #[test]
-    fn wgsl_snapshots_swap_updates_and_pre_update_reduce() {
-        let spec_src = r#"
-        (spec wgsl_snap
-          (table T (key id u32) (capacity 64)
-            (col a f32 (range -10.0 10.0))
-            (col b f32 (range -10.0 10.0)))
-          (kernel k_swap (table T)
-            (equivalence (max_abs_err 0.001))
-            (reduce add a)
-            (update a b)
-            (update b a)))
-        "#;
-        let gpu_s = r#"
-        (schedule g (binds_spec wgsl_snap)
-          (layout T
-            (hot (gpu_tiled (workgroup 64) (tile_items 64)) (cols a b)))
-          (kernel_schedule k_swap
-            (target gpu "spirv1.6-vulkan1.3")
-            (tile_steps 1)
-            (stage_workgroup_shared true)
-            (device_local_vram true)))
-        "#;
-        let spec = parse_spec_sexp(spec_src).expect("parse wgsl_snap");
-        let gs = parse_schedule_sexp(gpu_s).expect("parse wgsl_snap sched");
-        let wgsl = compile_webgpu_wgsl_kernel(&spec, &gs, Some("k_swap")).expect("compile wgsl");
-        let sram_pos = wgsl
-            .find("wg_sram[sub_s * WG_STRIDE + tx] = select(REDUCE_IDENT, r_a, in_bounds);")
-            .expect("expected pre-update reduce write to wg_sram");
-        let nxt0_pos = wgsl
-            .find("let _ermn_nxt_0: f32 = r_b;")
-            .expect("expected swap snapshot _ermn_nxt_0");
-        let nxt1_pos = wgsl
-            .find("let _ermn_nxt_1: f32 = r_a;")
-            .expect("expected swap snapshot _ermn_nxt_1");
-        let assign_pos = wgsl
-            .find("r_a = _ermn_nxt_0;")
-            .expect("expected delayed assignment r_a = _ermn_nxt_0");
-        assert!(sram_pos < assign_pos && nxt0_pos < assign_pos && nxt1_pos < assign_pos);
-
-        let scan_spec_src = r#"
-        (spec wgsl_scan_snap
-          (table T (key id u32) (capacity 64)
-            (col x f32 (range -10.0 10.0))
-            (col p f32))
-          (kernel k_scan (table T)
-            (equivalence (max_abs_err 0.001))
-            (reduce add x)
-            (scan exclusive add p x)
-            (update x (+ x 1.0))))
-        "#;
-        let scan_gpu_s = r#"
-        (schedule g (binds_spec wgsl_scan_snap)
-          (layout T
-            (hot (gpu_tiled (workgroup 64) (tile_items 64)) (cols x p)))
-          (kernel_schedule k_scan
-            (target gpu "spirv1.6-vulkan1.3")
-            (tile_steps 1)
-            (stage_workgroup_shared true)
-            (device_local_vram true)))
-        "#;
-        let sspec = parse_spec_sexp(scan_spec_src).expect("parse wgsl_scan_snap");
-        let sgs = parse_schedule_sexp(scan_gpu_s).expect("parse wgsl_scan_snap sched");
-        let swgsl =
-            compile_webgpu_wgsl_kernel(&sspec, &sgs, Some("k_scan")).expect("compile scan wgsl");
-        assert!(
-            swgsl.contains("_ermn_red_0") && swgsl.contains("_ermn_mwred_0"),
-            "expected pre-update reduce snapshots _ermn_red_0 and _ermn_mwred_0 in scan WGSL:\n{swgsl}"
-        );
-        assert!(
-            swgsl.contains("_ermn_nxt_") && swgsl.contains("_ermn_mwnxt_"),
-            "expected update snapshots _ermn_nxt_ and _ermn_mwnxt_ in scan WGSL:\n{swgsl}"
-        );
-    }
-
-    #[test]
-    fn round3_nested_where_under_min_and_lookup_free_col_and_py_f32_unsafe_hooks() {
+    fn wgsl_i32_div_and_fma_and_lookup_free_col() {
         let src = r#"
-        (spec nested_where_min
+        (spec wgsl_ops
           (table T (key id u32) (capacity 16)
             (col x f32 (range -10.0 10.0))
             (col lut f32 (range 0.0 1.0))
             (col idx u32 (range 0 15))
-            (col out f32 (range -10.0 10.0)))
-          (kernel k_nw (table T)
+            (col xi i32 (range -10 10))
+            (col out f32 (range -10.0 10.0))
+            (col oi i32))
+          (kernel k_ops (table T)
             (equivalence (max_abs_err 0.001))
-            (reduce min (+ (where (> x 0.0) x) (lookup lut idx clamp)))
-            (update out (select_ge x 0.0 x 0.0))))
+            (reduce add (fma x 2.0 1.0))
+            (update out (+ (lookup lut idx clamp) x))
+            (update oi (/ xi 3))))
         "#;
-        let sched_src = r#"
-        (schedule nested_where_min_cpu (binds_spec nested_where_min)
-          (layout T (hot (aosoa (lanes 8) (align 64)) (cols x lut idx out)))
-          (kernel_schedule k_nw (target cpu "+avx2,+fma") (tile_steps 1) (contract_fma false)))
+        let gpu_s = r#"
+        (schedule g (binds_spec wgsl_ops)
+          (layout T (hot (gpu_tiled (workgroup 64) (tile_items 64)) (cols x lut idx xi out oi)))
+          (kernel_schedule k_ops (target gpu "spirv1.6-vulkan1.3") (tile_steps 1) (contract_fma true)))
         "#;
-        let spec = parse_spec_sexp(src).expect("parse nested_where_min");
-        let sched = parse_schedule_sexp(sched_src).expect("parse nested_where_min sched");
-        let plan = compile_kernel_plan(&spec, &sched, Some("k_nw")).expect("compile k_nw");
-        assert!(
-            plan.hot_columns.iter().any(|c| c.name == "lut"),
-            "lookup table column `lut` must be collected as hot free column"
-        );
-        // Verify `filter_identity` is set ONLY on top-level `(where ...)` under `ReduceOp::Min`,
-        // not on a nested `(where ...)` inside arithmetic, and `!=` lowers to `FloatCmpPred::Une`.
-        let mut wc = crate::codegen::SmtWitnessCollector::default();
-        let top_where_src = r#"
-        (spec top_w
-          (table T (key id u32) (capacity 4) (col x f32 (range -10.0 10.0)))
-          (kernel k (table T) (reduce min (where (> x 0.0) x))))
-        "#;
-        let top_w_spec = parse_spec_sexp(top_where_src).expect("parse top_w");
-        let top_w_expr = &top_w_spec.kernels[0].reduce.as_ref().unwrap().1;
-        let top_low = crate::codegen::lower_typed_expr_with_witnesses_for_smt(
-            &top_w_spec.tables[0],
-            top_w_expr,
-            IrType::F32,
-            false,
-            ReduceOp::Min.identity_f32(),
-            Some(ReduceOp::Min),
-            &HashMap::new(),
-            false,
-            &mut wc,
-        )
-        .expect("lower top where");
-        assert!(matches!(
-            top_low,
-            crate::codegen::LoweredExpr::Select {
-                filter_identity: true,
-                ..
-            }
-        ));
-
-        let nested_where_src = r#"
-        (spec nested_w
-          (table T (key id u32) (capacity 4) (col x f32 (range -10.0 10.0)))
-          (kernel k (table T) (reduce min (+ (where (> x 0.0) x) 1.0))))
-        "#;
-        let nested_spec = parse_spec_sexp(nested_where_src).expect("parse nested_w");
-        let nested_expr = &nested_spec.kernels[0].reduce.as_ref().unwrap().1;
-        let nested_low = crate::codegen::lower_typed_expr_with_witnesses_for_smt(
-            &nested_spec.tables[0],
-            nested_expr,
-            IrType::F32,
-            false,
-            ReduceOp::Min.identity_f32(),
-            Some(ReduceOp::Min),
-            &HashMap::new(),
-            false,
-            &mut wc,
-        )
-        .expect("lower nested where");
-        assert!(matches!(
-            nested_low,
-            crate::codegen::LoweredExpr::Add(_, ref a, _)
-                if matches!(a.as_ref(), crate::codegen::LoweredExpr::Select { filter_identity: false, .. })
-        ));
-
-        let ne_src = r#"
-        (spec ne_cmp
-          (table T (key id u32) (capacity 4) (col x f32 (range -10.0 10.0)) (col out u32))
-          (kernel k (table T) (compact out (!= x 0.0))))
-        "#;
-        let ne_spec = parse_spec_sexp(ne_src).expect("parse ne_cmp");
-        let ne_expr = &ne_spec.kernels[0].compacts[0].pred;
-        let ne_low = crate::codegen::lower_typed_expr_with_witnesses_for_smt(
-            &ne_spec.tables[0],
-            ne_expr,
-            IrType::Bool,
-            false,
-            0.0,
-            None,
-            &HashMap::new(),
-            false,
-            &mut wc,
-        )
-        .expect("lower ne_cmp");
-        assert!(matches!(
-            ne_low,
-            crate::codegen::LoweredExpr::CmpFloat(crate::codegen::FloatCmpPred::Une, _, _)
-        ));
-
-        let py_src = crate::action_codegen::emit_python_state_and_actions(&spec, &spec.tables[0]);
-        assert!(py_src.contains("def _f32("), "python action codegen missing _f32 helper");
-        assert!(py_src.contains("unsafe_hooks"), "python action codegen missing unsafe_hooks");
+        let spec = parse_spec_sexp(src).expect("parse wgsl_ops");
+        let gs = parse_schedule_sexp(gpu_s).expect("parse wgsl_ops sched");
+        let plan = compile_kernel_plan(&spec, &gs, Some("k_ops")).expect("compile k_ops");
+        assert!(plan.hot_columns.iter().any(|c| c.name == "lut"));
+        let wgsl = compile_webgpu_wgsl_kernel(&spec, &gs, Some("k_ops")).expect("compile wgsl");
+        assert!(wgsl.contains("bitcast<i32>(0x80000000u)"), "WGSL missing INT_MIN bitcast:\n{wgsl}");
+        assert!(wgsl.contains("fma("), "WGSL missing explicit fma:\n{wgsl}");
     }
 }

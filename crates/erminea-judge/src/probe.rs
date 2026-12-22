@@ -8,6 +8,7 @@
 use crate::action_smt::{emit_action_pre_decls, SmtTranslateCtx};
 use crate::host_proc_smt::build_proc_probe_vc;
 use crate::host_proto_smt::probe_protocol_steps_smt;
+use crate::smt_util::flatten_model;
 use crate::{check_smtlib2_satisfiable, run_smtlib2_query, SmtProofOutcome};
 use erminea_spec::host_proto::HostSpecModule;
 use erminea_spec::{ActionVerifyTier, ScalarType, SpecModule};
@@ -47,8 +48,30 @@ erminea_spec::impl_struct_to_json!(ProbeReport {
     summary,
 });
 
-fn flatten_model(model: &str) -> String {
-    model.split_whitespace().collect::<Vec<_>>().join(" ")
+fn witness_opt(model: &str) -> Option<String> {
+    if model.is_empty() {
+        None
+    } else {
+        Some(flatten_model(model))
+    }
+}
+
+fn eval_probe_outcome(
+    outcome: SmtProofOutcome,
+    err_ctx: &str,
+    on_sat: impl FnOnce(Option<String>) -> ProbeItemReport,
+    on_unsat: impl FnOnce() -> ProbeItemReport,
+) -> Result<Result<ProbeItemReport, ProbeItemReport>, String> {
+    match outcome {
+        SmtProofOutcome::SatCounterexample { model, .. } => Ok(Ok(on_sat(witness_opt(&model)))),
+        SmtProofOutcome::UnsatProved { .. } => Ok(Err(on_unsat())),
+        SmtProofOutcome::SolverUnavailable => {
+            Err("SMT solver (bitwuzla/z3) unavailable".to_string())
+        }
+        SmtProofOutcome::SolverError { solver, detail } => {
+            Err(format!("SMT solver `{solver}` error {err_ctx}: {detail}"))
+        }
+    }
 }
 
 /// Probes a `HostSpecModule` for vacuous `(proc ...)` preconditions, under-constrained scalar
@@ -66,45 +89,32 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
             let pvc = build_proc_probe_vc(spec, proc_def);
             let proc_name = format!("proc::{}", proc_def.name);
 
-            // 1. Precondition satisfiability (vacuity check with concrete witness).
-            match run_smtlib2_query(&pvc.vac_query) {
-                SmtProofOutcome::UnsatProved { .. } => {
+            match eval_probe_outcome(
+                run_smtlib2_query(&pvc.vac_query),
+                &format!("probing proc `{}`", proc_def.name),
+                |wit| ProbeItemReport {
+                    name: proc_name.clone(),
+                    kind: "proc_precondition".to_string(),
+                    status: "satisfiable".to_string(),
+                    witness: wit,
+                    detail: format!("precondition satisfiable ({})", pvc.logic),
+                },
+                || ProbeItemReport {
+                    name: proc_name.clone(),
+                    kind: "proc_precondition".to_string(),
+                    status: "vacuous".to_string(),
+                    witness: None,
+                    detail: "requires precondition is unsatisfiable (contradictory)".to_string(),
+                },
+            )? {
+                Ok(item) => items.push(item),
+                Err(item) => {
                     vacuous_count += 1;
-                    items.push(ProbeItemReport {
-                        name: proc_name,
-                        kind: "proc_precondition".to_string(),
-                        status: "vacuous".to_string(),
-                        witness: None,
-                        detail: "requires precondition is unsatisfiable (contradictory)".to_string(),
-                    });
+                    items.push(item);
                     continue;
-                }
-                SmtProofOutcome::SatCounterexample { model, .. } => {
-                    let wit = if model.is_empty() {
-                        None
-                    } else {
-                        Some(flatten_model(&model))
-                    };
-                    items.push(ProbeItemReport {
-                        name: proc_name.clone(),
-                        kind: "proc_precondition".to_string(),
-                        status: "satisfiable".to_string(),
-                        witness: wit,
-                        detail: format!("precondition satisfiable ({})", pvc.logic),
-                    });
-                }
-                SmtProofOutcome::SolverUnavailable => {
-                    return Err("SMT solver (bitwuzla/z3) unavailable".to_string());
-                }
-                SmtProofOutcome::SolverError { solver, detail } => {
-                    return Err(format!(
-                        "SMT solver `{solver}` error probing proc `{}`: {detail}",
-                        proc_def.name
-                    ));
                 }
             }
 
-            // 2. Postcondition completeness / determinism check.
             if let Some(det_q) = &pvc.ens_det_query {
                 match run_smtlib2_query(det_q) {
                     SmtProofOutcome::UnsatProved { .. } => {
@@ -118,16 +128,11 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
                     }
                     SmtProofOutcome::SatCounterexample { model, .. } => {
                         advisory_count += 1;
-                        let wit = if model.is_empty() {
-                            None
-                        } else {
-                            Some(flatten_model(&model))
-                        };
                         items.push(ProbeItemReport {
                             name: proc_name.clone(),
                             kind: "proc_postcondition".to_string(),
                             status: "under_constrained".to_string(),
-                            witness: wit,
+                            witness: witness_opt(&model),
                             detail: "two distinct return values both satisfy requires && ensures".to_string(),
                         });
                     }
@@ -345,45 +350,33 @@ pub fn probe_spec_module_smt(spec: &SpecModule) -> Result<ProbeReport, String> {
             format!("(and {})", req_smts.join(" "))
         };
 
-        // 1. Precondition satisfiability (invariants(pre) && requires(pre, params)).
         let vac_q = build_pre_query(&format!("(assert {req_conj})"));
-        match run_smtlib2_query(&vac_q) {
-            SmtProofOutcome::SatCounterexample { model, .. } => {
-                items.push(ProbeItemReport {
-                    name: act_label.clone(),
-                    kind: "action_precondition".to_string(),
-                    status: "satisfiable".to_string(),
-                    witness: if model.is_empty() {
-                        None
-                    } else {
-                        Some(flatten_model(&model))
-                    },
-                    detail: "invariants && requires satisfiable on pre-state".to_string(),
-                });
-            }
-            SmtProofOutcome::UnsatProved { .. } => {
+        match eval_probe_outcome(
+            run_smtlib2_query(&vac_q),
+            &format!("probing action `{}`", act.name),
+            |wit| ProbeItemReport {
+                name: act_label.clone(),
+                kind: "action_precondition".to_string(),
+                status: "satisfiable".to_string(),
+                witness: wit,
+                detail: "invariants && requires satisfiable on pre-state".to_string(),
+            },
+            || ProbeItemReport {
+                name: act_label.clone(),
+                kind: "action_precondition".to_string(),
+                status: "vacuous".to_string(),
+                witness: None,
+                detail: "invariants && requires are unsatisfiable (vacuous action)".to_string(),
+            },
+        )? {
+            Ok(item) => items.push(item),
+            Err(item) => {
                 vacuous_count += 1;
-                items.push(ProbeItemReport {
-                    name: act_label.clone(),
-                    kind: "action_precondition".to_string(),
-                    status: "vacuous".to_string(),
-                    witness: None,
-                    detail: "invariants && requires are unsatisfiable (vacuous action)".to_string(),
-                });
+                items.push(item);
                 continue;
-            }
-            SmtProofOutcome::SolverUnavailable => {
-                return Err("SMT solver (bitwuzla/z3) unavailable".to_string());
-            }
-            SmtProofOutcome::SolverError { solver, detail } => {
-                return Err(format!(
-                    "SMT solver `{solver}` error probing action `{}`: {detail}",
-                    act.name
-                ));
             }
         }
 
-        // 2. Guard boundary rejection check (invariants(pre) && !requires(pre, params)).
         if req_smts.is_empty() {
             advisory_count += 1;
             items.push(ProbeItemReport {
@@ -401,11 +394,7 @@ pub fn probe_spec_module_smt(spec: &SpecModule) -> Result<ProbeReport, String> {
                         name: act_label,
                         kind: "action_guard_boundary".to_string(),
                         status: "rejects_invalid_input".to_string(),
-                        witness: if model.is_empty() {
-                            None
-                        } else {
-                            Some(flatten_model(&model))
-                        },
+                        witness: witness_opt(&model),
                         detail: "found pre-state/param witness rejected by requires".to_string(),
                     });
                 }

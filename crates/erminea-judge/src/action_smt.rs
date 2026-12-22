@@ -6,9 +6,12 @@
 //! symbolic witness row `0 <= k < capacity`, proving correctness across ALL capacities `N > 0`
 //! without loop unrolling or quantifiers.
 
+use crate::smt_util::{
+    bv_hex, domain_pred_smt, fp_hex, sat_f32_to_i32_smt, sat_f32_to_u32_smt,
+};
 use crate::{check_smtlib2_satisfiable, run_smtlib2_query, SmtProofOutcome};
 use erminea_spec::{
-    ActionExpr, ActionParam, ActionSpec, ActionVal, ActionVerifyTier, BinIntOp, ColDomain,
+    ActionExpr, ActionParam, ActionSpec, ActionVal, ActionVerifyTier, BinIntOp,
     ColumnSpec, LogicOp, RelOp, ScalarType, SpecModule, StateVarSpec, TableSpec,
 };
 use std::fmt::Write;
@@ -53,14 +56,6 @@ pub(crate) fn smt_sort(ty: ScalarType) -> &'static str {
     }
 }
 
-pub(crate) fn fp_hex(v: f32) -> String {
-    format!("(fp_from_u32 #x{:08x})", v.to_bits())
-}
-
-pub(crate) fn bv_hex(v: u32) -> String {
-    format!("#x{v:08x}")
-}
-
 fn action_val_to_smt(v: ActionVal) -> String {
     match v {
         ActionVal::Bool(b) => if b { "true" } else { "false" }.to_string(),
@@ -78,12 +73,8 @@ fn coerce_smt_scalar(expr_smt: String, from: ScalarType, to: ScalarType) -> Stri
         (ScalarType::U32, ScalarType::I32) | (ScalarType::I32, ScalarType::U32) => expr_smt,
         (ScalarType::U32, ScalarType::F32) => format!("((_ to_fp_unsigned 8 24) RNE {expr_smt})"),
         (ScalarType::I32, ScalarType::F32) => format!("((_ to_fp 8 24) RNE {expr_smt})"),
-        (ScalarType::F32, ScalarType::U32) => format!(
-            "(ite (or (fp.isNaN {expr_smt}) (fp.leq {expr_smt} ((_ to_fp 8 24) #x00000000))) #x00000000 (ite (fp.geq {expr_smt} ((_ to_fp 8 24) #x4f800000)) #xffffffff ((_ fp.to_ubv 32) RTZ {expr_smt})))"
-        ),
-        (ScalarType::F32, ScalarType::I32) => format!(
-            "(ite (fp.isNaN {expr_smt}) #x00000000 (ite (fp.leq {expr_smt} ((_ to_fp 8 24) #xcf000000)) #x80000000 (ite (fp.geq {expr_smt} ((_ to_fp 8 24) #x4f000000)) #x7fffffff ((_ fp.to_sbv 32) RTZ {expr_smt}))))"
-        ),
+        (ScalarType::F32, ScalarType::U32) => sat_f32_to_u32_smt(&expr_smt, false),
+        (ScalarType::F32, ScalarType::I32) => sat_f32_to_i32_smt(&expr_smt, false),
         (ScalarType::Bool, ScalarType::U32 | ScalarType::I32) => {
             format!("(ite {expr_smt} #x00000001 #x00000000)")
         }
@@ -552,16 +543,46 @@ pub(crate) fn range_pred_smt(
     }
 }
 
-pub(crate) fn domain_pred_smt(term: &str, domain: &ColDomain) -> String {
-    match domain {
-        ColDomain::Enum { variants, .. } => {
-            format!("(bvult {term} {})", bv_hex(variants.len() as u32))
-        }
-        ColDomain::Bitflags { all_mask, .. } => {
-            let invalid_mask = !(*all_mask as u32);
-            format!("(= (bvand {term} {}) #x00000000)", bv_hex(invalid_mask))
+fn check_conj_then_blame(
+    clauses: &[(String, String)],
+    mut run_one: impl FnMut(&str) -> SmtProofOutcome,
+    blame_on_non_unsat: bool,
+) -> (bool, Option<String>, SmtProofOutcome) {
+    let all_conj = if clauses.len() == 1 {
+        clauses[0].1.clone()
+    } else {
+        format!(
+            "(and {})",
+            clauses
+                .iter()
+                .map(|(_, e)| e.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    };
+    let outcome = run_one(&all_conj);
+    if matches!(outcome, SmtProofOutcome::UnsatProved { .. }) {
+        return (true, None, outcome);
+    }
+    if !blame_on_non_unsat && !matches!(outcome, SmtProofOutcome::SatCounterexample { .. }) {
+        return (false, None, outcome);
+    }
+    let mut blamed = None;
+    let mut blamed_outcome = outcome;
+    for (label, expr_s) in clauses {
+        let sub = run_one(expr_s);
+        let hit = if blame_on_non_unsat {
+            !matches!(sub, SmtProofOutcome::UnsatProved { .. })
+        } else {
+            matches!(sub, SmtProofOutcome::SatCounterexample { .. })
+        };
+        if hit {
+            blamed = Some(label.clone());
+            blamed_outcome = sub;
+            break;
         }
     }
+    (false, blamed, blamed_outcome)
 }
 
 pub(crate) fn col_range_pred(col: &ColumnSpec, term: &str) -> Option<String> {
@@ -651,52 +672,14 @@ fn prove_init_invariants_for_table(spec: &SpecModule, tbl: &TableSpec) -> Option
         q
     };
 
-    let all_conj = if inv_clauses.len() == 1 {
-        inv_clauses[0].1.clone()
-    } else {
-        format!(
-            "(and {})",
-            inv_clauses
-                .iter()
-                .map(|(_, e)| e.as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-        )
-    };
-
-    let outcome = run_smtlib2_query(&build_query(&all_conj));
-    match outcome {
-        SmtProofOutcome::UnsatProved { .. } => Some(ActionObligationResult {
-            name: format!("init_invariants::{}", tbl.name),
-            passed: true,
-            violated_clause: None,
-            outcome,
-        }),
-        SmtProofOutcome::SatCounterexample { .. } => {
-            let mut blamed = None;
-            let mut blamed_outcome = outcome;
-            for (label, expr_s) in &inv_clauses {
-                let sub = run_smtlib2_query(&build_query(expr_s));
-                if matches!(sub, SmtProofOutcome::SatCounterexample { .. }) {
-                    blamed = Some(label.clone());
-                    blamed_outcome = sub;
-                    break;
-                }
-            }
-            Some(ActionObligationResult {
-                name: format!("init_invariants::{}", tbl.name),
-                passed: false,
-                violated_clause: blamed,
-                outcome: blamed_outcome,
-            })
-        }
-        other => Some(ActionObligationResult {
-            name: format!("init_invariants::{}", tbl.name),
-            passed: false,
-            violated_clause: None,
-            outcome: other,
-        }),
-    }
+    let (passed, violated_clause, outcome) =
+        check_conj_then_blame(&inv_clauses, |e| run_smtlib2_query(&build_query(e)), false);
+    Some(ActionObligationResult {
+        name: format!("init_invariants::{}", tbl.name),
+        passed,
+        violated_clause,
+        outcome,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -937,30 +920,9 @@ fn prove_single_action(
             let _ = writeln!(q, "(get-value (capacity k))");
             q
         };
-        let all_pre = if pre_bound_checks.len() == 1 {
-            pre_bound_checks[0].1.clone()
-        } else {
-            format!(
-                "(and {})",
-                pre_bound_checks
-                    .iter()
-                    .map(|(_, e)| e.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )
-        };
-        let pre_outcome = run_smtlib2_query(&build_pre_bound_q(&all_pre));
-        if !matches!(pre_outcome, SmtProofOutcome::UnsatProved { .. }) {
-            let mut blamed = None;
-            let mut blamed_outcome = pre_outcome;
-            for (lbl, expr_s) in &pre_bound_checks {
-                let sub = run_smtlib2_query(&build_pre_bound_q(expr_s));
-                if !matches!(sub, SmtProofOutcome::UnsatProved { .. }) {
-                    blamed = Some(lbl.clone());
-                    blamed_outcome = sub;
-                    break;
-                }
-            }
+        let (passed, blamed, blamed_outcome) =
+            check_conj_then_blame(&pre_bound_checks, |e| run_smtlib2_query(&build_pre_bound_q(e)), true);
+        if !passed {
             return ActionObligationResult {
                 name: format!("action::{}", act.name),
                 passed: false,
@@ -1066,51 +1028,13 @@ fn prove_single_action(
         q
     };
 
-    let all_conj = if post_checks.len() == 1 {
-        post_checks[0].1.clone()
-    } else {
-        format!(
-            "(and {})",
-            post_checks
-                .iter()
-                .map(|(_, e)| e.as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-        )
-    };
-
-    let outcome = run_smtlib2_query(&build_query(&all_conj));
-    match outcome {
-        SmtProofOutcome::UnsatProved { .. } => ActionObligationResult {
-            name: format!("action::{}", act.name),
-            passed: true,
-            violated_clause: None,
-            outcome,
-        },
-        SmtProofOutcome::SatCounterexample { .. } => {
-            let mut blamed = None;
-            let mut blamed_outcome = outcome;
-            for (label, expr_s) in &post_checks {
-                let sub = run_smtlib2_query(&build_query(expr_s));
-                if matches!(sub, SmtProofOutcome::SatCounterexample { .. }) {
-                    blamed = Some(label.clone());
-                    blamed_outcome = sub;
-                    break;
-                }
-            }
-            ActionObligationResult {
-                name: format!("action::{}", act.name),
-                passed: false,
-                violated_clause: blamed,
-                outcome: blamed_outcome,
-            }
-        }
-        other => ActionObligationResult {
-            name: format!("action::{}", act.name),
-            passed: false,
-            violated_clause: None,
-            outcome: other,
-        },
+    let (passed, violated_clause, outcome) =
+        check_conj_then_blame(&post_checks, |e| run_smtlib2_query(&build_query(e)), false);
+    ActionObligationResult {
+        name: format!("action::{}", act.name),
+        passed,
+        violated_clause,
+        outcome,
     }
 }
 
@@ -1139,48 +1063,20 @@ pub fn prove_spec_actions_smt_with_lock(
         if !state_range_checks.is_empty() {
             let fp_def =
                 "(set-logic QF_BVFP)\n(define-fun fp_from_u32 ((b (_ BitVec 32))) Float32 ((_ to_fp 8 24) b))\n";
-            let all_sr = if state_range_checks.len() == 1 {
-                state_range_checks[0].1.clone()
-            } else {
-                format!(
-                    "(and {})",
-                    state_range_checks
-                        .iter()
-                        .map(|(_, e)| e.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                )
-            };
-            let rq = format!("{fp_def}(assert (not {all_sr}))\n(check-sat)\n");
-            let sr_outcome = check_smtlib2_satisfiable(&rq);
-            if !matches!(sr_outcome, SmtProofOutcome::UnsatProved { .. }) {
-                let mut blamed = None;
-                let mut blamed_outcome = sr_outcome;
-                for (lbl, expr_s) in &state_range_checks {
-                    let sub = check_smtlib2_satisfiable(&format!(
-                        "{fp_def}(assert (not {expr_s}))\n(check-sat)\n"
-                    ));
-                    if !matches!(sub, SmtProofOutcome::UnsatProved { .. }) {
-                        blamed = Some(lbl.clone());
-                        blamed_outcome = sub;
-                        break;
-                    }
-                }
+            let (passed, blamed, blamed_outcome) = check_conj_then_blame(
+                &state_range_checks,
+                |e| check_smtlib2_satisfiable(&format!("{fp_def}(assert (not {e}))\n(check-sat)\n")),
+                true,
+            );
+            if !passed {
                 all_proved = false;
-                obligations.push(ActionObligationResult {
-                    name: "init_state_ranges".to_string(),
-                    passed: false,
-                    violated_clause: blamed,
-                    outcome: blamed_outcome,
-                });
-            } else {
-                obligations.push(ActionObligationResult {
-                    name: "init_state_ranges".to_string(),
-                    passed: true,
-                    violated_clause: None,
-                    outcome: sr_outcome,
-                });
             }
+            obligations.push(ActionObligationResult {
+                name: "init_state_ranges".to_string(),
+                passed,
+                violated_clause: blamed,
+                outcome: blamed_outcome,
+            });
         }
     }
 

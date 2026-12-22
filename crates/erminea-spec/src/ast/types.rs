@@ -491,8 +491,6 @@ pub enum Expr {
         y: Box<Expr>,
         mode: LookupMode,
     },
-    /// Conditional `if a >= b { then_e } else { else_e }`.
-    SelectGe(Box<Expr>, Box<Expr>, Box<Expr>, Box<Expr>),
     /// Bitwise / shift operation on `i32` or `u32`.
     BitOp(BinIntOp, Box<Expr>, Box<Expr>),
     /// Comparison returning `bool` (`=`, `!=`, `<`, `<=`, `>`, `>=`).
@@ -517,32 +515,82 @@ pub enum Expr {
 }
 
 impl Expr {
+    pub fn visit_children(&self, mut f: impl FnMut(&Expr)) {
+        match self {
+            Self::Col(_) | Self::Nb(_) | Self::LitF32(_) | Self::LitInt(_) | Self::LitBool(_) => {}
+            Self::Lookup { idx, .. } => f(idx),
+            Self::Lookup2d { x, y, .. } => {
+                f(x);
+                f(y);
+            }
+            Self::Let(bindings, body) => {
+                for (_, ve) in bindings {
+                    f(ve);
+                }
+                f(body);
+            }
+            Self::Neg(a)
+            | Self::Abs(a)
+            | Self::Sin2Pi(a)
+            | Self::ExpNeg(a)
+            | Self::Sqrt(a)
+            | Self::Log2(a)
+            | Self::Exp2(a)
+            | Self::FractUnit(a)
+            | Self::Not(a)
+            | Self::ToF32(a)
+            | Self::ToI32(a)
+            | Self::ToU32(a)
+            | Self::UnpackU8(a, _) => f(a),
+            Self::PackU8x4(lanes) => {
+                for l in lanes {
+                    f(l);
+                }
+            }
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Min(a, b)
+            | Self::Max(a, b)
+            | Self::BitOp(_, a, b)
+            | Self::Cmp(_, a, b)
+            | Self::Logic(_, a, b)
+            | Self::Where(a, b) => {
+                f(a);
+                f(b);
+            }
+            Self::Fma(a, b, c) | Self::Clamp(a, b, c) | Self::If(a, b, c) => {
+                f(a);
+                f(b);
+                f(c);
+            }
+        }
+    }
+
     pub fn collect_columns(&self, out: &mut Vec<String>) {
         self.collect_columns_scoped(&[], out);
     }
 
     pub fn collect_columns_scoped(&self, bound: &[String], out: &mut Vec<String>) {
+        let mut push_uniq = |name: &str| {
+            if !out.iter().any(|x| x == name) {
+                out.push(name.to_string());
+            }
+        };
         match self {
             Self::Col(c) => {
-                if !bound.iter().any(|b| b == c) && !out.iter().any(|x| x == c) {
-                    out.push(c.clone());
+                if !bound.iter().any(|b| b == c) {
+                    push_uniq(c);
                 }
             }
-            Self::Nb(c) => {
-                if !out.iter().any(|x| x == c) {
-                    out.push(c.clone());
-                }
-            }
+            Self::Nb(c) => push_uniq(c),
             Self::Lookup { col, idx, .. } => {
-                if !out.iter().any(|x| x == col) {
-                    out.push(col.clone());
-                }
+                push_uniq(col);
                 idx.collect_columns_scoped(bound, out);
             }
             Self::Lookup2d { col, x, y, .. } => {
-                if !out.iter().any(|x| x == col) {
-                    out.push(col.clone());
-                }
+                push_uniq(col);
                 x.collect_columns_scoped(bound, out);
                 y.collect_columns_scoped(bound, out);
             }
@@ -554,118 +602,26 @@ impl Expr {
                 }
                 body.collect_columns_scoped(&local_bound, out);
             }
-            Self::LitF32(_) | Self::LitInt(_) | Self::LitBool(_) => {}
-            Self::Neg(a)
-            | Self::Abs(a)
-            | Self::Sin2Pi(a)
-            | Self::ExpNeg(a)
-            | Self::Sqrt(a)
-            | Self::Log2(a)
-            | Self::Exp2(a)
-            | Self::FractUnit(a)
-            | Self::Not(a)
-            | Self::ToF32(a)
-            | Self::ToI32(a)
-            | Self::ToU32(a)
-            | Self::UnpackU8(a, _) => a.collect_columns_scoped(bound, out),
-            Self::PackU8x4(lanes) => {
-                for l in lanes {
-                    l.collect_columns_scoped(bound, out);
-                }
-            }
-            Self::Add(a, b)
-            | Self::Sub(a, b)
-            | Self::Mul(a, b)
-            | Self::Div(a, b)
-            | Self::Min(a, b)
-            | Self::Max(a, b)
-            | Self::BitOp(_, a, b)
-            | Self::Cmp(_, a, b)
-            | Self::Logic(_, a, b)
-            | Self::Where(a, b) => {
-                a.collect_columns_scoped(bound, out);
-                b.collect_columns_scoped(bound, out);
-            }
-            Self::Fma(a, b, c) | Self::Clamp(a, b, c) | Self::If(a, b, c) => {
-                a.collect_columns_scoped(bound, out);
-                b.collect_columns_scoped(bound, out);
-                c.collect_columns_scoped(bound, out);
-            }
-            Self::SelectGe(a, b, t, f) => {
-                a.collect_columns_scoped(bound, out);
-                b.collect_columns_scoped(bound, out);
-                t.collect_columns_scoped(bound, out);
-                f.collect_columns_scoped(bound, out);
-            }
+            _ => self.visit_children(|child| child.collect_columns_scoped(bound, out)),
         }
     }
 
     pub fn collect_lookup_info(&self, cols: &mut Vec<String>, has_2d: &mut bool) {
         match self {
-            Self::Lookup { col, idx, .. } => {
+            Self::Lookup { col, .. } => {
                 if !cols.iter().any(|x| x == col) {
                     cols.push(col.clone());
                 }
-                idx.collect_lookup_info(cols, has_2d);
             }
-            Self::Lookup2d { col, x, y, .. } => {
+            Self::Lookup2d { col, .. } => {
                 *has_2d = true;
                 if !cols.iter().any(|x| x == col) {
                     cols.push(col.clone());
                 }
-                x.collect_lookup_info(cols, has_2d);
-                y.collect_lookup_info(cols, has_2d);
             }
-            Self::Let(bindings, body) => {
-                for (_, ve) in bindings {
-                    ve.collect_lookup_info(cols, has_2d);
-                }
-                body.collect_lookup_info(cols, has_2d);
-            }
-            Self::Col(_) | Self::Nb(_) | Self::LitF32(_) | Self::LitInt(_) | Self::LitBool(_) => {}
-            Self::Neg(a)
-            | Self::Abs(a)
-            | Self::Sin2Pi(a)
-            | Self::ExpNeg(a)
-            | Self::Sqrt(a)
-            | Self::Log2(a)
-            | Self::Exp2(a)
-            | Self::FractUnit(a)
-            | Self::Not(a)
-            | Self::ToF32(a)
-            | Self::ToI32(a)
-            | Self::ToU32(a)
-            | Self::UnpackU8(a, _) => a.collect_lookup_info(cols, has_2d),
-            Self::PackU8x4(lanes) => {
-                for l in lanes {
-                    l.collect_lookup_info(cols, has_2d);
-                }
-            }
-            Self::Add(a, b)
-            | Self::Sub(a, b)
-            | Self::Mul(a, b)
-            | Self::Div(a, b)
-            | Self::Min(a, b)
-            | Self::Max(a, b)
-            | Self::BitOp(_, a, b)
-            | Self::Cmp(_, a, b)
-            | Self::Logic(_, a, b)
-            | Self::Where(a, b) => {
-                a.collect_lookup_info(cols, has_2d);
-                b.collect_lookup_info(cols, has_2d);
-            }
-            Self::Fma(a, b, c) | Self::Clamp(a, b, c) | Self::If(a, b, c) => {
-                a.collect_lookup_info(cols, has_2d);
-                b.collect_lookup_info(cols, has_2d);
-                c.collect_lookup_info(cols, has_2d);
-            }
-            Self::SelectGe(a, b, t, f) => {
-                a.collect_lookup_info(cols, has_2d);
-                b.collect_lookup_info(cols, has_2d);
-                t.collect_lookup_info(cols, has_2d);
-                f.collect_lookup_info(cols, has_2d);
-            }
+            _ => {}
         }
+        self.visit_children(|child| child.collect_lookup_info(cols, has_2d));
     }
 }
 
@@ -802,67 +758,12 @@ impl Stencil2dSpec {
     pub fn neighbor_columns(&self) -> Vec<String> {
         let mut nbs = Vec::new();
         fn walk_nb(e: &Expr, out: &mut Vec<String>) {
-            match e {
-                Expr::Nb(c) => {
-                    if !out.iter().any(|x| x == c) {
-                        out.push(c.clone());
-                    }
-                }
-                Expr::Let(bs, body) => {
-                    for (_, ve) in bs {
-                        walk_nb(ve, out);
-                    }
-                    walk_nb(body, out);
-                }
-                Expr::Col(_) | Expr::LitF32(_) | Expr::LitInt(_) | Expr::LitBool(_) => {}
-                Expr::Lookup { idx, .. } => walk_nb(idx, out),
-                Expr::Lookup2d { x, y, .. } => {
-                    walk_nb(x, out);
-                    walk_nb(y, out);
-                }
-                Expr::Neg(a)
-                | Expr::Abs(a)
-                | Expr::Sin2Pi(a)
-                | Expr::ExpNeg(a)
-                | Expr::Sqrt(a)
-                | Expr::Log2(a)
-                | Expr::Exp2(a)
-                | Expr::FractUnit(a)
-                | Expr::Not(a)
-                | Expr::ToF32(a)
-                | Expr::ToI32(a)
-                | Expr::ToU32(a)
-                | Expr::UnpackU8(a, _) => walk_nb(a, out),
-                Expr::PackU8x4(lanes) => {
-                    for l in lanes {
-                        walk_nb(l, out);
-                    }
-                }
-                Expr::Add(a, b)
-                | Expr::Sub(a, b)
-                | Expr::Mul(a, b)
-                | Expr::Div(a, b)
-                | Expr::Min(a, b)
-                | Expr::Max(a, b)
-                | Expr::BitOp(_, a, b)
-                | Expr::Cmp(_, a, b)
-                | Expr::Logic(_, a, b)
-                | Expr::Where(a, b) => {
-                    walk_nb(a, out);
-                    walk_nb(b, out);
-                }
-                Expr::Fma(a, b, c) | Expr::Clamp(a, b, c) | Expr::If(a, b, c) => {
-                    walk_nb(a, out);
-                    walk_nb(b, out);
-                    walk_nb(c, out);
-                }
-                Expr::SelectGe(a, b, t, f) => {
-                    walk_nb(a, out);
-                    walk_nb(b, out);
-                    walk_nb(t, out);
-                    walk_nb(f, out);
+            if let Expr::Nb(c) = e {
+                if !out.iter().any(|x| x == c) {
+                    out.push(c.clone());
                 }
             }
+            e.visit_children(|child| walk_nb(child, out));
         }
         for (_, le) in &self.step_lets {
             walk_nb(le, &mut nbs);

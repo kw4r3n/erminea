@@ -153,8 +153,9 @@
     }
   </script>
   <script type="module">
+    import { UiFlexBoxLayoutWasm } from "./ui_flex_box_layout_wasm.mjs";
     import {
-      UiFlexBoxLayoutBrowserAuto,
+      UiFlexBoxLayoutWebGpu,
       ACTION_NAMES,
       TILE_STEPS,
     } from "./ui_flex_box_layout_webgpu.mjs";
@@ -367,7 +368,18 @@
       }
     `;
 
-    const flex = await UiFlexBoxLayoutBrowserAuto.create();
+    const flexWasm = await UiFlexBoxLayoutWasm.create();
+    let flexGpu = null;
+    try {
+      flexGpu = await UiFlexBoxLayoutWebGpu.create();
+    } catch (_) {}
+    const flex = {
+      wasm: flexWasm,
+      webgpu: flexGpu,
+      gpuReady: flexGpu !== null,
+      get state() { return flexGpu ? flexGpu.state : wasmArena.state; },
+      applyAction: (...args) => flexGpu ? flexGpu.applyAction(...args) : wasmArena.applyAction(...args),
+    };
     const viewport = document.getElementById("viewport");
     const gpuCanvas = document.getElementById("gpuCanvas");
     const cpuCanvas = document.getElementById("cpuCanvas");
@@ -489,7 +501,7 @@
         primitive: { topology: "triangle-list" },
       });
 
-      if (flex.webgpu.hasTimestamps && !flex.webgpu.isSoftwareAdapter) {
+      if (flex.webgpu.hasTimestamps) {
         guiQuerySet = dev.createQuerySet({ type: "timestamp", count: 4 });
         guiQueryResolve = dev.createBuffer({
           size: 32,
@@ -892,7 +904,7 @@
         try {
           const dev = flex.webgpu.device;
           dev.pushErrorScope("validation");
-          const isSw = Boolean(flex.webgpu.isSoftwareAdapter);
+          const isSw = false;
           if (isSw) {
             offscreenBenchView = dev.createTexture({
               size: [gpuCanvas.width, gpuCanvas.height, 1],

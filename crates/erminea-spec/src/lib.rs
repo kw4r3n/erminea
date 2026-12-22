@@ -17,7 +17,7 @@ pub use action::{
     ActionVerifyTier, ColMutation, InvariantSpec, StateMutation, StateVarSpec,
 };
 pub use ast::{
-    expand_spec_sexp_from_path, parse_expr, parse_spec_sexp, parse_spec_sexp_from_path,
+    parse_expr, parse_spec_sexp, parse_spec_sexp_from_path,
     BinIntOp, ColDomain, ColumnSpec, CompactSpec, DeclarativeProtocolSpec, Expr,
     KernelSpec, LogicOp, LookupMode, ParamSpec, PipelineSpec, ProtocolPred, ProtocolValExpr,
     ReduceOp, RelOp, ScalarType, ScanMode, ScanSpec, SpecModule, Stencil2dSpec, StencilAxis,

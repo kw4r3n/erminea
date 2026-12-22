@@ -108,36 +108,6 @@ def verify_c11_python_and_node_actions(bundle_dir: Path) -> None:
     c_out = subprocess.run([str(c_bin)], check=True, capture_output=True, text=True).stdout.strip()
     assert c_out == "C11_DISCRETE_ACTIONS_OK", c_out
 
-    # 2. Python / NumPy zero-copy
-    spec = importlib.util.spec_from_file_location(
-        "ui_flex_box_layout_bundle", bundle_dir / "ui_flex_box_layout_bundle.py"
-    )
-    assert spec and spec.loader
-    py_mod = importlib.util.module_from_spec(spec)
-    sys.modules["ui_flex_box_layout_bundle"] = py_mod
-    spec.loader.exec_module(py_mod)
-
-    st = py_mod.create_state()
-    cols = {
-        "style_flags": np.array([5, 3, 5, 5], dtype=np.uint32),
-        "min_w": np.array([40, 40, 50, 60], dtype=np.float32),
-        "max_w": np.array([200, 200, 250, 300], dtype=np.float32),
-        "flex_grow": np.ones(4, dtype=np.float32),
-        "parent_slack": np.zeros(4, dtype=np.float32),
-        "computed_w": np.array([100, 100, 120, 140], dtype=np.float32),
-        "computed_h": np.array([62.5, 62.5, 75.0, 87.5], dtype=np.float32),
-        "computed_x": np.zeros(4, dtype=np.float32),
-        "visible_ids": np.full(4, 0xFFFFFFFF, dtype=np.uint32),
-    }
-    assert py_mod.apply_action(st, cols, "select_box", target=1) is True
-    assert py_mod.apply_action(st, cols, "delete_box", target=1) is False  # pinned!
-    assert py_mod.apply_action(st, cols, "toggle_pin", target=1) is True
-    assert py_mod.apply_action(st, cols, "delete_box", target=1) is True
-    assert st["has_selection"] == 0 and int(cols["style_flags"][1]) & 1 == 0
-    assert py_mod.apply_action(st, cols, "select_box", target=1) is False
-    assert py_mod.apply_action(st, cols, "restore_box", target=1) is True
-    assert int(cols["style_flags"][1]) & 1 == 1
-
     # 3. Node.js Wasm linear-memory zero-copy
     node_check = f"""
       import {{ UiFlexBoxLayoutWasm }} from {(bundle_dir / 'ui_flex_box_layout_wasm.mjs').as_uri()!r};

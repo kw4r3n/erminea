@@ -111,7 +111,6 @@ pub struct EvaluatedCandidate {
     pub per_single_step_e2e_dma_ns: Option<f64>,
     pub achieved_gflops: f64,
     pub achieved_bw_gbps: f64,
-    pub ipc: Option<f64>,
     pub bottleneck: BottleneckKind,
 }
 
@@ -159,9 +158,6 @@ pub struct CapacityScalingPoint {
     pub gpu_vram_gflops: f64,
     pub gpu_vram_tflops: f64,
     pub gpu_e2e_dma_ns_per_step: Option<f64>,
-    pub legacy_bar_notree_gpu_ns_per_step: Option<f64>,
-    pub legacy_bar_notree_e2e_ns_per_step: Option<f64>,
-    pub tree_vram_speedup_over_legacy_bar: Option<f64>,
     pub gpu_vram_speedup_over_cpu: f64,
     pub gpu_e2e_dma_speedup_over_cpu: Option<f64>,
     pub silicon_equiv_passed: bool,
@@ -213,7 +209,6 @@ erminea_spec::impl_struct_to_json!(EvaluatedCandidate {
     per_single_step_e2e_dma_ns,
     achieved_gflops,
     achieved_bw_gbps,
-    ipc,
     bottleneck,
 });
 
@@ -258,9 +253,6 @@ erminea_spec::impl_struct_to_json!(CapacityScalingPoint {
     gpu_vram_gflops,
     gpu_vram_tflops,
     gpu_e2e_dma_ns_per_step,
-    legacy_bar_notree_gpu_ns_per_step,
-    legacy_bar_notree_e2e_ns_per_step,
-    tree_vram_speedup_over_legacy_bar,
     gpu_vram_speedup_over_cpu,
     gpu_e2e_dma_speedup_over_cpu,
     silicon_equiv_passed,
@@ -822,7 +814,6 @@ fn evaluate_cpu_candidate(
         per_single_step_e2e_dma_ns: None,
         achieved_gflops: roof.achieved_gflops,
         achieved_bw_gbps: roof.achieved_bw_gbps,
-        ipc: cpu_perf.ipc,
         bottleneck: roof.bottleneck,
     })
 }
@@ -1023,9 +1014,99 @@ fn evaluate_gpu_candidate(
         per_single_step_e2e_dma_ns: per_step_e2e,
         achieved_gflops: roof.achieved_gflops,
         achieved_bw_gbps: roof.achieved_bw_gbps,
-        ipc: None,
         bottleneck: roof.bottleneck,
     })
+}
+
+fn build_cpu_sched(
+    spec: &SpecModule,
+    table: &TableSpec,
+    hot_cols: &[String],
+    cold_cols: &[String],
+    name: String,
+    lanes: u32,
+    ts: usize,
+    approx_mode: SinApproxMode,
+    fma: bool,
+) -> ScheduleModule {
+    let features = detect_cpu_simd_features(lanes);
+    ScheduleModule {
+        name,
+        binds_spec: spec.name.clone(),
+        layouts: vec![LayoutBinding {
+            spec_table: table.name.clone(),
+            hot_columns: hot_cols.to_vec(),
+            cold_columns: cold_cols.to_vec(),
+            hot_layout: PhysicalLayout::AoSoA {
+                lane_width: lanes,
+                align_bytes: 64,
+            },
+        }],
+        kernel_schedules: spec
+            .kernels
+            .iter()
+            .enumerate()
+            .map(|(k_idx, k)| KernelSchedule {
+                kernel_name: k.name.clone(),
+                target: ExecutionTarget::Cpu {
+                    features: features.to_string(),
+                },
+                tile_steps: if k_idx == 0 { ts } else { 1 },
+                contract_fma: fma,
+                stage_workgroup_shared: false,
+                gpu_tree_reduce: false,
+                device_local_vram: false,
+                sin_approx: approx_mode,
+            })
+            .collect(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gpu_sched(
+    spec: &SpecModule,
+    table: &TableSpec,
+    hot_cols: &[String],
+    cold_cols: &[String],
+    name: String,
+    wg: u32,
+    ts: usize,
+    shared: bool,
+    tree_red: bool,
+    dev_local: bool,
+    approx_mode: SinApproxMode,
+    fma: bool,
+) -> ScheduleModule {
+    ScheduleModule {
+        name,
+        binds_spec: spec.name.clone(),
+        layouts: vec![LayoutBinding {
+            spec_table: table.name.clone(),
+            hot_columns: hot_cols.to_vec(),
+            cold_columns: cold_cols.to_vec(),
+            hot_layout: PhysicalLayout::GpuWorkgroupTiled {
+                workgroup_size: wg,
+                tile_items: wg,
+            },
+        }],
+        kernel_schedules: spec
+            .kernels
+            .iter()
+            .enumerate()
+            .map(|(k_idx, k)| KernelSchedule {
+                kernel_name: k.name.clone(),
+                target: ExecutionTarget::Gpu {
+                    triple: "spirv1.6-vulkan1.3".to_string(),
+                },
+                tile_steps: if k_idx == 0 { ts } else { 1 },
+                contract_fma: fma,
+                stage_workgroup_shared: if k_idx == 0 { shared } else { false },
+                gpu_tree_reduce: tree_red,
+                device_local_vram: dev_local,
+                sin_approx: approx_mode,
+            })
+            .collect(),
+    }
 }
 
 /// Runs closed-loop SMT-pruned & Roofline-guided Schedule IR autotuning for `spec`.
@@ -1093,7 +1174,6 @@ pub fn autotune_spec(
         }
 
         for (lanes, ts, (approx_mode, fma)) in cpu_jobs {
-            let features = detect_cpu_simd_features(lanes);
             let sched_name = format!(
                 "{}_cpu_l{}_t{}_{}",
                 spec.name,
@@ -1101,36 +1181,7 @@ pub fn autotune_spec(
                 ts,
                 approx_mode.as_sexp_str()
             );
-            let sched = ScheduleModule {
-                name: sched_name,
-                binds_spec: spec.name.clone(),
-                layouts: vec![LayoutBinding {
-                    spec_table: table.name.clone(),
-                    hot_columns: hot_cols.clone(),
-                    cold_columns: cold_cols.clone(),
-                    hot_layout: PhysicalLayout::AoSoA {
-                        lane_width: lanes,
-                        align_bytes: 64,
-                    },
-                }],
-                kernel_schedules: spec
-                    .kernels
-                    .iter()
-                    .enumerate()
-                    .map(|(k_idx, k)| KernelSchedule {
-                        kernel_name: k.name.clone(),
-                        target: ExecutionTarget::Cpu {
-                            features: features.to_string(),
-                        },
-                        tile_steps: if k_idx == 0 { ts } else { 1 },
-                        contract_fma: fma,
-                        stage_workgroup_shared: false,
-                        gpu_tree_reduce: false,
-                        device_local_vram: false,
-                        sin_approx: approx_mode,
-                    })
-                    .collect(),
-            };
+            let sched = build_cpu_sched(spec, table, &hot_cols, &cold_cols, sched_name, lanes, ts, approx_mode, fma);
 
             match evaluate_cpu_candidate(&tc, spec, table, kernel, &sched, lanes, &mut oracle) {
                 Ok(cand) if cand.silicon_equiv_passed => {
@@ -1199,36 +1250,9 @@ pub fn autotune_spec(
                     red_tag,
                     approx_mode.as_sexp_str()
                 );
-                let sched = ScheduleModule {
-                    name: sched_name,
-                    binds_spec: spec.name.clone(),
-                    layouts: vec![LayoutBinding {
-                        spec_table: table.name.clone(),
-                        hot_columns: hot_cols.clone(),
-                        cold_columns: cold_cols.clone(),
-                        hot_layout: PhysicalLayout::GpuWorkgroupTiled {
-                            workgroup_size: wg,
-                            tile_items: wg,
-                        },
-                    }],
-                    kernel_schedules: spec
-                        .kernels
-                        .iter()
-                        .enumerate()
-                        .map(|(k_idx, k)| KernelSchedule {
-                            kernel_name: k.name.clone(),
-                            target: ExecutionTarget::Gpu {
-                                triple: "spirv1.6-vulkan1.3".to_string(),
-                            },
-                            tile_steps: if k_idx == 0 { ts } else { 1 },
-                            contract_fma: fma,
-                            stage_workgroup_shared: if k_idx == 0 { shared } else { false },
-                            gpu_tree_reduce: tree_red,
-                            device_local_vram: dev_local,
-                            sin_approx: approx_mode,
-                        })
-                        .collect(),
-                };
+                let sched = build_gpu_sched(
+                    spec, table, &hot_cols, &cold_cols, sched_name, wg, ts, shared, tree_red, dev_local, approx_mode, fma,
+                );
 
                 match evaluate_gpu_candidate(
                     &tc,
@@ -1439,31 +1463,10 @@ pub fn sweep_capacities_spec(
                 continue;
             }
             for &ts in cpu_ts_list {
-                let sched = ScheduleModule {
-                    name: format!("cpu_n{cap}_l{lanes}_t{ts}"),
-                    binds_spec: spec.name.clone(),
-                    layouts: vec![LayoutBinding {
-                        spec_table: table.name.clone(),
-                        hot_columns: hot_cols.clone(),
-                        cold_columns: cold_cols.clone(),
-                        hot_layout: PhysicalLayout::AoSoA {
-                            lane_width: lanes,
-                            align_bytes: 64,
-                        },
-                    }],
-                    kernel_schedules: vec![KernelSchedule {
-                        kernel_name: kernel.name.clone(),
-                        target: ExecutionTarget::Cpu {
-                            features: detect_cpu_simd_features(lanes).to_string(),
-                        },
-                        tile_steps: ts,
-                        contract_fma: fma,
-                        stage_workgroup_shared: false,
-                        gpu_tree_reduce: false,
-                        device_local_vram: false,
-                        sin_approx: approx_mode,
-                    }],
-                };
+                let sched = build_cpu_sched(
+                    &spec, table, &hot_cols, &cold_cols,
+                    format!("cpu_n{cap}_l{lanes}_t{ts}"), lanes, ts, approx_mode, fma,
+                );
                 if let Ok(c) =
                     evaluate_cpu_candidate(&tc, &spec, table, kernel, &sched, lanes, &mut oracle)
                 {
@@ -1488,31 +1491,10 @@ pub fn sweep_capacities_spec(
                 continue;
             }
             for &ts in gpu_ts_list {
-                let sched = ScheduleModule {
-                    name: format!("gpu_n{cap}_wg{wg}_t{ts}_vram_sram_tree"),
-                    binds_spec: spec.name.clone(),
-                    layouts: vec![LayoutBinding {
-                        spec_table: table.name.clone(),
-                        hot_columns: hot_cols.clone(),
-                        cold_columns: cold_cols.clone(),
-                        hot_layout: PhysicalLayout::GpuWorkgroupTiled {
-                            workgroup_size: wg,
-                            tile_items: wg,
-                        },
-                    }],
-                    kernel_schedules: vec![KernelSchedule {
-                        kernel_name: kernel.name.clone(),
-                        target: ExecutionTarget::Gpu {
-                            triple: "spirv1.6-vulkan1.3".to_string(),
-                        },
-                        tile_steps: ts,
-                        contract_fma: fma,
-                        stage_workgroup_shared: !is_multi_stage,
-                        gpu_tree_reduce: true,
-                        device_local_vram: true,
-                        sin_approx: approx_mode,
-                    }],
-                };
+                let sched = build_gpu_sched(
+                    &spec, table, &hot_cols, &cold_cols,
+                    format!("gpu_n{cap}_wg{wg}_t{ts}_vram_sram_tree"), wg, ts, !is_multi_stage, true, true, approx_mode, fma,
+                );
                 if let Ok(g) = evaluate_gpu_candidate(
                     &tc, &runner, &spec, table, kernel, &sched, wg, &mut oracle,
                 ) {
@@ -1530,45 +1512,6 @@ pub fn sweep_capacities_spec(
             }
         }
 
-        // 3) Legacy Phase-2 reference (HOST_COHERENT BAR + Flat per-element output without tree reduction)
-        let legacy_wg = if cap >= 64 { 64u32 } else { 32u32 };
-        let legacy_sched = ScheduleModule {
-            name: format!("gpu_n{cap}_wg{legacy_wg}_t64_bar_flat"),
-            binds_spec: spec.name.clone(),
-            layouts: vec![LayoutBinding {
-                spec_table: table.name.clone(),
-                hot_columns: hot_cols.clone(),
-                cold_columns: cold_cols.clone(),
-                hot_layout: PhysicalLayout::GpuWorkgroupTiled {
-                    workgroup_size: legacy_wg,
-                    tile_items: legacy_wg,
-                },
-            }],
-            kernel_schedules: vec![KernelSchedule {
-                kernel_name: kernel.name.clone(),
-                target: ExecutionTarget::Gpu {
-                    triple: "spirv1.6-vulkan1.3".to_string(),
-                },
-                tile_steps: 64,
-                contract_fma: fma,
-                stage_workgroup_shared: true,
-                gpu_tree_reduce: false,
-                device_local_vram: false,
-                sin_approx: approx_mode,
-            }],
-        };
-        let legacy_gpu = evaluate_gpu_candidate(
-            &tc,
-            &runner,
-            &spec,
-            table,
-            kernel,
-            &legacy_sched,
-            legacy_wg,
-            &mut oracle,
-        )
-        .ok();
-
         let Some(cpu_win) = best_cpu else {
             return Err(format!("no valid CPU schedule succeeded at capacity {cap}"));
         };
@@ -1576,11 +1519,6 @@ pub fn sweep_capacities_spec(
             return Err(format!("no valid GPU schedule succeeded at capacity {cap}"));
         };
 
-        let legacy_ns = legacy_gpu.as_ref().map(|l| l.per_single_step_ns);
-        let legacy_e2e = legacy_gpu
-            .as_ref()
-            .and_then(|l| l.per_single_step_e2e_dma_ns);
-        let tree_vs_bar = legacy_ns.map(|lns| lns / gpu_win.per_single_step_ns.max(1e-9));
         let vram_vs_cpu = cpu_win.per_single_step_ns / gpu_win.per_single_step_ns.max(1e-9);
         let e2e_vs_cpu = gpu_win
             .per_single_step_e2e_dma_ns
@@ -1598,9 +1536,6 @@ pub fn sweep_capacities_spec(
             gpu_vram_gflops: gpu_win.achieved_gflops,
             gpu_vram_tflops: gpu_win.achieved_gflops / 1_000.0,
             gpu_e2e_dma_ns_per_step: gpu_win.per_single_step_e2e_dma_ns,
-            legacy_bar_notree_gpu_ns_per_step: legacy_ns,
-            legacy_bar_notree_e2e_ns_per_step: legacy_e2e,
-            tree_vram_speedup_over_legacy_bar: tree_vs_bar,
             gpu_vram_speedup_over_cpu: vram_vs_cpu,
             gpu_e2e_dma_speedup_over_cpu: e2e_vs_cpu,
             silicon_equiv_passed: cpu_win.silicon_equiv_passed && gpu_win.silicon_equiv_passed,

@@ -159,28 +159,16 @@ fn run_autotune_cmd(args: &[String]) -> i32 {
                 idx += 2;
             }
             "--sweep-capacities" => {
-                let Some(val) = args.get(idx + 1) else {
-                    emit_cli_error(
-                        json_out,
-                        "`--sweep-capacities` requires comma-separated integers (e.g. 64,256,1024,4096,16384,65536)",
-                    );
-                    return 1;
-                };
-                let parsed: Result<Vec<usize>, _> = val
-                    .split(',')
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.trim().parse::<usize>())
-                    .collect();
-                match parsed {
-                    Ok(list) if !list.is_empty() && list.iter().all(|&n| n > 0) => {
+                match parse_sweep_capacities_flag(args, idx) {
+                    Ok((list, next_idx)) => {
                         sweep_caps = Some(list);
+                        idx = next_idx;
                     }
-                    _ => {
-                        emit_cli_error(json_out, &format!("invalid `--sweep-capacities {val}`"));
+                    Err(e) => {
+                        emit_cli_error(json_out, &e);
                         return 1;
                     }
                 }
-                idx += 2;
             }
             "--out" => {
                 let Some(val) = args.get(idx + 1) else {
@@ -209,42 +197,17 @@ fn run_autotune_cmd(args: &[String]) -> i32 {
             "--json" => {
                 idx += 1;
             }
-            "--forbid-assumed" => {
-                if saw_lock {
-                    emit_cli_error(
-                        json_out,
-                        "cannot combine `--forbid-assumed` and `--lock-assumed`",
-                    );
-                    return 1;
+            "--forbid-assumed" | "--lock-assumed" => {
+                match parse_assumed_lock_flag(args, idx, &mut saw_forbid, &mut saw_lock) {
+                    Ok((lock, next_idx)) => {
+                        locked_assumed = Some(lock);
+                        idx = next_idx;
+                    }
+                    Err(e) => {
+                        emit_cli_error(json_out, &e);
+                        return 1;
+                    }
                 }
-                saw_forbid = true;
-                locked_assumed = Some(Vec::new());
-                idx += 1;
-            }
-            "--lock-assumed" => {
-                if saw_forbid {
-                    emit_cli_error(
-                        json_out,
-                        "cannot combine `--forbid-assumed` and `--lock-assumed`",
-                    );
-                    return 1;
-                }
-                let Some(val) = args.get(idx + 1) else {
-                    emit_cli_error(
-                        json_out,
-                        "`--lock-assumed` requires comma-separated action names",
-                    );
-                    return 1;
-                };
-                saw_lock = true;
-                locked_assumed = Some(
-                    val.split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect(),
-                );
-                idx += 2;
             }
             other if other.starts_with('-') => {
                 emit_cli_error(json_out, &format!("unknown autotune argument `{other}`"));
@@ -542,42 +505,17 @@ fn run_prove_actions_cmd(args: &[String]) -> i32 {
             "--json" => {
                 i += 1;
             }
-            "--forbid-assumed" => {
-                if saw_lock {
-                    emit_cli_error(
-                        json_out,
-                        "cannot combine `--forbid-assumed` and `--lock-assumed`",
-                    );
-                    return 1;
+            "--forbid-assumed" | "--lock-assumed" => {
+                match parse_assumed_lock_flag(args, i, &mut saw_forbid, &mut saw_lock) {
+                    Ok((lock, next_i)) => {
+                        locked_assumed = Some(lock);
+                        i = next_i;
+                    }
+                    Err(e) => {
+                        emit_cli_error(json_out, &e);
+                        return 1;
+                    }
                 }
-                saw_forbid = true;
-                locked_assumed = Some(Vec::new());
-                i += 1;
-            }
-            "--lock-assumed" => {
-                if saw_forbid {
-                    emit_cli_error(
-                        json_out,
-                        "cannot combine `--forbid-assumed` and `--lock-assumed`",
-                    );
-                    return 1;
-                }
-                let Some(val) = args.get(i + 1) else {
-                    emit_cli_error(
-                        json_out,
-                        "`--lock-assumed` requires comma-separated action names",
-                    );
-                    return 1;
-                };
-                saw_lock = true;
-                locked_assumed = Some(
-                    val.split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect(),
-                );
-                i += 2;
             }
             other if other.starts_with('-') => {
                 emit_cli_error(json_out, &format!("unknown `prove-actions` option `{other}`"));
@@ -679,7 +617,56 @@ fn emit_cli_error(json_out: bool, msg: &str) {
     }
 }
 
-fn to_pascal_ident(snake: &str) -> String {
+pub(crate) fn parse_sweep_capacities_flag(
+    args: &[String],
+    idx: usize,
+) -> Result<(Vec<usize>, usize), String> {
+    let val = args.get(idx + 1).ok_or_else(|| {
+        "`--sweep-capacities` requires comma-separated integers (e.g. 64,256,1024,4096)"
+            .to_string()
+    })?;
+    let parsed: Result<Vec<usize>, _> = val
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().parse::<usize>())
+        .collect();
+    match parsed {
+        Ok(list) if !list.is_empty() && list.iter().all(|&n| n > 0) => Ok((list, idx + 2)),
+        _ => Err(format!("invalid `--sweep-capacities {val}`")),
+    }
+}
+
+pub(crate) fn parse_assumed_lock_flag(
+    args: &[String],
+    idx: usize,
+    saw_forbid: &mut bool,
+    saw_lock: &mut bool,
+) -> Result<(Vec<String>, usize), String> {
+    if args[idx] == "--forbid-assumed" {
+        if *saw_lock {
+            return Err("cannot combine `--forbid-assumed` and `--lock-assumed`".to_string());
+        }
+        *saw_forbid = true;
+        Ok((Vec::new(), idx + 1))
+    } else {
+        if *saw_forbid {
+            return Err("cannot combine `--forbid-assumed` and `--lock-assumed`".to_string());
+        }
+        let val = args
+            .get(idx + 1)
+            .ok_or_else(|| "`--lock-assumed` requires comma-separated action names".to_string())?;
+        *saw_lock = true;
+        let list = val
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        Ok((list, idx + 2))
+    }
+}
+
+pub(crate) fn to_pascal_ident(snake: &str) -> String {
     let mut out = String::with_capacity(snake.len());
     for part in snake.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()) {
         let mut chars = part.chars();
@@ -850,37 +837,58 @@ fn report_host_text_emitted(
     0
 }
 
-fn run_emit_host_c_cmd(args: &[String]) -> i32 {
+fn prepare_emit_host<'a>(
+    cmd: &str,
+    usage: &str,
+    args: &'a [String],
+) -> Result<
+    (
+        bool,
+        &'a str,
+        erminea_spec::host_proto::HostSpecModule,
+        erminea_spec::host_proto::HostScheduleDef,
+        erminea_judge::host_proto_smt::HostProofReport,
+    ),
+    i32,
+> {
     let (json_out, pos) = split_json_flag(args);
     if pos.iter().any(|a| *a == "-h" || *a == "--help") {
-        eprintln!("Usage: erminea emit-host-c <host_spec.ermn> [host_sched.ermn] <out.h> [--json]");
-        return 0;
+        eprintln!("{usage}");
+        return Err(0);
     }
     if let Some(bad) = pos.iter().find(|a| a.starts_with('-')) {
-        emit_cli_error(json_out, &format!("unknown `emit-host-c` option `{bad}`"));
-        return 1;
+        emit_cli_error(json_out, &format!("unknown `{cmd}` option `{bad}`"));
+        return Err(1);
     }
     let Some((spec_p, sched_p, out_path)) = parse_emit_host_pos_args(&pos) else {
-        emit_cli_error(
-            json_out,
-            "Usage: erminea emit-host-c <host_spec.ermn> [host_sched.ermn] <out.h> [--json]",
-        );
-        return 1;
+        emit_cli_error(json_out, usage);
+        return Err(1);
     };
     if let Err(e) = reject_source_output_path(out_path) {
         emit_cli_error(json_out, &e);
-        return 1;
+        return Err(1);
     }
-    let (spec, sched, rep) = match load_and_prove_host_for_emit(spec_p, sched_p) {
-        Ok(t) => t,
+    match load_and_prove_host_for_emit(spec_p, sched_p) {
+        Ok((spec, sched, rep)) => Ok((json_out, out_path, spec, sched, rep)),
         Err((_, Some(j))) if json_out => {
             println!("{}", erminea_spec::json::to_json_pretty(&j));
-            return 1;
+            Err(1)
         }
         Err((msg, _)) => {
             emit_cli_error(json_out, &msg);
-            return 1;
+            Err(1)
         }
+    }
+}
+
+fn run_emit_host_c_cmd(args: &[String]) -> i32 {
+    let (json_out, out_path, spec, sched, rep) = match prepare_emit_host(
+        "emit-host-c",
+        "Usage: erminea emit-host-c <host_spec.ermn> [host_sched.ermn] <out.h> [--json]",
+        args,
+    ) {
+        Ok(t) => t,
+        Err(rc) => return rc,
     };
     let hdr = host_proto_c::emit_host_protocol_c11_header(&spec, &sched);
     report_host_text_emitted(json_out, out_path, &hdr, &spec, &sched, rep.total_solver_ms)
@@ -930,36 +938,13 @@ export default {fn_name};
 }
 
 fn run_emit_host_wasm_cmd(args: &[String]) -> i32 {
-    let (json_out, pos) = split_json_flag(args);
-    if pos.iter().any(|a| *a == "-h" || *a == "--help") {
-        eprintln!("Usage: erminea emit-host-wasm <host_spec.ermn> [host_sched.ermn] <out.wasm> [--json]");
-        return 0;
-    }
-    if let Some(bad) = pos.iter().find(|a| a.starts_with('-')) {
-        emit_cli_error(json_out, &format!("unknown `emit-host-wasm` option `{bad}`"));
-        return 1;
-    }
-    let Some((spec_p, sched_p, out_path_str)) = parse_emit_host_pos_args(&pos) else {
-        emit_cli_error(
-            json_out,
-            "Usage: erminea emit-host-wasm <host_spec.ermn> [host_sched.ermn] <out.wasm> [--json]",
-        );
-        return 1;
-    };
-    if let Err(e) = reject_source_output_path(out_path_str) {
-        emit_cli_error(json_out, &e);
-        return 1;
-    }
-    let (spec, sched, rep) = match load_and_prove_host_for_emit(spec_p, sched_p) {
+    let (json_out, out_path_str, spec, sched, rep) = match prepare_emit_host(
+        "emit-host-wasm",
+        "Usage: erminea emit-host-wasm <host_spec.ermn> [host_sched.ermn] <out.wasm> [--json]",
+        args,
+    ) {
         Ok(t) => t,
-        Err((_, Some(j))) if json_out => {
-            println!("{}", erminea_spec::json::to_json_pretty(&j));
-            return 1;
-        }
-        Err((msg, _)) => {
-            emit_cli_error(json_out, &msg);
-            return 1;
-        }
+        Err(rc) => return rc,
     };
 
     let (c_src, exports) = match host_proto_c::emit_host_wasm_c_source(&spec, &sched) {
@@ -1263,30 +1248,11 @@ fn parse_spec_sched_flags(
             "--json" => {
                 i += 1;
             }
-            "--forbid-assumed" => {
-                if saw_lock {
-                    return Err("cannot combine `--forbid-assumed` and `--lock-assumed`".to_string());
-                }
-                saw_forbid = true;
-                locked_assumed = Some(Vec::new());
-                i += 1;
-            }
-            "--lock-assumed" => {
-                if saw_forbid {
-                    return Err("cannot combine `--forbid-assumed` and `--lock-assumed`".to_string());
-                }
-                let Some(val) = args.get(i + 1) else {
-                    return Err("`--lock-assumed` requires comma-separated action names".to_string());
-                };
-                saw_lock = true;
-                locked_assumed = Some(
-                    val.split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect(),
-                );
-                i += 2;
+            "--forbid-assumed" | "--lock-assumed" => {
+                let (lock, next_i) =
+                    parse_assumed_lock_flag(args, i, &mut saw_forbid, &mut saw_lock)?;
+                locked_assumed = Some(lock);
+                i = next_i;
             }
             tok if tok.starts_with('-') => {
                 return Err(format!("unknown `{cmd}` option `{tok}`"));
@@ -1415,6 +1381,55 @@ fn run_prove_files(
         }))
     );
     if all_ok { 0 } else { 1 }
+}
+
+fn eval_equiv_json(
+    kernel: &erminea_spec::KernelSpec,
+    plan: &erminea_ir::CompiledKernelPlan,
+    init_cols: &std::collections::HashMap<String, erminea_spec::ColBuffer>,
+    spec_cols: &std::collections::HashMap<String, erminea_spec::ColBuffer>,
+    spec_outs: &[f32],
+    hw_outs: &[f32],
+    hw_col_words: &[Vec<u32>],
+    out_finite: bool,
+    has_reduce: bool,
+) -> (bool, erminea_spec::json::JsonValue) {
+    let max_reduce_err = if has_reduce {
+        max_slice_abs_diff(spec_outs, hw_outs)
+    } else {
+        0.0
+    };
+    let mut col_err_map = BTreeMap::new();
+    for (idx, hc) in plan.hot_columns.iter().enumerate() {
+        let mut after_col = init_cols[&hc.name].clone();
+        after_col.update_from_raw_u32_words(&hw_col_words[idx]);
+        col_err_map.insert(hc.name.clone(), spec_cols[&hc.name].max_abs_diff(&after_col));
+    }
+    let (equiv_ok, red_budget, col_budget, _) = check_kernel_columns_and_reduce_equivalence(
+        kernel,
+        &plan.hot_columns,
+        plan.capacity,
+        plan.tile_steps,
+        spec_outs,
+        hw_outs,
+        max_reduce_err,
+        spec_cols,
+        hw_col_words,
+        out_finite,
+    );
+    let json = erminea_spec::json_val!({
+        "passed": equiv_ok,
+        "steps_compared": plan.tile_steps,
+        "spec_step0_out": spec_outs.first().copied(),
+        "hw_step0_out": hw_outs.first().copied(),
+        "spec_last_step_out": spec_outs.last().copied(),
+        "hw_last_step_out": hw_outs.last().copied(),
+        "max_reduce_step_abs_err": max_reduce_err,
+        "reduce_err_budget": red_budget,
+        "column_max_abs_err": col_err_map,
+        "column_err_budget": col_budget,
+    });
+    (equiv_ok, json)
 }
 
 fn run_judge_files(
@@ -1592,38 +1607,22 @@ fn run_judge_files(
                     }
                 };
 
-                let max_reduce_err = if !plan.all_reduce_ops().is_empty() {
-                    max_slice_abs_diff(&spec_outs, &hw_outs)
-                } else {
-                    0.0
-                };
-
-                let mut col_err_map = BTreeMap::new();
-                for (idx, hc) in plan.hot_columns.iter().enumerate() {
-                    let mut after_col = init_cols[&hc.name].clone();
-                    after_col.update_from_raw_u32_words(&hw_col_words[idx]);
-                    let err = spec_cols[&hc.name].max_abs_diff(&after_col);
-                    col_err_map.insert(hc.name.clone(), err);
-                }
                 let out_finite = hw_outs.iter().all(|v| v.is_finite());
-                let (equiv_ok, red_budget, col_budget, _) =
-                    check_kernel_columns_and_reduce_equivalence(
-                        kernel,
-                        &plan.hot_columns,
-                        plan.capacity,
-                        plan.tile_steps,
-                        &spec_outs,
-                        &hw_outs,
-                        max_reduce_err,
-                        &spec_cols,
-                        &hw_col_words,
-                        out_finite,
-                    );
+                let (equiv_ok, equiv_json) = eval_equiv_json(
+                    kernel,
+                    &plan,
+                    &init_cols,
+                    &spec_cols,
+                    &spec_outs,
+                    &hw_outs,
+                    &hw_col_words,
+                    out_finite,
+                    !plan.all_reduce_ops().is_empty(),
+                );
                 if !equiv_ok {
                     all_ok = false;
                     first_fail_status.get_or_insert("silicon_divergence");
                 }
-
                 let ceiling = cpu_cache_aware_ceiling(plan.working_set_bytes);
                 let roofline = diagnose_roofline(
                     &ceiling,
@@ -1632,7 +1631,6 @@ fn run_judge_files(
                     cpu_perf.total_wall_ns,
                 );
                 let per_step_ns = cpu_perf.per_iter_ns / (plan.tile_steps as f64);
-
                 erminea_spec::json_val!({
                     "all_passed": equiv_ok,
                     "status": if equiv_ok { "verified_on_silicon" } else { "silicon_divergence" },
@@ -1650,18 +1648,7 @@ fn run_judge_files(
                         "flops_per_tiled_call": plan.flops_per_call,
                     },
                     "smt_proof": smt_report,
-                    "equivalence_vs_spec": {
-                        "passed": equiv_ok,
-                        "steps_compared": plan.tile_steps,
-                        "spec_step0_out": spec_outs.first().copied(),
-                        "hw_step0_out": hw_outs.first().copied(),
-                        "spec_last_step_out": spec_outs.last().copied(),
-                        "hw_last_step_out": hw_outs.last().copied(),
-                        "max_reduce_step_abs_err": max_reduce_err,
-                        "reduce_err_budget": red_budget,
-                        "column_max_abs_err": col_err_map,
-                        "column_err_budget": col_budget,
-                    },
+                    "equivalence_vs_spec": equiv_json,
                     "perf": {
                         "per_tiled_call_ns": cpu_perf.per_iter_ns,
                         "per_single_step_ns": per_step_ns,
@@ -1741,34 +1728,18 @@ fn run_judge_files(
                     &all_red_ops,
                     plan.reduce_op,
                 );
-                let num_reds = all_red_ops.len();
-                let max_reduce_err = if num_reds > 0 {
-                    max_slice_abs_diff(&spec_outs, &hw_outs)
-                } else {
-                    0.0
-                };
-
-                let mut col_err_map = BTreeMap::new();
-                for (idx, hc) in plan.hot_columns.iter().enumerate() {
-                    let mut after_col = init_cols[&hc.name].clone();
-                    after_col.update_from_raw_u32_words(&hw_col_words[idx]);
-                    let err = spec_cols[&hc.name].max_abs_diff(&after_col);
-                    col_err_map.insert(hc.name.clone(), err);
-                }
                 let out_finite = gpu_raw_out.iter().all(|v| v.is_finite());
-                let (equiv_ok, red_budget, col_budget, _) =
-                    check_kernel_columns_and_reduce_equivalence(
-                        kernel,
-                        &plan.hot_columns,
-                        plan.capacity,
-                        plan.tile_steps,
-                        &spec_outs,
-                        &hw_outs,
-                        max_reduce_err,
-                        &spec_cols,
-                        &hw_col_words,
-                        out_finite,
-                    );
+                let (equiv_ok, equiv_json) = eval_equiv_json(
+                    kernel,
+                    &plan,
+                    &init_cols,
+                    &spec_cols,
+                    &spec_outs,
+                    &hw_outs,
+                    &hw_col_words,
+                    out_finite,
+                    !all_red_ops.is_empty(),
+                );
                 if !equiv_ok {
                     all_ok = false;
                     first_fail_status.get_or_insert("silicon_divergence");
@@ -1814,18 +1785,7 @@ fn run_judge_files(
                         "flops_per_tiled_call": plan.flops_per_call,
                     },
                     "smt_proof": smt_report,
-                    "equivalence_vs_spec": {
-                        "passed": equiv_ok,
-                        "steps_compared": plan.tile_steps,
-                        "spec_step0_out": spec_outs.first().copied(),
-                        "hw_step0_out": hw_outs.first().copied(),
-                        "spec_last_step_out": spec_outs.last().copied(),
-                        "hw_last_step_out": hw_outs.last().copied(),
-                        "max_reduce_step_abs_err": max_reduce_err,
-                        "reduce_err_budget": red_budget,
-                        "column_max_abs_err": col_err_map,
-                        "column_err_budget": col_budget,
-                    },
+                    "equivalence_vs_spec": equiv_json,
                     "vulkan_perf": {
                         "per_tiled_dispatch_gpu_ns": gpu_perf.per_iter_gpu_ns,
                         "per_single_step_gpu_ns": per_step_gpu_ns,

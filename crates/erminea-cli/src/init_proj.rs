@@ -24,12 +24,7 @@ pub fn run_init_cmd(args: &[String]) -> i32 {
             "--name" => {
                 idx += 1;
                 let Some(v) = rest.get(idx) else {
-                    let msg = "missing `<module_name>` after `--name`";
-                    if json_out {
-                        crate::emit_cli_error(true, msg);
-                    } else {
-                        eprintln!("{msg}");
-                    }
+                    crate::emit_cli_error(json_out, "missing `<module_name>` after `--name`");
                     return 1;
                 };
                 custom_name = Some((*v).to_string());
@@ -38,22 +33,12 @@ pub fn run_init_cmd(args: &[String]) -> i32 {
                 force = true;
             }
             other if other.starts_with('-') => {
-                let msg = format!("unknown option `{other}` in `erminea init`");
-                if json_out {
-                    crate::emit_cli_error(true, &msg);
-                } else {
-                    eprintln!("{msg}");
-                }
+                crate::emit_cli_error(json_out, &format!("unknown option `{other}` in `erminea init`"));
                 return 1;
             }
             pos => {
                 if dir_opt.is_some() {
-                    let msg = format!("unexpected extra positional argument `{pos}` in `erminea init`");
-                    if json_out {
-                        crate::emit_cli_error(true, &msg);
-                    } else {
-                        eprintln!("{msg}");
-                    }
+                    crate::emit_cli_error(json_out, &format!("unexpected extra positional argument `{pos}` in `erminea init`"));
                     return 1;
                 }
                 dir_opt = Some(pos);
@@ -62,12 +47,7 @@ pub fn run_init_cmd(args: &[String]) -> i32 {
         idx += 1;
     }
     let Some(dir_str) = dir_opt else {
-        let msg = "Usage: erminea init <target_dir> [--name <module_name>] [--force] [--json]";
-        if json_out {
-            crate::emit_cli_error(true, msg);
-        } else {
-            eprintln!("{msg}");
-        }
+        crate::emit_cli_error(json_out, "Usage: erminea init <target_dir> [--name <module_name>] [--force] [--json]");
         return 1;
     };
 
@@ -76,12 +56,7 @@ pub fn run_init_cmd(args: &[String]) -> i32 {
         Some(n) => match sanitize_module_name(&n) {
             Ok(s) => s,
             Err(e) => {
-                let msg = format!("invalid `--name`: {e}");
-                if json_out {
-                    crate::emit_cli_error(true, &msg);
-                } else {
-                    eprintln!("{msg}");
-                }
+                crate::emit_cli_error(json_out, &format!("invalid `--name`: {e}"));
                 return 1;
             }
         },
@@ -122,77 +97,24 @@ pub fn run_init_cmd(args: &[String]) -> i32 {
             0
         }
         Err(e) => {
-            if json_out {
-                println!(
-                    "{}",
-                    erminea_spec::json::to_json_pretty(&erminea_spec::json_val!({
-                        "ok": false,
-                        "error": e,
-                    }))
-                );
-            } else {
-                eprintln!("[ERMINEA INIT ERROR] {e}");
-            }
+            crate::emit_cli_error(json_out, &format!("[ERMINEA INIT ERROR] {e}"));
             1
         }
     }
 }
 
 fn is_c11_keyword(s: &str) -> bool {
-    matches!(
-        s.to_ascii_lowercase().as_str(),
-        "alignas"
-            | "alignof"
-            | "auto"
-            | "bool"
-            | "break"
-            | "case"
-            | "char"
-            | "const"
-            | "continue"
-            | "default"
-            | "do"
-            | "double"
-            | "else"
-            | "enum"
-            | "extern"
-            | "false"
-            | "float"
-            | "for"
-            | "goto"
-            | "if"
-            | "inline"
-            | "int"
-            | "long"
-            | "register"
-            | "restrict"
-            | "return"
-            | "short"
-            | "signed"
-            | "sizeof"
-            | "static"
-            | "static_assert"
-            | "struct"
-            | "switch"
-            | "thread_local"
-            | "true"
-            | "typedef"
-            | "union"
-            | "unsigned"
-            | "void"
-            | "volatile"
-            | "while"
-            | "_alignas"
-            | "_alignof"
-            | "_atomic"
-            | "_bool"
-            | "_complex"
-            | "_generic"
-            | "_imaginary"
-            | "_noreturn"
-            | "_static_assert"
-            | "_thread_local"
-    )
+    const KW: &[&str] = &[
+        "alignas", "alignof", "auto", "bool", "break", "case", "char", "const", "continue",
+        "default", "do", "double", "else", "enum", "extern", "false", "float", "for", "goto",
+        "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed",
+        "sizeof", "static", "static_assert", "struct", "switch", "thread_local", "true",
+        "typedef", "union", "unsigned", "void", "volatile", "while", "_alignas", "_alignof",
+        "_atomic", "_bool", "_complex", "_generic", "_imaginary", "_noreturn", "_static_assert",
+        "_thread_local",
+    ];
+    let lower = s.to_ascii_lowercase();
+    KW.contains(&lower.as_str())
 }
 
 fn sanitize_module_name(raw: &str) -> Result<String, String> {
@@ -245,31 +167,13 @@ fn derive_module_name_from_path(p: &Path) -> String {
     }
 }
 
-fn to_pascal_case(snake: &str) -> String {
-    let mut out = String::with_capacity(snake.len() + 5);
-    for seg in snake.split('_').filter(|s| !s.is_empty()) {
-        let mut chars = seg.chars();
-        if let Some(first) = chars.next() {
-            out.push(first.to_ascii_uppercase());
-            for c in chars {
-                out.push(c);
-            }
-        }
-    }
-    if out.is_empty() {
-        "AppCore".to_string()
-    } else {
-        out
-    }
-}
-
 pub fn scaffold_erminea_project(
     target_dir: &Path,
     mod_name: &str,
     force: bool,
 ) -> Result<Vec<PathBuf>, String> {
     let mod_name = sanitize_module_name(mod_name)?;
-    let table_name = format!("{}Table", to_pascal_case(&mod_name));
+    let table_name = format!("{}Table", crate::to_pascal_ident(&mod_name));
 
     let spec_rel = PathBuf::from("spec").join(format!("{mod_name}.spec.ermn"));
     let sched_rel = PathBuf::from("spec").join(format!("{mod_name}.sched.ermn"));

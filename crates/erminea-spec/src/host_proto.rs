@@ -827,13 +827,7 @@ fn load_host_schedule_from_root(
 
     let (table_name, mode, rest_idx) = if first_is_layout {
         let (lay_origin, lay_node) = &spliced[0];
-        let wrap_lay = |e: String| {
-            if lay_origin != root_label {
-                format!("in included `{lay_origin}`: {e}")
-            } else {
-                e
-            }
-        };
+        let wrap_lay = |e: String| wrap_origin(lay_origin, root_label, e);
         let lay = lay_node.as_list().map_err(wrap_lay)?;
         if lay.len() != 3 {
             return Err(wrap_lay(lay_node.err("expected `(layout <Table> (mode <mode>))`")));
@@ -851,13 +845,7 @@ fn load_host_schedule_from_root(
 
     let mut proc_schedules = Vec::new();
     for (origin, extra) in &spliced[rest_idx..] {
-        let wrap = |e: String| {
-            if origin != root_label {
-                format!("in included `{origin}`: {e}")
-            } else {
-                e
-            }
-        };
+        let wrap = |e: String| wrap_origin(origin, root_label, e);
         let pl = extra.as_list().map_err(wrap)?;
         if pl.len() < 2 || pl[0].as_atom().map_err(wrap)? != "proc_schedule" {
             return Err(wrap(extra.err(
@@ -1818,92 +1806,80 @@ pub fn validate_host_spec_and_schedule(
             None
         };
 
-        if let Some(so_tbl) = so_tbl_opt {
+        let check_member = |kind: &str,
+                            name: &str,
+                            ctx_name: &str,
+                            uses: &[HostCapability],
+                            reads: &[String],
+                            writes: &[String],
+                            seen: &mut Vec<String>|
+         -> Result<(), String> {
+            if seen.iter().any(|s| s == name) {
+                return Err(format!("duplicate {kind} `{name}` in single_owner"));
+            }
+            seen.push(name.to_string());
+            let ctx = spec
+                .contexts
+                .iter()
+                .find(|c| c.name == ctx_name)
+                .ok_or_else(|| format!("{kind} `{name}` references unknown context `{ctx_name}`"))?;
+            for cap in uses {
+                if ctx.forbid.contains(cap) {
+                    return Err(format!(
+                        "CapabilityViolation: {kind} `{name}` runs on context `{}` which forbids {:?}",
+                        ctx.name, cap
+                    ));
+                }
+            }
+            for f in reads.iter().chain(writes.iter()) {
+                let Some(so_tbl) = so_tbl_opt else {
+                    return Err(format!(
+                        "stateless {kind} `{name}` cannot access table column `{f}` without a target table"
+                    ));
+                };
+                let fd = so_tbl.find_field(f).ok_or_else(|| {
+                    format!("{kind} `{name}` references unknown field `{f}`")
+                })?;
+                if matches!(fd.ty, HostFieldTy::Array { .. }) {
+                    return Err(format!("single_owner {kind} `{name}` field `{f}` must be scalar"));
+                }
+            }
+            for r in reads {
+                if writes.contains(r) {
+                    return Err(format!(
+                        "RestrictAliasingViolation: {kind} `{name}` lists `{r}` in both `(read ...)` and `(write ...)`"
+                    ));
+                }
+            }
+            Ok(())
+        };
+
+        if so_tbl_opt.is_some() {
             let mut seen_passes = Vec::new();
             for pass in &so.passes {
-                if seen_passes.contains(&pass.name) {
-                    return Err(format!("duplicate pass `{}` in single_owner", pass.name));
-                }
-                seen_passes.push(pass.name.clone());
-                let ctx = spec
-                    .contexts
-                    .iter()
-                    .find(|c| c.name == pass.ctx)
-                    .ok_or_else(|| format!("pass `{}` references unknown context `{}`", pass.name, pass.ctx))?;
-                for cap in &pass.uses {
-                    if ctx.forbid.contains(cap) {
-                        return Err(format!(
-                            "CapabilityViolation: pass `{}` runs on context `{}` which forbids {:?}",
-                            pass.name, ctx.name, cap
-                        ));
-                    }
-                }
-                for f in pass.reads.iter().chain(pass.writes.iter()) {
-                    let fd = so_tbl.find_field(f).ok_or_else(|| {
-                        format!("pass `{}` references unknown field `{f}`", pass.name)
-                    })?;
-                    if matches!(fd.ty, HostFieldTy::Array { .. }) {
-                        return Err(format!(
-                            "single_owner pass `{}` field `{f}` must be scalar",
-                            pass.name
-                        ));
-                    }
-                }
-                for r in &pass.reads {
-                    if pass.writes.contains(r) {
-                        return Err(format!(
-                            "RestrictAliasingViolation: pass `{}` lists `{r}` in both `(read ...)` and `(write ...)`",
-                            pass.name
-                        ));
-                    }
-                }
+                check_member(
+                    "pass",
+                    &pass.name,
+                    &pass.ctx,
+                    &pass.uses,
+                    &pass.reads,
+                    &pass.writes,
+                    &mut seen_passes,
+                )?;
             }
         }
 
         let mut seen_procs = Vec::new();
         for pr in &so.procs {
-            if seen_procs.contains(&pr.name) {
-                return Err(format!("duplicate proc `{}` in single_owner", pr.name));
-            }
-            seen_procs.push(pr.name.clone());
-            let ctx = spec
-                .contexts
-                .iter()
-                .find(|c| c.name == pr.ctx)
-                .ok_or_else(|| format!("proc `{}` references unknown context `{}`", pr.name, pr.ctx))?;
-            for cap in &pr.uses {
-                if ctx.forbid.contains(cap) {
-                    return Err(format!(
-                        "CapabilityViolation: proc `{}` runs on context `{}` which forbids {:?}",
-                        pr.name, ctx.name, cap
-                    ));
-                }
-            }
-            for f in pr.reads.iter().chain(pr.writes.iter()) {
-                let Some(so_tbl) = so_tbl_opt else {
-                    return Err(format!(
-                        "stateless proc `{}` cannot access table column `{f}` without a target table",
-                        pr.name
-                    ));
-                };
-                let fd = so_tbl.find_field(f).ok_or_else(|| {
-                    format!("proc `{}` references unknown field `{f}`", pr.name)
-                })?;
-                if matches!(fd.ty, HostFieldTy::Array { .. }) {
-                    return Err(format!(
-                        "single_owner proc `{}` field `{f}` must be scalar",
-                        pr.name
-                    ));
-                }
-            }
-            for r in &pr.reads {
-                if pr.writes.contains(r) {
-                    return Err(format!(
-                        "RestrictAliasingViolation: proc `{}` lists `{r}` in both `(read ...)` and `(write ...)`",
-                        pr.name
-                    ));
-                }
-            }
+            check_member(
+                "proc",
+                &pr.name,
+                &pr.ctx,
+                &pr.uses,
+                &pr.reads,
+                &pr.writes,
+                &mut seen_procs,
+            )?;
             for (ft_nm, fld_nm) in pr.fk_reads.iter().chain(pr.fk_writes.iter()) {
                 let ft = spec.find_foreign_table(ft_nm).ok_or_else(|| {
                     format!("proc `{}` references unknown foreign_table `{ft_nm}`", pr.name)
@@ -2338,8 +2314,6 @@ pub fn synthesize_proc_loop_schedule_variants(
     }
 
     let mut variants = Vec::new();
-
-    // Variant A: Moderate 2x ILP unroll with compiler vectorization
     variants.push(HostScheduleDef {
         name: format!("{}_u2_auto", base_winner.name),
         table_name: base_winner.table_name.clone(),
@@ -2353,9 +2327,6 @@ pub fn synthesize_proc_loop_schedule_variants(
             })
             .collect(),
     });
-
-    // Variant B: Split-strategy — 4x forced SIMD interleave on data-parallel bulk loops,
-    // 4x auto-ILP on serial/scatter loops, and 4x scalar unroll on early-return search loops
     variants.push(HostScheduleDef {
         name: format!("{}_u4_split_simd", base_winner.name),
         table_name: base_winner.table_name.clone(),
@@ -2375,8 +2346,6 @@ pub fn synthesize_proc_loop_schedule_variants(
             })
             .collect(),
     });
-
-    // Variant C: Aggressive 8x ILP unroll on bulk/scatter loops + compact 2x scalar on early-return search loops
     variants.push(HostScheduleDef {
         name: format!("{}_u8_ilp", base_winner.name),
         table_name: base_winner.table_name.clone(),
@@ -2688,50 +2657,15 @@ mod tests {
     }
 
     #[test]
-    fn round4_host_proto_validation_and_multi_table_synthesis() {
-        let dup_target = r#"
-        (host_spec dup_tgt
-          (table A (cap 4) (field x u32))
-          (table B (cap 4) (field y u32))
-          (context rt (forbid alloc))
-          (single_owner (target A) (target B)
-            (proc p (ctx rt) (returns u32) (return 0))))
-        "#;
-        assert!(load_host_spec_sexp(dup_target).is_err());
-
-        let extra_inv_tok = r#"
-        (host_spec bad_inv
-          (table Ring (cap 4) (field a u32) (field b u32))
-          (context rt (forbid alloc))
-          (protocol P (target Ring)
-            (proof_slots 1)
-            (states Free InFlight)
-            (init Free)
-            (step go (ctx rt) (from Free) (to InFlight) (write a))
-            (invariant no_race (forbid_access_in_state InFlight a b))))
-        "#;
-        assert!(load_host_spec_sexp(extra_inv_tok).is_err());
-
-        let pin_on_step = r#"
-        (host_spec bad_pin
-          (table Ring (cap 4) (field a u32))
-          (context rt (forbid alloc))
-          (protocol P (target Ring)
-            (proof_slots 1)
-            (states Free Busy)
-            (init Free)
-            (step go (ctx rt) (from Free) (to Busy) (pin a) (write a))))
-        "#;
-        assert!(load_host_spec_sexp(pin_on_step).is_err());
-
-        let huge_cap = r#"
-        (host_spec huge_cap
-          (table Ring (cap 5000000000) (field a u32))
-          (context rt (forbid alloc))
-          (single_owner (target Ring)
-            (proc p (ctx rt) (returns u32) (return 0))))
-        "#;
-        assert!(load_host_spec_sexp(huge_cap).is_err());
+    fn host_proto_validation_and_multi_table_synthesis() {
+        for bad in [
+            "(host_spec dup_tgt (table A (cap 4) (field x u32)) (table B (cap 4) (field y u32)) (context rt (forbid alloc)) (single_owner (target A) (target B) (proc p (ctx rt) (returns u32) (return 0))))",
+            "(host_spec bad_inv (table Ring (cap 4) (field a u32) (field b u32)) (context rt (forbid alloc)) (protocol P (target Ring) (proof_slots 1) (states Free InFlight) (init Free) (step go (ctx rt) (from Free) (to InFlight) (write a)) (invariant no_race (forbid_access_in_state InFlight a b))))",
+            "(host_spec bad_pin (table Ring (cap 4) (field a u32)) (context rt (forbid alloc)) (protocol P (target Ring) (proof_slots 1) (states Free Busy) (init Free) (step go (ctx rt) (from Free) (to Busy) (pin a) (write a))))",
+            "(host_spec huge_cap (table Ring (cap 5000000000) (field a u32)) (context rt (forbid alloc)) (single_owner (target Ring) (proc p (ctx rt) (returns u32) (return 0))))",
+        ] {
+            assert!(load_host_spec_sexp(bad).is_err(), "expected error for: {bad}");
+        }
 
         let multi_tbl = r#"
         (host_spec multi_synth

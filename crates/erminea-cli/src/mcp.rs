@@ -8,11 +8,10 @@ use crate::{
     write_lockfile,
 };
 use erminea_ir::host_proto_c;
-use erminea_judge::host_autotune::benchmark_candidates_synthetic;
+use erminea_judge::host_autotune::autotune_host_synthetic;
 use erminea_judge::{prove_host_protocol_smt, prove_spec_actions_smt_with_lock};
 use erminea_spec::host_proto::{
-    load_host_schedule_from_path, load_host_spec_from_path, synthesize_candidate_host_schedules,
-    synthesize_proc_loop_schedule_variants, validate_host_spec_and_schedule,
+    load_host_schedule_from_path, load_host_spec_from_path, validate_host_spec_and_schedule,
 };
 use erminea_spec::json::{parse_json, to_json_compact, JsonValue, ToJson};
 use erminea_spec::{json_val, parse_sexp_many, parse_spec_sexp_from_path};
@@ -92,12 +91,10 @@ fn read_next_message<R: BufRead>(reader: &mut R) -> Result<Option<(Framing, Stri
         if trimmed.is_empty() {
             continue;
         }
-        let first_header = parse_framed_header(trimmed)?;
-        if !first_header.is_header {
+        let (first_is_hdr, mut content_len) = parse_framed_header(trimmed)?;
+        if !first_is_hdr {
             return Ok(Some((Framing::Newline, trimmed.to_string())));
         }
-
-        let mut content_len: Option<usize> = first_header.content_length;
         loop {
             line.clear();
             let hn = reader
@@ -110,8 +107,7 @@ fn read_next_message<R: BufRead>(reader: &mut R) -> Result<Option<(Framing, Stri
             if htrim.is_empty() {
                 break;
             }
-            let next_header = parse_framed_header(htrim)?;
-            if let Some(len) = next_header.content_length {
+            if let (_, Some(len)) = parse_framed_header(htrim)? {
                 content_len = Some(len);
             }
         }
@@ -133,39 +129,22 @@ fn read_next_message<R: BufRead>(reader: &mut R) -> Result<Option<(Framing, Stri
     }
 }
 
-struct ParsedHeader {
-    is_header: bool,
-    content_length: Option<usize>,
-}
-
-fn parse_framed_header(header_line: &str) -> Result<ParsedHeader, String> {
+fn parse_framed_header(header_line: &str) -> Result<(bool, Option<usize>), String> {
     let Some((name, val)) = header_line.split_once(':') else {
-        return Ok(ParsedHeader {
-            is_header: false,
-            content_length: None,
-        });
+        return Ok((false, None));
     };
     let hname = name.trim();
     if hname.eq_ignore_ascii_case("content-type") {
-        return Ok(ParsedHeader {
-            is_header: true,
-            content_length: None,
-        });
+        return Ok((true, None));
     }
     if !hname.eq_ignore_ascii_case("content-length") {
-        return Ok(ParsedHeader {
-            is_header: false,
-            content_length: None,
-        });
+        return Ok((false, None));
     }
     let len = val
         .trim()
         .parse::<usize>()
         .map_err(|e| format!("invalid Content-Length value `{}`: {e}", val.trim()))?;
-    Ok(ParsedHeader {
-        is_header: true,
-        content_length: Some(len),
-    })
+    Ok((true, Some(len)))
 }
 
 fn write_message<W: Write>(writer: &mut W, framing: Framing, payload: &str) -> Result<(), String> {
@@ -604,56 +583,10 @@ fn tool_autotune_host(args: &JsonValue) -> (JsonValue, bool) {
         return (host_proof_report_to_json(&spec.name, None, &rep), true);
     }
 
-    let cands = synthesize_candidate_host_schedules(&spec);
-    let mut results = match benchmark_candidates_synthetic(&spec, &cands, trials) {
-        Ok(r) => r,
+    let (winner, results) = match autotune_host_synthetic(&spec, trials) {
+        Ok(pair) => pair,
         Err(e) => return err_payload(format!("autotune failed: {e}")),
     };
-    let ref_chk = results.first().and_then(|r| r.checksum);
-    if let Some(expected_chk) = ref_chk {
-        for r in &results {
-            if let Some(c) = r.checksum {
-                if c != expected_chk {
-                    return err_payload(format!(
-                        "checksum mismatch between `{}` (0x{:x}) and `{}` (0x{:x})",
-                        results[0].schedule.name, expected_chk, r.schedule.name, c
-                    ));
-                }
-            }
-        }
-    }
-    results.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
-    let Some(mut winner) = results.first().cloned() else {
-        return err_payload("autotune synthesized no candidate schedules".to_string());
-    };
-
-    let stage2_variants = synthesize_proc_loop_schedule_variants(&spec, &winner.schedule);
-    if !stage2_variants.is_empty() {
-        let mut s2 = match benchmark_candidates_synthetic(&spec, &stage2_variants, trials) {
-            Ok(r) => r,
-            Err(e) => return err_payload(format!("autotune stage-2 failed: {e}")),
-        };
-        if let Some(expected_chk) = ref_chk {
-            for r in &s2 {
-                if let Some(c) = r.checksum {
-                    if c != expected_chk {
-                        return err_payload(format!(
-                            "stage-2 checksum mismatch between `{}` (0x{:x}) and `{}` (0x{:x})",
-                            winner.schedule.name, expected_chk, r.schedule.name, c
-                        ));
-                    }
-                }
-            }
-        }
-        s2.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
-        if let Some(best_s2) = s2.first() {
-            if best_s2.median_score < winner.median_score {
-                winner = best_s2.clone();
-            }
-        }
-        results.extend(s2);
-        results.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
-    }
 
     if let Some(p) = out_path {
         if let Err(e) = write_lockfile(p, &winner.schedule.to_sexp_string()) {

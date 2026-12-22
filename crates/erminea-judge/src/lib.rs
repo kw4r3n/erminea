@@ -13,6 +13,7 @@ pub mod host_proc_smt;
 pub mod host_proto_smt;
 pub mod probe;
 pub mod smt_gen;
+pub(crate) mod smt_util;
 
 pub use action_smt::{prove_spec_actions_smt, prove_spec_actions_smt_with_lock, ActionObligationResult, ActionSmtReport};
 pub use host_proto_smt::{prove_host_protocol_smt, HostObligationResult, HostProofReport};

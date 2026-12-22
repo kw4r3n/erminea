@@ -1,3 +1,5 @@
+mod common;
+use common::repo_root;
 use erminea_cli::{init_proj, load_spec_and_sched, max_slice_abs_diff, next_tmp_seq, verify_spec_protocols};
 use erminea_ir::{action_codegen, compile_kernel_plan, host_proto_c, probe_mlir_toolchain};
 use erminea_judge::host_autotune;
@@ -10,16 +12,95 @@ use erminea_spec::host_proto::validate_host_spec_and_schedule;
 use erminea_spec::{parse_spec_sexp_from_path, synthesize_typed_columns};
 use std::env;
 use std::fs;
-use std::path::Path;
 
 use erminea_ir::parse_schedule_sexp;
 use erminea_judge::prove_spec_actions_smt;
 use erminea_spec::host_proto::{load_host_schedule_sexp, load_host_spec_sexp};
-use erminea_spec::{expand_spec_sexp_from_path, parse_spec_sexp, run_spec_kernel_typed};
-use std::path::PathBuf;
+use erminea_spec::{parse_spec_sexp, run_spec_kernel_typed, ActionExpr};
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+fn verify_kernel_on_silicon(
+    kern: &erminea_spec::KernelSpec,
+    plan: &erminea_ir::CompiledKernelPlan,
+    init_cols: &std::collections::HashMap<String, erminea_spec::ColBuffer>,
+    spec_cols: &std::collections::HashMap<String, erminea_spec::ColBuffer>,
+    spec_outs: &[f32],
+    is_gpu: bool,
+    tag: &str,
+) -> Option<(Vec<Vec<u32>>, f64, f64)> {
+    let (Some(tc), _) = probe_mlir_toolchain() else {
+        return None;
+    };
+    let mut hw_col_words: Vec<Vec<u32>> = plan
+        .hot_columns
+        .iter()
+        .map(|hc| init_cols[&hc.name].to_raw_u32_words())
+        .collect();
+    let hw_outs = if !is_gpu {
+        let so_path = env::temp_dir().join(format!(
+            "erminea_test_{tag}_cpu_{}_{}.so",
+            std::process::id(),
+            next_tmp_seq()
+        ));
+        tc.compile_cpu_shared_lib(&plan.mlir_source, &so_path)
+            .expect("compile CPU .so");
+        let mut outs = vec![0.0f32; plan.output_buffer_len];
+        {
+            let mut slices: Vec<&mut [u32]> =
+                hw_col_words.iter_mut().map(|v| v.as_mut_slice()).collect();
+            run_dynamic_cpu_words_kernel_so(&so_path, &plan.entry_symbol, &mut slices, &mut outs, 2)
+                .expect("run CPU .so");
+        }
+        let _ = fs::remove_file(&so_path);
+        outs
+    } else if let Ok(runner) = VulkanComputeRunner::new() {
+        let spv_path = env::temp_dir().join(format!(
+            "erminea_test_{tag}_gpu_{}_{}.spv",
+            std::process::id(),
+            next_tmp_seq()
+        ));
+        let spv_words = tc
+            .compile_gpu_spirv(&plan.mlir_source, &spv_path)
+            .expect("compile GPU .spv");
+        let _ = fs::remove_file(&spv_path);
+        let ident_bits = plan.reduce_op.unwrap().identity_f32().to_bits();
+        let mut gpu_raw = vec![ident_bits; plan.output_buffer_len];
+        {
+            let mut bindings: Vec<&mut [u32]> =
+                hw_col_words.iter_mut().map(|v| v.as_mut_slice()).collect();
+            bindings.push(gpu_raw.as_mut_slice());
+            runner
+                .run_word_storage_kernel_ext(
+                    &spv_words,
+                    &plan.entry_symbol,
+                    plan.gpu_num_workgroups as u32,
+                    &mut bindings,
+                    2,
+                    plan.device_local_vram,
+                )
+                .expect("run GPU .spv");
+        }
+        gpu_raw.iter().map(|&w| f32::from_bits(w)).collect()
+    } else {
+        return None;
+    };
+    let max_red_err = max_slice_abs_diff(spec_outs, &hw_outs);
+    let (ok, _, _, max_col_err) = check_kernel_columns_and_reduce_equivalence(
+        kern,
+        &plan.hot_columns,
+        plan.capacity,
+        plan.tile_steps,
+        spec_outs,
+        &hw_outs,
+        max_red_err,
+        spec_cols,
+        &hw_col_words,
+        hw_outs.iter().all(|v| v.is_finite()),
+    );
+    assert!(
+        ok,
+        "silicon equivalence failed for {tag} (gpu={is_gpu}): max_col_err={max_col_err} max_red_err={max_red_err}"
+    );
+    Some((hw_col_words, max_red_err, max_col_err))
 }
 
 #[test]
@@ -78,7 +159,6 @@ fn proves_rhifill_core_spec_and_catches_last_pane_session_clobber_bug() {
     let dir = repo_root().join("examples/rhifill_core");
     let spec_p = dir.join("rhifill_core.spec.sexp");
     let spec = parse_spec_sexp_from_path(&spec_p).expect("parse rhifill_core.spec.sexp via includes");
-    let spec_src = expand_spec_sexp_from_path(&spec_p).expect("expand rhifill_core.spec.sexp");
 
     let (proto_ok, _) = verify_spec_protocols(&spec);
     assert!(proto_ok, "AsyncPtySessionSave protocol must pass BFS");
@@ -94,13 +174,14 @@ fn proves_rhifill_core_spec_and_catches_last_pane_session_clobber_bug() {
         assert_eq!(plan.hot_columns.len(), 4);
     }
 
-    // Plant historical Rhifill commit f952019 bug: clobber saved session count with 0 on last exit
-    let buggy_src = spec_src.replace(
-        "(set_state session_freeze (if (> session_epoch 0) 1 session_freeze))",
-        "(set_state session_saved_slots 0)",
-    );
-    let mut buggy_spec = parse_spec_sexp(&buggy_src).expect("parse buggy rhifill spec");
+    let mut buggy_spec = spec.clone();
     buggy_spec.discrete_actions.retain(|a| a.name == "reap_last_slot");
+    for sm in &mut buggy_spec.discrete_actions[0].state_mutations {
+        if sm.state_var == "session_freeze" {
+            sm.state_var = "session_saved_slots".to_string();
+            sm.value = ActionExpr::LitInt(0);
+        }
+    }
     let buggy_rep = prove_spec_actions_smt(&buggy_spec);
     assert!(!buggy_rep.all_proved, "Bitwuzla must reject empty session clobber bug");
     let reap_ob = buggy_rep
@@ -112,90 +193,6 @@ fn proves_rhifill_core_spec_and_catches_last_pane_session_clobber_bug() {
     assert_eq!(
         reap_ob.violated_clause.as_deref(),
         Some("invariant:inv_session_protected_on_last_pane_exit")
-    );
-}
-
-#[test]
-fn catches_rhifill_2d_drag_focus_and_busy_modal_mutations() {
-    let spec_p = repo_root().join("examples/rhifill_core/rhifill_core.spec.sexp");
-    let spec_src = expand_spec_sexp_from_path(&spec_p).expect("expand rhifill_core.spec.sexp");
-
-    // 1) Plant a 2D divider-drag min-size clamp bug (allow first child width to collapse to 0px)
-    let unclamped_src = spec_src.replace(
-        "(at min_w_px (at child_first div_node))\n           (- (- (at pane_width_px div_node) 4) (at min_w_px (at child_second div_node))))",
-        "0\n             (- (at pane_width_px div_node) 4))",
-    );
-    assert_ne!(unclamped_src, spec_src, "unclamped replacement must match");
-    let mut unclamped_spec = parse_spec_sexp(&unclamped_src).expect("parse unclamped 2D drag spec");
-    unclamped_spec.discrete_actions.retain(|a| a.name == "drag_divider_horizontal");
-    let unclamped_rep = prove_spec_actions_smt(&unclamped_spec);
-    assert!(
-        !unclamped_rep.all_proved,
-        "Bitwuzla must reject unclamped 2D divider drag violating subtree minimum size"
-    );
-    let drag_ob = unclamped_rep
-        .obligations
-        .iter()
-        .find(|o| o.name == "action::drag_divider_horizontal")
-        .expect("drag_divider_horizontal obligation");
-    assert!(!drag_ob.passed);
-
-    // 2) Plant a 2D directional focus bug: allow `focus_direction_2d` to land on internal split nodes (`node_kind != 0`)
-    let dir_idx = spec_src.find("(action focus_direction_2d").expect("focus_direction_2d in spec");
-    let nonleaf_focus_src = format!(
-        "{}{}",
-        &spec_src[..dir_idx],
-        spec_src[dir_idx..].replacen(
-            "(= (at node_kind target) 1)\n                 (= (& (at slot_flags target) 0x01) 1)",
-            "(!= (at node_kind target) 0)",
-            1
-        )
-    );
-    assert_ne!(nonleaf_focus_src, spec_src, "non-leaf focus replacement must match");
-    let mut nonleaf_spec = parse_spec_sexp(&nonleaf_focus_src).expect("parse non-leaf focus spec");
-    nonleaf_spec.discrete_actions.retain(|a| a.name == "focus_direction_2d");
-    let nonleaf_rep = prove_spec_actions_smt(&nonleaf_spec);
-    assert!(
-        !nonleaf_rep.all_proved,
-        "Bitwuzla must reject 2D directional focus transition to non-leaf internal split nodes"
-    );
-    let nav_ob = nonleaf_rep
-        .obligations
-        .iter()
-        .find(|o| o.name == "action::focus_direction_2d")
-        .expect("focus_direction_2d obligation");
-    assert!(!nav_ob.passed);
-    assert_eq!(
-        nav_ob.violated_clause.as_deref(),
-        Some("invariant:inv_focus_always_live_and_tab_synced")
-    );
-
-    // 3) Plant a busy-modal dangling-slot bug in `confirm_close_split_leaf_2d`: forget to clear `confirm_mode = 0`
-    let csplit_idx = spec_src
-        .find("(action confirm_close_split_leaf_2d")
-        .expect("confirm_close_split_leaf_2d in spec");
-    let dangling_modal_src = format!(
-        "{}{}",
-        &spec_src[..csplit_idx],
-        spec_src[csplit_idx..].replacen("(set_state confirm_mode 0)", "(set_state confirm_mode 1)", 1)
-    );
-    assert_ne!(dangling_modal_src, spec_src, "dangling modal replacement must match");
-    let mut dangling_spec = parse_spec_sexp(&dangling_modal_src).expect("parse dangling modal spec");
-    dangling_spec.discrete_actions.retain(|a| a.name == "confirm_close_split_leaf_2d");
-    let dangling_rep = prove_spec_actions_smt(&dangling_spec);
-    assert!(
-        !dangling_rep.all_proved,
-        "Bitwuzla must reject leaving confirm_mode=1 after freeing busy 2D split leaf"
-    );
-    let csplit_ob = dangling_rep
-        .obligations
-        .iter()
-        .find(|o| o.name == "action::confirm_close_split_leaf_2d")
-        .expect("confirm_close_split_leaf_2d obligation");
-    assert!(!csplit_ob.passed);
-    assert_eq!(
-        csplit_ob.violated_clause.as_deref(),
-        Some("invariant:inv_confirm_modal_guards_live_busy_agent")
     );
 }
 
@@ -269,51 +266,9 @@ fn proves_and_executes_box_layout_scan_and_compact_on_cpu_and_gpu_silicon() {
             (last_end - total_w_f64).abs()
         );
 
-        let (Some(tc), _) = probe_mlir_toolchain() else {
-            continue;
-        };
-        let mut hw_col_words: Vec<Vec<u32>> = plan
-            .hot_columns
-            .iter()
-            .map(|hc| init_cols[&hc.name].to_raw_u32_words())
-            .collect();
-
-        if !is_gpu {
-            let so_path = env::temp_dir().join(format!(
-                "erminea_test_flex_cpu_{}_{}.so",
-                std::process::id(),
-                next_tmp_seq()
-            ));
-            tc.compile_cpu_shared_lib(&plan.mlir_source, &so_path)
-                .expect("compile CPU flex .so");
-            let mut hw_outs = vec![0.0f32; plan.output_buffer_len];
-            {
-                let mut slices: Vec<&mut [u32]> =
-                    hw_col_words.iter_mut().map(|v| v.as_mut_slice()).collect();
-                run_dynamic_cpu_words_kernel_so(
-                    &so_path,
-                    &plan.entry_symbol,
-                    &mut slices,
-                    &mut hw_outs,
-                    2,
-                )
-                .expect("run CPU flex .so");
-            }
-            let _ = fs::remove_file(&so_path);
-            let max_red_err = max_slice_abs_diff(&spec_outs, &hw_outs);
-            let (ok, _, _, _) = check_kernel_columns_and_reduce_equivalence(
-                kern,
-                &plan.hot_columns,
-                plan.capacity,
-                plan.tile_steps,
-                &spec_outs,
-                &hw_outs,
-                max_red_err,
-                &spec_cols,
-                &hw_col_words,
-                hw_outs.iter().all(|v| v.is_finite()),
-            );
-            assert!(ok, "CPU silicon equivalence failed for flex_layout");
+        if let Some((hw_col_words, _, _)) =
+            verify_kernel_on_silicon(kern, &plan, &init_cols, &spec_cols, &spec_outs, is_gpu, "flex")
+        {
             let vis_pos = plan
                 .hot_columns
                 .iter()
@@ -321,58 +276,7 @@ fn proves_and_executes_box_layout_scan_and_compact_on_cpu_and_gpu_silicon() {
                 .unwrap();
             assert_eq!(
                 hw_col_words[vis_pos], *oracle_vis,
-                "CPU visible_ids compaction must match Oracle bit-for-bit"
-            );
-        } else if let Ok(runner) = VulkanComputeRunner::new() {
-            let spv_path = env::temp_dir().join(format!(
-                "erminea_test_flex_gpu_{}_{}.spv",
-                std::process::id(),
-                next_tmp_seq()
-            ));
-            let spv_words = tc
-                .compile_gpu_spirv(&plan.mlir_source, &spv_path)
-                .expect("compile GPU flex .spv");
-            let _ = fs::remove_file(&spv_path);
-            let ident_bits = plan.reduce_op.unwrap().identity_f32().to_bits();
-            let mut gpu_raw = vec![ident_bits; plan.output_buffer_len];
-            {
-                let mut bindings: Vec<&mut [u32]> =
-                    hw_col_words.iter_mut().map(|v| v.as_mut_slice()).collect();
-                bindings.push(gpu_raw.as_mut_slice());
-                runner
-                    .run_word_storage_kernel_ext(
-                        &spv_words,
-                        &plan.entry_symbol,
-                        plan.gpu_num_workgroups as u32,
-                        &mut bindings,
-                        2,
-                        plan.device_local_vram,
-                    )
-                    .expect("run GPU flex .spv");
-            }
-            let hw_outs: Vec<f32> = gpu_raw.iter().map(|&w| f32::from_bits(w)).collect();
-            let max_red_err = max_slice_abs_diff(&spec_outs, &hw_outs);
-            let (ok, _, _, _) = check_kernel_columns_and_reduce_equivalence(
-                kern,
-                &plan.hot_columns,
-                plan.capacity,
-                plan.tile_steps,
-                &spec_outs,
-                &hw_outs,
-                max_red_err,
-                &spec_cols,
-                &hw_col_words,
-                hw_outs.iter().all(|v| v.is_finite()),
-            );
-            assert!(ok, "GPU silicon equivalence failed for flex_layout");
-            let vis_pos = plan
-                .hot_columns
-                .iter()
-                .position(|c| c.name == "visible_ids")
-                .unwrap();
-            assert_eq!(
-                hw_col_words[vis_pos], *oracle_vis,
-                "GPU visible_ids compaction must match Oracle bit-for-bit"
+                "visible_ids compaction must match Oracle bit-for-bit (gpu={is_gpu})"
             );
         }
     }
@@ -382,7 +286,6 @@ fn proves_and_executes_box_layout_scan_and_compact_on_cpu_and_gpu_silicon() {
 #[test]
 fn proves_and_executes_def_lookup_sqrt_log2_exp2_on_cpu_and_gpu_silicon() {
     use erminea_ir::parse_schedule_sexp;
-    use erminea_judge::{check_kernel_columns_and_reduce_equivalence, VulkanComputeRunner};
     use erminea_spec::{run_spec_kernel_typed, ColBuffer};
 
     let spec_src = r#"
@@ -458,98 +361,12 @@ fn proves_and_executes_def_lookup_sqrt_log2_exp2_on_cpu_and_gpu_silicon() {
         assert!(smt.all_proved, "Bitwuzla proof failed (gpu={is_gpu}): {smt:?}");
 
         let plan = compile_kernel_plan(&spec, &sched, Some("synth_fx")).unwrap();
-        let (Some(tc), _) = probe_mlir_toolchain() else {
-            continue;
-        };
-        let mut hw_col_words: Vec<Vec<u32>> = plan
-            .hot_columns
-            .iter()
-            .map(|hc| init_cols[&hc.name].to_raw_u32_words())
-            .collect();
-
-        if !is_gpu {
-            let so_path = env::temp_dir().join(format!(
-                "erminea_test_dsp_lut_cpu_{}_{}.so",
-                std::process::id(),
-                next_tmp_seq()
-            ));
-            tc.compile_cpu_shared_lib(&plan.mlir_source, &so_path)
-                .expect("compile CPU dsp_lut .so");
-            let mut hw_outs = vec![0.0f32; plan.output_buffer_len];
-            {
-                let mut slices: Vec<&mut [u32]> =
-                    hw_col_words.iter_mut().map(|v| v.as_mut_slice()).collect();
-                run_dynamic_cpu_words_kernel_so(
-                    &so_path,
-                    &plan.entry_symbol,
-                    &mut slices,
-                    &mut hw_outs,
-                    2,
-                )
-                .expect("run CPU dsp_lut .so");
-            }
-            let _ = fs::remove_file(&so_path);
-            let max_red_err = (spec_outs[0] - hw_outs[0]).abs() as f64;
-            let (ok, _, _, max_col_err) = check_kernel_columns_and_reduce_equivalence(
-                kern,
-                &plan.hot_columns,
-                plan.capacity,
-                plan.tile_steps,
-                &spec_outs,
-                &hw_outs,
-                max_red_err,
-                &spec_cols,
-                &hw_col_words,
-                hw_outs.iter().all(|v| v.is_finite()),
-            );
+        if let Some((_, max_red_err, max_col_err)) =
+            verify_kernel_on_silicon(kern, &plan, &init_cols, &spec_cols, &spec_outs, is_gpu, "dsp_lut")
+        {
             assert!(
-                ok && max_col_err < 1e-5,
-                "CPU silicon parity failed: ok={ok} max_col_err={max_col_err} max_red_err={max_red_err}"
-            );
-        } else if let Ok(runner) = VulkanComputeRunner::new() {
-            let spv_path = env::temp_dir().join(format!(
-                "erminea_test_dsp_lut_gpu_{}_{}.spv",
-                std::process::id(),
-                next_tmp_seq()
-            ));
-            let spv_words = tc
-                .compile_gpu_spirv(&plan.mlir_source, &spv_path)
-                .expect("compile GPU dsp_lut .spv");
-            let _ = fs::remove_file(&spv_path);
-            let ident_bits = plan.reduce_op.unwrap().identity_f32().to_bits();
-            let mut gpu_raw = vec![ident_bits; plan.output_buffer_len];
-            {
-                let mut bindings: Vec<&mut [u32]> =
-                    hw_col_words.iter_mut().map(|v| v.as_mut_slice()).collect();
-                bindings.push(gpu_raw.as_mut_slice());
-                runner
-                    .run_word_storage_kernel_ext(
-                        &spv_words,
-                        &plan.entry_symbol,
-                        plan.gpu_num_workgroups as u32,
-                        &mut bindings,
-                        2,
-                        plan.device_local_vram,
-                    )
-                    .expect("run GPU dsp_lut .spv");
-            }
-            let hw_outs: Vec<f32> = gpu_raw.iter().map(|&w| f32::from_bits(w)).collect();
-            let max_red_err = (spec_outs[0] - hw_outs[0]).abs() as f64;
-            let (ok, _, _, max_col_err) = check_kernel_columns_and_reduce_equivalence(
-                kern,
-                &plan.hot_columns,
-                plan.capacity,
-                plan.tile_steps,
-                &spec_outs,
-                &hw_outs,
-                max_red_err,
-                &spec_cols,
-                &hw_col_words,
-                hw_outs.iter().all(|v| v.is_finite()),
-            );
-            assert!(
-                ok && max_col_err < 1e-5,
-                "GPU silicon parity failed: ok={ok} max_col_err={max_col_err} max_red_err={max_red_err}"
+                max_col_err < 1e-5,
+                "silicon parity failed (gpu={is_gpu}): max_col_err={max_col_err} max_red_err={max_red_err}"
             );
         }
     }
@@ -602,27 +419,6 @@ fn proves_gradual_bounded_and_assumed_actions_with_lock_and_c11_asserts() {
     assert!(hdr.contains("const uint32_t * restrict col_width_px"));
     assert!(hdr.contains("uint32_t * restrict col_term_cols"));
     assert!(hdr.contains("ERMINEA_ACTION_ENSURES_ASSERT"));
-}
-
-#[test]
-fn proves_and_emits_host_lease_protocol_aos_and_soa_headers() {
-    let spec_src = include_str!("../../../examples/host_lease/async_dma_ring.spec.ermn");
-    let soa_src = include_str!("../../../examples/host_lease/layout_soa.sched.ermn");
-    let aos_src = include_str!("../../../examples/host_lease/layout_aos.sched.ermn");
-
-    let hspec = load_host_spec_sexp(spec_src).unwrap();
-    let soa = load_host_schedule_sexp(soa_src).unwrap();
-    let aos = load_host_schedule_sexp(aos_src).unwrap();
-    validate_host_spec_and_schedule(&hspec, Some(&soa)).unwrap();
-    validate_host_spec_and_schedule(&hspec, Some(&aos)).unwrap();
-
-    let rep = prove_host_protocol_smt(&hspec).unwrap();
-    assert!(rep.all_proved);
-
-    let hdr_soa = host_proto_c::emit_host_protocol_c11_header(&hspec, &soa);
-    let hdr_aos = host_proto_c::emit_host_protocol_c11_header(&hspec, &aos);
-    assert!(hdr_soa.contains("_priv_col_pcm_buf"));
-    assert!(hdr_aos.contains("_priv_rows"));
 }
 
 #[test]

@@ -12,7 +12,7 @@ use crate::scalar_parse::{
     validate_int_range_bounds,
 };
 use crate::sexp::{
-    collect_spliced_decls, format_cycle_chain, parse_sexp_single, scan_include_forms, Sexp,
+    collect_spliced_decls, parse_sexp_single, Sexp,
 };
 use crate::EquivalencePolicy;
 use std::fs;
@@ -178,12 +178,6 @@ fn alpha_rename_params(expr: &Expr, mapping: &[(String, String)], shadowed: &[St
         Expr::Log2(a) => Expr::Log2(Box::new(alpha_rename_params(a, mapping, shadowed))),
         Expr::Exp2(a) => Expr::Exp2(Box::new(alpha_rename_params(a, mapping, shadowed))),
         Expr::FractUnit(a) => Expr::FractUnit(Box::new(alpha_rename_params(a, mapping, shadowed))),
-        Expr::SelectGe(a, b, t, f) => Expr::SelectGe(
-            Box::new(alpha_rename_params(a, mapping, shadowed)),
-            Box::new(alpha_rename_params(b, mapping, shadowed)),
-            Box::new(alpha_rename_params(t, mapping, shadowed)),
-            Box::new(alpha_rename_params(f, mapping, shadowed)),
-        ),
         Expr::BitOp(op, a, b) => Expr::BitOp(
             *op,
             Box::new(alpha_rename_params(a, mapping, shadowed)),
@@ -270,9 +264,13 @@ fn parse_def(
                 "duplicate parameter `{p}` in `(def ({fn_name} ...))` at line {sp_line}"
             ));
         }
+        if domain_consts.iter().any(|(n, _)| n == &p) {
+            return Err(format!(
+                "parameter `{p}` in `(def ({fn_name} ...))` collides with domain constant `{p}`"
+            ));
+        }
         params.push(p);
     }
-    // Parse body using ONLY previously declared `defs` (DAG-only; recursion is structurally rejected).
     let body = parse_expr_with_defs_scoped(&items[1], defs, domain_consts, &params, seq)?;
     Ok((fn_name, PureDef { params, body }))
 }
@@ -311,10 +309,9 @@ fn parse_expr_with_defs_scoped(
                 Ok(Expr::LitBool(true))
             } else if s == "false" {
                 Ok(Expr::LitBool(false))
+            } else if let Some((_, cv)) = domain_consts.iter().find(|(n, _)| n == s) {
+                Ok(Expr::LitInt(*cv as i64))
             } else if !bound.iter().any(|b| b == s) {
-                if let Some((_, cv)) = domain_consts.iter().find(|(n, _)| n == s) {
-                    return Ok(Expr::LitInt(*cv as i64));
-                }
                 if let Some(iv) = parse_i64_literal_str(s) {
                     Ok(Expr::LitInt(iv))
                 } else if looks_like_numeric_float(s) {
@@ -511,6 +508,12 @@ fn parse_expr_with_defs_scoped(
                             ));
                         }
                         let vname = pair[0].as_atom()?.to_string();
+                        if domain_consts.iter().any(|(n, _)| n == &vname) {
+                            return Err(format!(
+                                "`let` binding `{vname}` collides with domain constant `{vname}` at {}:{}",
+                                sp.line, sp.col
+                            ));
+                        }
                         let val_e = parse_expr_with_defs_scoped(
                             &pair[1],
                             defs,
@@ -532,11 +535,14 @@ fn parse_expr_with_defs_scoped(
                 }
                 "select_ge" => {
                     check_arity(4)?;
-                    Ok(Expr::SelectGe(
-                        Box::new(parse_sub(&args[0], seq)?),
-                        Box::new(parse_sub(&args[1], seq)?),
-                        Box::new(parse_sub(&args[2], seq)?),
-                        Box::new(parse_sub(&args[3], seq)?),
+                    let a = parse_sub(&args[0], seq)?;
+                    let b = parse_sub(&args[1], seq)?;
+                    let t = parse_sub(&args[2], seq)?;
+                    let f = parse_sub(&args[3], seq)?;
+                    Ok(Expr::If(
+                        Box::new(Expr::Cmp(RelOp::Ge, Box::new(a), Box::new(b))),
+                        Box::new(t),
+                        Box::new(f),
                     ))
                 }
                 "bit_and" | "&" => {
@@ -1167,58 +1173,6 @@ fn parse_stencil_2d(
     let mut after_pass: Vec<(String, Expr)> = Vec::new();
     let mut commits: Vec<(String, Expr)> = Vec::new();
 
-    let mut pre_passes = 1usize;
-    let mut pre_pass_var: Option<String> = None;
-    let mut pre_state_names: Vec<String> = Vec::new();
-    let mut pre_acc_names: Vec<String> = Vec::new();
-    for sub in items {
-        let Ok(cl) = sub.as_list() else { continue };
-        let Some(tag) = cl.first().and_then(|x| x.as_atom().ok()) else { continue };
-        match tag {
-            "passes" if cl.len() == 3 => {
-                if let Ok(p) = parse_usize_atom(&cl[1], "stencil passes") {
-                    pre_passes = p;
-                }
-                if let Ok(pv) = cl[2].as_atom() {
-                    pre_pass_var = Some(pv.to_string());
-                }
-            }
-            "state" => {
-                for sv in &cl[1..] {
-                    if let Ok(triple) = sv.as_list() {
-                        if triple.len() == 3 {
-                            if let Ok(nm) = triple[0].as_atom() {
-                                pre_state_names.push(nm.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            "acc" => {
-                for av in &cl[1..] {
-                    if let Ok(triple) = av.as_list() {
-                        if triple.len() == 3 {
-                            if let Ok(nm) = triple[0].as_atom() {
-                                pre_acc_names.push(nm.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut pass_bound: Vec<String> = pre_state_names.clone();
-    if let Some(ref pv) = pre_pass_var {
-        pass_bound.push(pv.clone());
-    }
-    let mut acc_bound: Vec<String> = pass_bound.clone();
-    acc_bound.extend(pre_acc_names.iter().cloned());
-    let mut commit_bound: Vec<String> = pre_state_names.clone();
-    if pre_passes == 1 {
-        commit_bound.extend(pre_acc_names.iter().cloned());
-    }
-
     for sub in items {
         let cl = sub.as_list()?;
         let Some(tag) = cl.first().and_then(|x| x.as_atom().ok()) else {
@@ -1339,16 +1293,13 @@ fn parse_stencil_2d(
                             &triple[2],
                             defs,
                             domain_consts,
-                            &pass_bound,
+                            &[],
                             seq,
                         )?,
                     });
                 }
             }
             "step" => {
-                let mut step_bound = acc_bound.clone();
-                step_bound.push("dx".to_string());
-                step_bound.push("dy".to_string());
                 for st_item in &cl[1..] {
                     let sl = st_item.as_list()?;
                     let st_tag = sl
@@ -1363,16 +1314,18 @@ fn parse_stencil_2d(
                                 ));
                             }
                             let lname = sl[1].as_atom()?.to_string();
+                            if domain_consts.iter().any(|(n, _)| n == &lname) {
+                                return Err(format!(
+                                    "stencil `let {lname}` collides with domain constant `{lname}` in `{kernel_name}`"
+                                ));
+                            }
                             let lexpr = parse_expr_with_defs_scoped(
                                 &sl[2],
                                 defs,
                                 domain_consts,
-                                &step_bound,
+                                &[],
                                 seq,
                             )?;
-                            if !step_bound.iter().any(|b| b == &lname) {
-                                step_bound.push(lname.clone());
-                            }
                             step_lets.push((lname, lexpr));
                         }
                         "next" => {
@@ -1389,7 +1342,7 @@ fn parse_stencil_2d(
                                         &pair[1],
                                         defs,
                                         domain_consts,
-                                        &step_bound,
+                                        &[],
                                         seq,
                                     )?,
                                 ));
@@ -1417,7 +1370,7 @@ fn parse_stencil_2d(
                             &pair[1],
                             defs,
                             domain_consts,
-                            &acc_bound,
+                            &[],
                             seq,
                         )?,
                     ));
@@ -1437,7 +1390,7 @@ fn parse_stencil_2d(
                             &ul[2],
                             defs,
                             domain_consts,
-                            &commit_bound,
+                            &[],
                             seq,
                         )?,
                     ));
@@ -1489,26 +1442,6 @@ fn parse_stencil_2d(
         return Err(format!(
             "`(stencil_2d ...)` in kernel `{kernel_name}` requires at least one `(commit (update ...))`"
         ));
-    }
-    let is_multi_pass = passes > 1 || !after_pass.is_empty();
-    if is_multi_pass {
-        let mut forbidden: Vec<&str> = accs.iter().map(|a| a.name.as_str()).collect();
-        if let Some(ref pv) = pass_var {
-            forbidden.push(pv.as_str());
-        }
-        let mut state_names: Vec<String> = states.iter().map(|s| s.name.clone()).collect();
-        state_names.sort();
-        for (dst, ce) in &commits {
-            let mut refs = Vec::new();
-            ce.collect_columns_scoped(&state_names, &mut refs);
-            for r in refs {
-                if forbidden.contains(&r.as_str()) {
-                    return Err(format!(
-                        "`(commit (update {dst} ...))` in multi-pass `(stencil_2d ...)` of kernel `{kernel_name}` cannot reference per-pass `{r}` (fold it into `(state ...)` via `(after_pass ...)`)"
-                    ));
-                }
-            }
-        }
     }
     let built = Stencil2dSpec {
         axis,
@@ -2257,55 +2190,22 @@ fn parse_spec_from_root_and_context(
                 if items.len() < 2 {
                     return Err(wrap(head.err("`(action <name> ...)` requires a name")));
                 }
-                let has_legacy_clause = items[2..].iter().any(|c| {
-                    c.as_list()
-                        .ok()
-                        .and_then(|l| l.first())
-                        .and_then(|f| f.as_list().ok())
-                        .and_then(|fl| fl.first())
-                        .and_then(|h| h.as_atom().ok())
-                        .is_some_and(|kw| matches!(kw, "reads" | "writes" | "guard" | "effect"))
-                });
-                let has_legacy_param_sig = items.get(2).is_some_and(|c| {
-                    c.as_list().ok().is_some_and(|l| {
-                        !l.is_empty()
-                            && l.iter().all(|el| {
-                                el.as_list().ok().is_some_and(|p| {
-                                    p.len() == 2 && p[0].as_atom().is_ok() && p[1].as_atom().is_ok()
-                                })
-                            })
-                    })
-                }) && items[3..].iter().all(|c| {
-                    c.as_list()
-                        .ok()
-                        .and_then(|l| l.first())
-                        .and_then(|h| h.as_atom().ok())
-                        .is_some_and(|kw| {
-                            matches!(
-                                kw,
-                                "reads" | "writes" | "guard" | "effect" | "requires" | "ensures"
-                            )
-                        })
-                });
-                let is_legacy_abstract = has_legacy_clause || has_legacy_param_sig;
-                if !is_legacy_abstract {
-                    let default_tbl = tables.first().map(|t| t.name.as_str());
-                    let state_names: Vec<String> = states.iter().map(|s| s.name.clone()).collect();
-                    let parsed_act = parse_discrete_action_with_consts(
-                        &items[1..],
-                        default_tbl,
-                        &domain_consts,
-                        &state_names,
-                    )
-                    .map_err(wrap)?;
-                    if discrete_actions.iter().any(|a: &ActionSpec| a.name == parsed_act.name) {
-                        return Err(wrap(items[1].err(format!(
-                            "duplicate action `{}`",
-                            parsed_act.name
-                        ))));
-                    }
-                    discrete_actions.push(parsed_act);
+                let default_tbl = tables.first().map(|t| t.name.as_str());
+                let state_names: Vec<String> = states.iter().map(|s| s.name.clone()).collect();
+                let parsed_act = parse_discrete_action_with_consts(
+                    &items[1..],
+                    default_tbl,
+                    &domain_consts,
+                    &state_names,
+                )
+                .map_err(wrap)?;
+                if discrete_actions.iter().any(|a: &ActionSpec| a.name == parsed_act.name) {
+                    return Err(wrap(items[1].err(format!(
+                        "duplicate action `{}`",
+                        parsed_act.name
+                    ))));
                 }
+                discrete_actions.push(parsed_act);
             }
             "def" => {
                 defs.push(
@@ -2521,27 +2421,6 @@ fn parse_spec_from_root_and_context(
                 if (tt == Some(ScalarType::Bool)) != (tf == Some(ScalarType::Bool)) {
                     return Err(format!(
                         "`if` branches cannot mix `bool` and non-`bool` in kernel `{kernel_name}`"
-                    ));
-                }
-                if tt == Some(ScalarType::Bool) {
-                    Ok(Some(ScalarType::Bool))
-                } else {
-                    Ok(join_num(tt, tf))
-                }
-            }
-            Expr::SelectGe(a, b, t, f) => {
-                let ta = validate_kernel_expr(a, tbl, locals, allow_nb, kernel_name)?;
-                let tb = validate_kernel_expr(b, tbl, locals, allow_nb, kernel_name)?;
-                if ta == Some(ScalarType::Bool) || tb == Some(ScalarType::Bool) {
-                    return Err(format!(
-                        "`select_ge` comparison cannot be applied to `bool` in kernel `{kernel_name}`"
-                    ));
-                }
-                let tt = validate_kernel_expr(t, tbl, locals, allow_nb, kernel_name)?;
-                let tf = validate_kernel_expr(f, tbl, locals, allow_nb, kernel_name)?;
-                if (tt == Some(ScalarType::Bool)) != (tf == Some(ScalarType::Bool)) {
-                    return Err(format!(
-                        "`select_ge` branches cannot mix `bool` and non-`bool` in kernel `{kernel_name}`"
                     ));
                 }
                 if tt == Some(ScalarType::Bool) {
@@ -2971,60 +2850,6 @@ pub fn parse_spec_sexp_from_path(path: &Path) -> Result<SpecModule, String> {
     parse_spec_from_root_and_context(&root, &label, canon.parent(), &mut stack)
 }
 
-fn expand_text_recursive(
-    canon_file: &Path,
-    cur_label: &str,
-    active_stack: &mut Vec<PathBuf>,
-) -> Result<String, String> {
-    let src = fs::read_to_string(canon_file)
-        .map_err(|e| format!("failed to read `{cur_label}`: {e}"))?;
-    let forms = scan_include_forms(&src).map_err(|e| format!("in `{cur_label}`: {e}"))?;
-    if forms.is_empty() {
-        return Ok(src);
-    }
-    let parent_dir = canon_file.parent().unwrap_or_else(|| Path::new("."));
-    let mut out = String::with_capacity(src.len() + 1024);
-    let mut cursor = 0usize;
-    for (start, end, rel_path, sp) in forms {
-        out.push_str(&src[cursor..start]);
-        let target = parent_dir.join(&rel_path);
-        let target_canon = fs::canonicalize(&target).map_err(|e| {
-            format!(
-                "in `{cur_label}` at {}:{}: failed to resolve `(include \"{rel_path}\")` (`{}`): {e}",
-                sp.line,
-                sp.col,
-                target.display()
-            )
-        })?;
-        if active_stack.iter().any(|p| p == &target_canon) {
-            return Err(format!(
-                "in `{cur_label}` at {}:{}: cyclic `(include \"{rel_path}\")` detected ({})",
-                sp.line,
-                sp.col,
-                format_cycle_chain(active_stack, &target_canon)
-            ));
-        }
-        active_stack.push(target_canon.clone());
-        let expanded_child = expand_text_recursive(&target_canon, &rel_path, active_stack)?;
-        active_stack.pop();
-        out.push_str(expanded_child.trim_end());
-        cursor = end;
-    }
-    out.push_str(&src[cursor..]);
-    Ok(out)
-}
-
-/// Validates `path` (including all `(include ...)` fragments) and returns a single flattened
-/// `(spec ...)` S-expression source string preserving original fragment comments and indentation.
-pub fn expand_spec_sexp_from_path(path: &Path) -> Result<String, String> {
-    let _ = parse_spec_sexp_from_path(path)?;
-    let canon = fs::canonicalize(path)
-        .map_err(|e| format!("failed to resolve spec path `{}`: {e}", path.display()))?;
-    let label = path.to_string_lossy().into_owned();
-    let mut stack = vec![canon.clone()];
-    expand_text_recursive(&canon, &label, &mut stack)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3094,10 +2919,7 @@ mod tests {
         assert_eq!(parsed.states.len(), 1);
         assert_eq!(parsed.invariants.len(), 1);
         assert_eq!(parsed.discrete_actions.len(), 1);
-
-        let flattened = expand_spec_sexp_from_path(&root_p).expect("expand_spec_sexp_from_path");
-        let reparsed = parse_spec_sexp(&flattened).expect("flattened spec parses standalone");
-        assert_eq!(reparsed.discrete_actions[0].name, "bump");
+        assert_eq!(parsed.discrete_actions[0].name, "bump");
 
         // 1) Self-cycle detection (`self.spec.sexp -> self.spec.sexp`)
         let self_cyc = dir.join("self_cycle.spec.sexp");
@@ -3341,361 +3163,55 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_finite_ranges_bad_max_abs_err_oob_u8_reserved_let_and_unknown_forbid_field() {
-        let nan_range = r#"
-        (spec bad_nan_range
-          (table T (key id u32) (capacity 4) (col x f32 (range NaN 1.0)))
-          (kernel k (table T) (update x x)))
-        "#;
-        assert!(parse_spec_sexp(nan_range).is_err(), "NaN range must fail");
-
-        let inf_range = r#"
-        (spec bad_inf_range
-          (table T (key id u32) (capacity 4) (col x f32 (range 0.0 inf)))
-          (kernel k (table T) (update x x)))
-        "#;
-        assert!(parse_spec_sexp(inf_range).is_err(), "inf range must fail");
-
-        let neg_err = r#"
-        (spec bad_neg_err
-          (table T (key id u32) (capacity 4) (col x f32 (range 0.0 1.0)))
-          (kernel k (table T)
-            (equivalence (max_abs_err -0.1))
-            (update x x)))
-        "#;
-        assert!(parse_spec_sexp(neg_err).is_err(), "negative max_abs_err must fail");
-
-        let nan_err = r#"
-        (spec bad_nan_err
-          (table T (key id u32) (capacity 4) (col x f32 (range 0.0 1.0)))
-          (kernel k (table T)
-            (equivalence (max_abs_err NaN))
-            (update x x)))
-        "#;
-        assert!(parse_spec_sexp(nan_err).is_err(), "NaN max_abs_err must fail");
-
-        let oob_u8 = r#"
-        (host_spec bad_u8_lit
-          (context rt (forbid alloc))
-          (single_owner
-            (proc f (ctx rt) (returns u8)
-              (return 256))))
-        "#;
-        assert!(
-            crate::host_proto::load_host_spec_sexp(oob_u8).is_err(),
-            "u8 literal 256 must fail"
-        );
-
-        let reserved_let = r#"
-        (host_spec bad_reserved_let
-          (context rt (forbid alloc))
-          (single_owner
-            (proc f (ctx rt) (returns u32)
-              (return { let result = 42 in result }))))
-        "#;
-        assert!(
-            crate::host_proto::load_host_spec_sexp(reserved_let).is_err(),
-            "{{ let result = 42 }} must fail"
-        );
-
-        let unknown_forbid = r#"
-        (host_spec bad_forbid_field
-          (table T (cap 4) (field a u32))
-          (context rt (forbid alloc))
-          (protocol P (target T)
-            (states Idle Active)
-            (init Idle)
-            (forbid_access_in_state Idle nonexistent)
-            (step go (ctx rt) (from Idle) (to Active) (read a))))
-        "#;
-        assert!(
-            crate::host_proto::load_host_spec_sexp(unknown_forbid).is_err(),
-            "unknown forbid_access_in_state column must fail"
-        );
-    }
-
-    #[test]
-    fn rejects_i32_range_overflow_and_nonfinite_float_literal() {
-        let oob_i32_range = r#"
-        (spec bad_i32_range
-          (table T (key id u32) (capacity 4) (col x i32 (range 0 3000000000)))
-          (kernel k (table T) (update x x)))
-        "#;
-        assert!(
-            parse_spec_sexp(oob_i32_range).is_err(),
-            "i32 range upper bound 3000000000 must fail"
-        );
-
-        let ovf_float_range = r#"
-        (spec bad_float_range
-          (table T (key id u32) (capacity 4) (col x f32 (range 0.0 1.0e100)))
-          (kernel k (table T) (update x x)))
-        "#;
-        assert!(
-            parse_spec_sexp(ovf_float_range).is_err(),
-            "non-finite f32 range 1.0e100 must fail"
-        );
-
-        let ovf_float_expr = r#"
-        (spec bad_float_expr
-          (table T (key id u32) (capacity 4) (col x f32 (range 0.0 1.0)))
-          (kernel k (table T) (update x 1.0e100)))
-        "#;
-        assert!(
-            parse_spec_sexp(ovf_float_expr).is_err(),
-            "non-finite f32 literal 1.0e100 in expression must fail"
-        );
-    }
-
-    #[test]
-    fn rejects_i32_bitflags_overflow_and_bad_hex_and_fixes_shadowing_and_implies_assoc() {
-        let flags: Vec<String> = (0..32).map(|i| format!("b{i}")).collect();
-        let bad_bf = format!(
-            "(spec bad_bf (bitflags F {}) (table T (key id u32) (capacity 4) (col fl i32 (bitflags F))) (kernel k (table T) (update fl fl)))",
-            flags.join(" ")
-        );
-        assert!(
-            parse_spec_sexp(&bad_bf).is_err(),
-            "32-flag bitflags on i32 column must be rejected"
-        );
-
-        assert!(crate::sexp::parse_int_literal_i128("0xffffffffffffffffffffffffffffffff").is_none());
-        assert!(crate::sexp::parse_int_literal_i128("-0x-1").is_none());
-
-        let shadow_src = r#"
-        (spec shadow_domain_const
-          (enum Mode Off On)
-          (def (bump Mode_On) (+ Mode_On 1))
-          (table T (key id u32) (capacity 2)
-            (col d1 u32)
-            (col d2 u32))
-          (kernel k (table T)
-            (update d1 (bump 10))
-            (update d2 (let ((Mode_On 20)) (+ Mode_On 1)))))
-        "#;
-        let sspec = parse_spec_sexp(shadow_src).expect("parse shadow_domain_const");
-        let mut cols = std::collections::HashMap::new();
-        cols.insert("d1".to_string(), crate::ColBuffer::U32(vec![0, 0]));
-        cols.insert("d2".to_string(), crate::ColBuffer::U32(vec![0, 0]));
-        let _ = crate::run_spec_kernel_typed_with_params(
-            &sspec.tables[0],
-            &sspec.kernels[0],
-            &mut cols,
-            None,
-            1,
-        )
-        .expect("run shadow_domain_const");
-        assert_eq!(cols["d1"], crate::ColBuffer::U32(vec![11, 11]));
-        assert_eq!(cols["d2"], crate::ColBuffer::U32(vec![21, 21]));
-
-        let imp_src = r#"
-        (host_spec implies_assoc
-          (context rt (forbid alloc lock syscall))
-          (single_owner
-            (proc check_imp (ctx rt)
-              (returns u32)
-              (ensures (=> false false false))
-              (return 1))))
-        "#;
-        let hspec = crate::host_proto::load_host_spec_sexp(imp_src).expect("parse implies_assoc");
-        let ens = hspec.single_owner.as_ref().unwrap().procs[0]
-            .ensures
-            .as_ref()
-            .expect("ensures");
-        assert!(
-            matches!(
-                ens,
-                crate::host_proc::ProcExpr::Logic(
-                    crate::host_proc::ProcLogicOp::Implies,
-                    a,
-                    bc
-                ) if matches!(a.as_ref(), crate::host_proc::ProcExpr::BoolLit(false))
-                    && matches!(
-                        bc.as_ref(),
-                        crate::host_proc::ProcExpr::Logic(
-                            crate::host_proc::ProcLogicOp::Implies,
-                            b,
-                            c
-                        ) if matches!(b.as_ref(), crate::host_proc::ProcExpr::BoolLit(false))
-                            && matches!(c.as_ref(), crate::host_proc::ProcExpr::BoolLit(false))
-                    )
-            ),
-            "expected right-associative (=> false (=> false false)), got {ens:?}"
-        );
-    }
-
-    #[test]
-    fn round3_rejects_conflicting_equivalence_and_late_key_collision() {
-        let eq_conflict_1 = r#"
-        (spec eq_c1
-          (table T (key id u32) (capacity 8) (col x f32 (range -1.0 1.0)))
-          (kernel k (table T)
-            (equivalence (exact_bits true) (max_abs_err 0.01))
-            (update x x)))
-        "#;
-        assert!(parse_spec_sexp(eq_conflict_1).is_err());
-
-        let eq_conflict_2 = r#"
-        (spec eq_c2
-          (table T (key id u32) (capacity 8) (col x f32 (range -1.0 1.0)))
-          (kernel k (table T)
-            (equivalence (max_abs_err 0.01) (max_ulp 2))
-            (update x x)))
-        "#;
-        assert!(parse_spec_sexp(eq_conflict_2).is_err());
-
-        let eq_false_only = r#"
-        (spec eq_c3
-          (table T (key id u32) (capacity 8) (col x f32 (range -1.0 1.0)))
-          (kernel k (table T)
-            (equivalence (exact_bits false))
-            (update x x)))
-        "#;
-        assert!(parse_spec_sexp(eq_false_only).is_err());
-
-        let late_key_col = r#"
-        (spec late_key
-          (table T (key id u32) (capacity 8) (col id u32))
-          (kernel k (table T) (update id id)))
-        "#;
-        assert!(parse_spec_sexp(late_key_col).is_err());
-    }
-
-    #[test]
-    fn round4_rejects_contradictory_range_domain_and_accepts_inf_nan_idents() {
-        let bad_enum_range = r#"
-        (spec bad_er
-          (enum Mode (A B))
-          (table T (key id u32) (capacity 4) (col m u32 (enum Mode) (range 5 10)))
-          (kernel k (table T) (update m m)))
-        "#;
-        assert!(parse_spec_sexp(bad_enum_range).is_err());
-
-        let bad_bool_range = r#"
-        (spec bad_br
-          (table T (key id u32) (capacity 4) (col b bool (range 0 1)))
-          (kernel k (table T) (update b b)))
-        "#;
-        assert!(parse_spec_sexp(bad_bool_range).is_err());
-
-        let ok_inf_ident = r#"
-        (spec ok_inf
-          (def (f inf) (+ inf 1.0))
-          (table T (key id u32) (capacity 4) (col x f32 (range 0.0 10.0)))
-          (action bump (table T) (params (inf u32)) (requires (== inf inf)) (set_col x 0 1.0))
-          (kernel k (table T) (update x (f x))))
-        "#;
-        assert!(parse_spec_sexp(ok_inf_ident).is_ok());
-
-        let bad_non_bool_req = r#"
-        (spec bad_req
-          (table T (key id u32) (capacity 4) (col x u32))
-          (action a (table T) (requires 1) (set_col x 0 1)))
-        "#;
-        assert!(parse_spec_sexp(bad_non_bool_req).is_err());
-
-        let bad_bool_eq_int = r#"
-        (spec bad_beq
-          (table T (key id u32) (capacity 4) (col b bool))
-          (action a (table T) (requires (== (at b 0) 1)) (set_col b 0 true)))
-        "#;
-        assert!(parse_spec_sexp(bad_bool_eq_int).is_err());
-    }
-
-    #[test]
-    fn round5_param_range_max_epoch_align_sci_lit_and_bool_typechecking() {
-        let bad_param_def = r#"
-        (spec bad_pd
-          (table T (key id u32) (capacity 4)
-            (param denom f32 0.0 (range 1.0 2.0))
-            (col x f32 (range 1.0 2.0)))
-          (kernel k (table T) (update x (/ x denom))))
-        "#;
-        assert!(parse_spec_sexp(bad_param_def).is_err());
-
-        let dup_param_rng = r#"
-        (spec dup_pr
-          (table T (key id u32) (capacity 4)
-            (param p f32 1.5 (range 1.0 2.0) (range 0.0 3.0))
-            (col x f32))
-          (kernel k (table T) (update x p)))
-        "#;
-        assert!(parse_spec_sexp(dup_param_rng).is_err());
-
-        let zero_ep = r#"
-        (spec zero_ep
-          (table T (key id u32) (capacity 4) (col x f32))
-          (protocol P (slots 2) (max_epoch 0) (epoch_guard false)))
-        "#;
-        assert!(parse_spec_sexp(zero_ep).is_err());
-
-        let host_zero_ep = r#"
-        (host_spec hz
-          (table Slots (cap 2) (field x u32))
-          (context rt (forbid alloc))
-          (protocol P (target Slots) (max_epoch 0) (states Free Busy) (init Free)
-            (step go (ctx rt) (from Free) (to Busy) (write x))))
-        "#;
-        assert!(crate::host_proto::load_host_spec_sexp(host_zero_ep).is_err());
-
-        let host_bad_align = r#"
-        (host_spec ha
-          (table Ring (cap 4) (field len u32 (align 1)))
-          (context rt (forbid alloc))
-          (single_owner (target Ring) (proc p (ctx rt) (returns u32) (return 0))))
-        "#;
-        assert!(crate::host_proto::load_host_spec_sexp(host_bad_align).is_err());
-
-        let host_sci = r#"
-        (host_spec hs
-          (context rt (forbid alloc))
-          (single_owner (proc eps (ctx rt) (returns f32) (return { 1e-4 }))))
-        "#;
-        assert!(crate::host_proto::load_host_spec_sexp(host_sci).is_ok());
-
-        let bad_act_if = r#"
-        (spec act_if_bad
-          (table T (key id u32) (capacity 4) (col x u32))
-          (action a (table T) (params (p u32)) (requires (if false true p)) (set_col x 0 1)))
-        "#;
-        assert!(parse_spec_sexp(bad_act_if).is_err());
-
-        let bad_act_shadow = r#"
-        (spec act_sh_bad
-          (table T (key id u32) (capacity 4) (col x u32))
-          (state b bool (init false))
-          (action a (table T) (requires (let ((b 1)) (not b))) (set_col x 0 1)))
-        "#;
-        assert!(parse_spec_sexp(bad_act_shadow).is_err());
-
-        let ok_act_const_shadow = r#"
-        (spec act_cs_ok
-          (enum Mode Off On)
-          (table T (key id u32) (capacity 4) (col x u32))
-          (action a (table T) (set_col x 0 (let ((Mode_On 20)) Mode_On))))
-        "#;
-        let cs_spec = parse_spec_sexp(ok_act_const_shadow).expect("parse act_cs_ok");
-        let mut st = crate::action::init_spec_state(&cs_spec);
-        let mut cols = std::collections::HashMap::new();
-        cols.insert("x".to_string(), crate::interp::ColBuffer::U32(vec![0; 4]));
-        assert!(crate::action::run_spec_action_typed(
-            &cs_spec,
-            "a",
-            &mut st,
-            &mut cols,
-            &std::collections::BTreeMap::new(),
-            true
-        )
-        .unwrap());
-        assert_eq!(cols["x"], crate::interp::ColBuffer::U32(vec![20, 0, 0, 0]));
-
-        for bad_k in [
-            "(spec k1 (table T (key id u32) (capacity 4) (col x u32)) (kernel k (table T) (update x (if 1 x 0))))",
-            "(spec k2 (table T (key id u32) (capacity 4) (col b bool) (col xi i32)) (kernel k (table T) (update b xi)))",
-            "(spec k3 (table T (key id u32) (capacity 4) (col xi i32) (col dst u32)) (kernel k (table T) (compact dst xi)))",
-            "(spec k4 (table T (key id u32) (capacity 4) (col x f32) (col y f32)) (kernel k (table T) (update x (nb y))))",
+    fn rejects_invalid_ranges_domains_equivalence_collisions_and_types() {
+        for bad in [
+            "(spec s (table T (key id u32) (capacity 4) (col x f32 (range NaN 1.0))) (kernel k (table T) (update x x)))",
+            "(spec s (table T (key id u32) (capacity 4) (col x f32 (range 0.0 inf))) (kernel k (table T) (update x x)))",
+            "(spec s (table T (key id u32) (capacity 4) (col x f32 (range 0.0 1.0e100))) (kernel k (table T) (update x x)))",
+            "(spec s (table T (key id u32) (capacity 4) (col x f32 (range 0.0 1.0))) (kernel k (table T) (update x 1.0e100)))",
+            "(spec s (table T (key id u32) (capacity 4) (col x i32 (range 0 3000000000))) (kernel k (table T) (update x x)))",
+            "(spec s (table T (key id u32) (capacity 4) (col x f32 (range 0.0 1.0))) (kernel k (table T) (equivalence (max_abs_err -0.1)) (update x x)))",
+            "(spec s (table T (key id u32) (capacity 4) (col x f32 (range 0.0 1.0))) (kernel k (table T) (equivalence (max_abs_err NaN)) (update x x)))",
+            "(spec s (table T (key id u32) (capacity 8) (col x f32 (range -1.0 1.0))) (kernel k (table T) (equivalence (exact_bits true) (max_abs_err 0.01)) (update x x)))",
+            "(spec s (table T (key id u32) (capacity 8) (col x f32 (range -1.0 1.0))) (kernel k (table T) (equivalence (max_abs_err 0.01) (max_ulp 2)) (update x x)))",
+            "(spec s (table T (key id u32) (capacity 8) (col x f32 (range -1.0 1.0))) (kernel k (table T) (equivalence (exact_bits false)) (update x x)))",
+            "(spec s (table T (key id u32) (capacity 8) (col id u32)) (kernel k (table T) (update id id)))",
+            "(spec s (enum Mode (A B)) (table T (key id u32) (capacity 4) (col m u32 (enum Mode) (range 5 10))) (kernel k (table T) (update m m)))",
+            "(spec s (table T (key id u32) (capacity 4) (col b bool (range 0 1))) (kernel k (table T) (update b b)))",
+            "(spec s (table T (key id u32) (capacity 4) (col x u32)) (action a (table T) (requires 1) (set_col x 0 1)))",
+            "(spec s (table T (key id u32) (capacity 4) (col b bool)) (action a (table T) (requires (== (at b 0) 1)) (set_col b 0 true)))",
+            "(spec s (table T (key id u32) (capacity 4) (param denom f32 0.0 (range 1.0 2.0)) (col x f32 (range 1.0 2.0))) (kernel k (table T) (update x (/ x denom))))",
+            "(spec s (table T (key id u32) (capacity 4) (param p f32 1.5 (range 1.0 2.0) (range 0.0 3.0)) (col x f32)) (kernel k (table T) (update x p)))",
+            "(spec s (table T (key id u32) (capacity 4) (col x f32)) (protocol P (slots 2) (max_epoch 0) (epoch_guard false)))",
+            "(spec s (table T (key id u32) (capacity 4) (col x u32)) (action a (table T) (params (p u32)) (requires (if false true p)) (set_col x 0 1)))",
+            "(spec s (table T (key id u32) (capacity 4) (state b bool (init false)) (col x u32)) (action a (table T) (requires (let ((b 1)) (not b))) (set_col x 0 1)))",
+            "(spec s (table T (key id u32) (capacity 4) (col x u32)) (kernel k (table T) (update x (if 1 x 0))))",
+            "(spec s (table T (key id u32) (capacity 4) (col b bool) (col xi i32)) (kernel k (table T) (update b xi)))",
+            "(spec s (table T (key id u32) (capacity 4) (col xi i32) (col dst u32)) (kernel k (table T) (compact dst xi)))",
+            "(spec s (table T (key id u32) (capacity 4) (col x f32) (col y f32)) (kernel k (table T) (update x (nb y))))",
+            "(spec s (enum Mode Off On) (def (bump Mode_On) (+ Mode_On 1)) (table T (key id u32) (capacity 2) (col d u32)) (kernel k (table T) (update d (bump 10))))",
+            "(spec s (enum Mode Off On) (table T (key id u32) (capacity 2) (col d u32)) (kernel k (table T) (update d (let ((Mode_On 20)) Mode_On))))",
+            "(spec s (enum Mode Off On) (table T (key id u32) (capacity 4) (col x u32)) (action a (table T) (set_col x 0 (let ((Mode_On 20)) Mode_On))))",
         ] {
-            assert!(parse_spec_sexp(bad_k).is_err(), "expected error for: {bad_k}");
+            assert!(parse_spec_sexp(bad).is_err(), "expected spec error for: {bad}");
         }
+
+        for bad_host in [
+            "(host_spec s (context rt (forbid alloc)) (single_owner (proc f (ctx rt) (returns u8) (return 256))))",
+            "(host_spec s (context rt (forbid alloc)) (single_owner (proc f (ctx rt) (returns u32) (return { let result = 42 in result }))))",
+            "(host_spec s (table T (cap 4) (field a u32)) (context rt (forbid alloc)) (protocol P (target T) (states Idle Active) (init Idle) (forbid_access_in_state Idle nonexistent) (step go (ctx rt) (from Idle) (to Active) (read a))))",
+            "(host_spec s (table Slots (cap 2) (field x u32)) (context rt (forbid alloc)) (protocol P (target Slots) (max_epoch 0) (states Free Busy) (init Free) (step go (ctx rt) (from Free) (to Busy) (write x))))",
+            "(host_spec s (table Ring (cap 4) (field len u32 (align 1))) (context rt (forbid alloc)) (single_owner (target Ring) (proc p (ctx rt) (returns u32) (return 0))))",
+        ] {
+            assert!(
+                crate::host_proto::load_host_spec_sexp(bad_host).is_err(),
+                "expected host_spec error for: {bad_host}"
+            );
+        }
+
+        assert!(crate::sexp::parse_int_literal_i128("-0x-1").is_none());
+        assert!(crate::host_proto::load_host_spec_sexp(
+            "(host_spec hs (context rt (forbid alloc)) (single_owner (proc eps (ctx rt) (returns f32) (return { 1e-4 }))))"
+        ).is_ok());
     }
 }

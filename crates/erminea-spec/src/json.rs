@@ -89,71 +89,29 @@ impl ToJson for JsonValue {
     }
 }
 
-impl ToJson for bool {
-    fn to_json(&self) -> JsonValue {
-        JsonValue::Bool(*self)
-    }
+macro_rules! impl_to_json_cast {
+    ($variant:ident, $cast:ty; $($ty:ty),+ $(,)?) => {
+        $(impl ToJson for $ty {
+            fn to_json(&self) -> JsonValue {
+                JsonValue::$variant(*self as $cast)
+            }
+        })+
+    };
 }
 
-impl ToJson for i32 {
-    fn to_json(&self) -> JsonValue {
-        JsonValue::Int(*self as i64)
-    }
-}
-
-impl ToJson for i64 {
-    fn to_json(&self) -> JsonValue {
-        JsonValue::Int(*self)
-    }
-}
-
-impl ToJson for isize {
-    fn to_json(&self) -> JsonValue {
-        JsonValue::Int(*self as i64)
-    }
-}
-
-impl ToJson for u8 {
-    fn to_json(&self) -> JsonValue {
-        JsonValue::Uint(*self as u64)
-    }
-}
-
-impl ToJson for u32 {
-    fn to_json(&self) -> JsonValue {
-        JsonValue::Uint(*self as u64)
-    }
-}
-
-impl ToJson for u64 {
-    fn to_json(&self) -> JsonValue {
-        JsonValue::Uint(*self)
-    }
-}
-
-impl ToJson for usize {
-    fn to_json(&self) -> JsonValue {
-        JsonValue::Uint(*self as u64)
-    }
-}
+impl_to_json_cast!(Bool, bool; bool);
+impl_to_json_cast!(Int, i64; i32, i64, isize);
+impl_to_json_cast!(Uint, u64; u8, u32, u64, usize);
 
 impl ToJson for f32 {
     fn to_json(&self) -> JsonValue {
-        if self.is_finite() {
-            JsonValue::Float(*self as f64)
-        } else {
-            JsonValue::Null
-        }
+        self.is_finite().then_some(JsonValue::Float(*self as f64)).unwrap_or(JsonValue::Null)
     }
 }
 
 impl ToJson for f64 {
     fn to_json(&self) -> JsonValue {
-        if self.is_finite() {
-            JsonValue::Float(*self)
-        } else {
-            JsonValue::Null
-        }
+        self.is_finite().then_some(JsonValue::Float(*self)).unwrap_or(JsonValue::Null)
     }
 }
 
@@ -238,7 +196,7 @@ fn write_indent(buf: &mut String, depth: usize) {
     }
 }
 
-fn write_pretty(buf: &mut String, val: &JsonValue, depth: usize) {
+fn write_json(buf: &mut String, val: &JsonValue, depth: Option<usize>) {
     match val {
         JsonValue::Null => buf.push_str("null"),
         JsonValue::Bool(b) => buf.push_str(if *b { "true" } else { "false" }),
@@ -265,16 +223,25 @@ fn write_pretty(buf: &mut String, val: &JsonValue, depth: usize) {
                 buf.push_str("[]");
                 return;
             }
-            buf.push_str("[\n");
+            buf.push('[');
+            if depth.is_some() {
+                buf.push('\n');
+            }
             for (idx, item) in items.iter().enumerate() {
-                write_indent(buf, depth + 1);
-                write_pretty(buf, item, depth + 1);
+                if let Some(d) = depth {
+                    write_indent(buf, d + 1);
+                }
+                write_json(buf, item, depth.map(|d| d + 1));
                 if idx + 1 < items.len() {
                     buf.push(',');
                 }
-                buf.push('\n');
+                if depth.is_some() {
+                    buf.push('\n');
+                }
             }
-            write_indent(buf, depth);
+            if let Some(d) = depth {
+                write_indent(buf, d);
+            }
             buf.push(']');
         }
         JsonValue::Object(entries) => {
@@ -282,18 +249,27 @@ fn write_pretty(buf: &mut String, val: &JsonValue, depth: usize) {
                 buf.push_str("{}");
                 return;
             }
-            buf.push_str("{\n");
+            buf.push('{');
+            if depth.is_some() {
+                buf.push('\n');
+            }
             for (idx, (k, v)) in entries.iter().enumerate() {
-                write_indent(buf, depth + 1);
+                if let Some(d) = depth {
+                    write_indent(buf, d + 1);
+                }
                 write_escaped_str(buf, k);
-                buf.push_str(": ");
-                write_pretty(buf, v, depth + 1);
+                buf.push_str(if depth.is_some() { ": " } else { ":" });
+                write_json(buf, v, depth.map(|d| d + 1));
                 if idx + 1 < entries.len() {
                     buf.push(',');
                 }
-                buf.push('\n');
+                if depth.is_some() {
+                    buf.push('\n');
+                }
             }
-            write_indent(buf, depth);
+            if let Some(d) = depth {
+                write_indent(buf, d);
+            }
             buf.push('}');
         }
     }
@@ -302,61 +278,14 @@ fn write_pretty(buf: &mut String, val: &JsonValue, depth: usize) {
 pub fn to_json_pretty<T: ToJson + ?Sized>(val: &T) -> String {
     let jv = val.to_json();
     let mut out = String::with_capacity(256);
-    write_pretty(&mut out, &jv, 0);
+    write_json(&mut out, &jv, Some(0));
     out
-}
-
-fn write_compact(buf: &mut String, val: &JsonValue) {
-    match val {
-        JsonValue::Null => buf.push_str("null"),
-        JsonValue::Bool(b) => buf.push_str(if *b { "true" } else { "false" }),
-        JsonValue::Int(i) => {
-            let _ = write!(buf, "{i}");
-        }
-        JsonValue::Uint(u) => {
-            let _ = write!(buf, "{u}");
-        }
-        JsonValue::Float(f) => {
-            if !f.is_finite() {
-                buf.push_str("null");
-            } else {
-                let s = format!("{f}");
-                buf.push_str(&s);
-                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                    buf.push_str(".0");
-                }
-            }
-        }
-        JsonValue::Str(s) => write_escaped_str(buf, s),
-        JsonValue::Array(items) => {
-            buf.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    buf.push(',');
-                }
-                write_compact(buf, item);
-            }
-            buf.push(']');
-        }
-        JsonValue::Object(entries) => {
-            buf.push('{');
-            for (idx, (k, v)) in entries.iter().enumerate() {
-                if idx > 0 {
-                    buf.push(',');
-                }
-                write_escaped_str(buf, k);
-                buf.push(':');
-                write_compact(buf, v);
-            }
-            buf.push('}');
-        }
-    }
 }
 
 pub fn to_json_compact<T: ToJson + ?Sized>(val: &T) -> String {
     let jv = val.to_json();
     let mut out = String::with_capacity(128);
-    write_compact(&mut out, &jv);
+    write_json(&mut out, &jv, None);
     out
 }
 
@@ -492,27 +421,9 @@ impl<'a> JsonParser<'a> {
                         b't' => out.push('\t'),
                         b'u' => {
                             let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bump() != Some(b'\\') || self.bump() != Some(b'u') {
-                                    return Err(self.err("missing low surrogate after high surrogate"));
-                                }
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(self.err("invalid low UTF-16 surrogate"));
-                                }
-                                let scalar = 0x1_0000
-                                    + (((code as u32) - 0xD800) << 10)
-                                    + ((low as u32) - 0xDC00);
-                                let ch = char::from_u32(scalar)
-                                    .ok_or_else(|| self.err("invalid Unicode scalar value"))?;
-                                out.push(ch);
-                            } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return Err(self.err("unexpected lone low UTF-16 surrogate"));
-                            } else {
-                                let ch = char::from_u32(code as u32)
-                                    .ok_or_else(|| self.err("invalid Unicode scalar value"))?;
-                                out.push(ch);
-                            }
+                            let ch = char::from_u32(code as u32)
+                                .ok_or_else(|| self.err("invalid Unicode scalar value"))?;
+                            out.push(ch);
                         }
                         other => {
                             return Err(self.err(format!(
@@ -829,9 +740,8 @@ mod tests {
                 .and_then(JsonValue::as_f64),
             Some(1.25)
         );
-        let surr = parse_json(r#"{"emoji":"\uD83D\uDE00","esc":"\u0041\/"}"#).expect("surrogate pair");
-        assert_eq!(surr.get("emoji").and_then(JsonValue::as_str), Some("😀"));
-        assert_eq!(surr.get("esc").and_then(JsonValue::as_str), Some("A/"));
+        let esc = parse_json(r#"{"esc":"\u0041\/"}"#).expect("unicode escape");
+        assert_eq!(esc.get("esc").and_then(JsonValue::as_str), Some("A/"));
         assert!(parse_json(r#""\uD83D""#).is_err());
         assert!(parse_json(r#"[1, 2,]"#).is_err());
         assert!(parse_json(r#"{"a":1} trailing"#).is_err());

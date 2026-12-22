@@ -30,7 +30,6 @@ Erminea は「人間が監査する仕様」と「AI が最適化する物理ス
      ・線形 Typestate トークン (Host <-> GpuInFlight)               ・CPU(.so) / GPU(.spv) 差動検証
             │                                                       ・perf / Vulkan Timestamp Roofline 計測
             ├──► mlir-opt / mlir-translate ──► clang (-march=native)  ──► C11 単一ヘッダ ABI (.o/.h + erminea_rt.h)
-            │                                                         └──► Python / NumPy ゼロコピー (lib*_bundle.so + .py)
             ├──► mlir-opt (--convert-gpu-to-spirv) ──► serialize-spirv ──► Headless Vulkan 1.3 Compute (.spv)
             ├──► mlir-opt / mlir-translate ──► clang (wasm32+simd128) ──► 単体 Wasm SIMD128 (.wasm + _wasm.mjs)
             └──► 2段 Workgroup SRAM 並列縮約 WGSL エミッタ ───────────► Browser WebGPU Compute (_gpu.wgsl + _webgpu.mjs)
@@ -52,10 +51,10 @@ Erminea は「人間が監査する仕様」と「AI が最適化する物理ス
 - **線形 Typestate トークン**:
   - 複雑な汎用ライフタイム推論の代わりに、CPU-GPU 共有スロット等の外部資源を「必ず 1 回だけ消費して次状態トークンへ遷移する線形値（`Slot<Free> -> Slot<GpuInFlight(ep)> -> Slot<Free>`）」として検査する。`non_blocking` 関数内でのブロッキング待機命令は IR 型検査で即座に拒否する。
 - **4 系統の出力経路（`erminea emit-bundle`）**:
-  - **ネイティブ CPU / C11 ABI・Python NumPy & Rust FFI ゼロコピー**: `func` + `scf` + `vector` + `memref`（`noalias` 付与）から `mlir-opt` -> `mlir-translate --mlir-to-llvmir` -> `clang -O3 -march=native` で `.o` / `.so` を生成し、単一ヘッダ `erminea_rt.h`（サブ 200ms リンク）、`pip` 依存ゼロの NumPy in-place モジュール（`_bundle.py`）、および安全ラッパ（`<spec>_bundle.rs`）と結合する。
+  - **ネイティブ CPU / C11 ABI ゼロコピー**: `func` + `scf` + `vector` + `memref`（`noalias` 付与）から `mlir-opt` -> `mlir-translate --mlir-to-llvmir` -> `clang -O3 -march=native` で `.o` / `.so` を生成し、単一ヘッダ `erminea_rt.h`（サブ 200ms リンク、`gpu_kernels[num_kernels]` 統一構造）と結合する。Python/Rust ラッパ（`_bundle.py` / `_bundle.rs` / `lib*_bundle.so`）は TCB 削減のため廃止し、C11 ABI または Wasm 経由の FFI に絞る。
   - **ネイティブ GPU（Vulkan 1.3 SPIR-V）**: `gpu.module` + Workgroup 共有 SRAM（奇数ストライド `W + 1` バンク競合回避）から `mlir-opt --convert-gpu-to-spirv` -> `mlir-translate --serialize-spirv` で `.spv` を生成し、`DEVICE_LOCAL` VRAM ＋ `HOST_CACHED` ステージングで実行する。
-  - **WebAssembly SIMD128（単体 `.wasm` + ES Module）**: `clang --target=wasm32-unknown-unknown -O3 -msimd128 -nostdlib` により外部インポート `0` の約 2 KB `.wasm` と線形メモリ `TypedArray` ゼロコピービュー（`_wasm.mjs`）を生成する。
-  - **Browser WebGPU Compute（2 段並列縮約 WGSL + 自動切替 ES Module）**: 同一 GPU スケジュールから Stage 1（`main`）＋ Stage 2（`reduce_finalize`）の 2 段 GPU 並列モノイド縮約 WGSL（`_gpu.wgsl`）と、損益分岐点（`N * numTiles >= 16,384`）およびソフトウェアアダプタ判定を備えた `BrowserAutoBundle`（`_webgpu.mjs`）を生成する。
+  - **WebAssembly SIMD128（単体 `.wasm` + ES Module）**: `clang --target=wasm32-unknown-unknown -O3 -msimd128 -nostdlib` により外部インポート `0` の約 2 KB `.wasm` と線形メモリ `TypedArray` ゼロコピービュー（`_wasm.mjs`）を生成する。なお `.wasm` は現在コンピュートカーネルのみをエクスポートし離散 `state`/`action` 構造体を含まないため、`emit_js_state_and_actions` は `_wasm.mjs` に残している。
+  - **Browser WebGPU Compute（2 段並列縮約 / 3 パス Scan WGSL ES Module）**: 同一 GPU スケジュールから Stage 1（`main`）＋ Stage 2（`reduce_finalize`）の 2 段 GPU 並列モノイド縮約 WGSL、または 3 パス `scan_wg_local` / `scan_wg_spine` / `scan_wg_scatter`（`_gpu.wgsl`）と、明示的に選択して呼び出す `WebGpuBundle`（`_webgpu.mjs`）を生成する（自動切替 `BrowserAuto` は廃止）。
 
 ### 3.3 `Equivalence & Roofline Judge`（`erminea-judge`）
 1. **合成的 SMT 同値証明（`Bitwuzla` `QF_BVFP`）**:
@@ -70,4 +69,10 @@ Erminea は「人間が監査する仕様」と「AI が最適化する物理ス
 - **Phase 1（実行・計測骨格）**: テキスト `.mlir` から CPU `.so` / Vulkan 1.3 Headless `.spv` を純 `std`（外部クレート依存ゼロ）でビルド・実行し、Linux `perf_event_open` と `VK_QUERY_TYPE_TIMESTAMP` から Roofline JSON を出力するランナーを実装済み。
 - **Phase 2（`Spec` 参照実行＋等価ジャッジ）**: `f32`/`i32`/`u32` 型付き `Spec` インタプリタ、`Bitwuzla` `QF_BVFP` 合成的同値証明、差動ランナーを接続済み。
 - **Phase 3（プロトコル検査＋実機オートチューナ）**: 明示状態 BFS モデル検査器と、SMT 事前枝刈り付き CPU/GPU 実機オートチューナ（`erminea autotune`）を統合済み。
-- **Phase 4（マルチ環境ゼロコピー配布バンドル）**: `erminea emit-bundle` による C11 単一ヘッダ ABI（SDL3 + PipeWire リアルタイム合成）、Python / NumPy ゼロコピー（NumPy 比最大 102 倍）、単体 Wasm SIMD128（Node/Bun/ブラウザ）、および 2 段並列縮約 WebGPU WGSL（Chrome Dawn + RTX 3080 Ti で Wasm 比最大 36.8 倍）まで一貫検証済み。
+- **Phase 4（マルチ環境ゼロコピー配布バンドル）**: `erminea emit-bundle` による C11 単一ヘッダ ABI（SDL3 + PipeWire リアルタイム合成）、単体 Wasm SIMD128（Node/Bun/ブラウザ）、および 2 段並列縮約 / 3 パス Scan WebGPU WGSL（Chrome Dawn + RTX 3080 Ti で Wasm 比最大 36.8 倍）まで一貫検証済み。
+
+## 5. 今後の再検討事項
+
+- **`host_autotune.rs` の合成 C ベンチマーク生成器**: 現在は `--bench-cmd` を渡さない場合に内蔵の合成 C ベンチを自動生成して計測しているが、実アプリ特性との乖離やコード保守コストを踏まえ、`--bench-cmd` 必須化と合成生成器削除を再検討する。
+- **`AsyncGpuConvolverSpec`**: 現在は一般の `(protocol ...)` と別に特化型モデル検査パスとして残しているが、汎用 `host_proto` への統合可否・削除可否を再検討する。
+- **`_wasm.mjs` の離散 `state`/`action`（`emit_js_state_and_actions`）**: `.wasm` 側が離散アクションもエクスポートするようになった段階で、JS 側への重複コード生成を廃止できるか再検討する。

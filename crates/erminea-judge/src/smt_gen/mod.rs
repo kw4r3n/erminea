@@ -24,14 +24,9 @@ use erminea_spec::{
     KernelSpec, LogicOp, ReduceOp, ScalarType, ScanMode, ScanSpec, StencilAxis, StencilBorder,
     TableSpec, EXP2_P6_COEFFS, EXP_NEG_LOG2E, EXP_NEG_P5_COEFFS, LOG2_MIN_NORM, LOG2_P7_COEFFS,
 };
+use crate::smt_util::{bv_hex, fp_hex, sat_f32_to_i32_smt, sat_f32_to_u32_smt};
 use std::collections::HashMap;
-use std::env;
 use std::fmt::Write;
-use std::fs;
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static FAST_SMT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmtObligationResult {
@@ -61,36 +56,15 @@ erminea_spec::impl_struct_to_json!(KernelSmtReport {
     obligations,
 });
 
-fn fp_hex(v: f32) -> String {
-    format!("(fp_from_u32 #x{:08x})", v.to_bits())
-}
-
-fn bv_hex(v: u32) -> String {
-    format!("#x{v:08x}")
-}
-
-enum WitnessBindingMode<'a> {
-    /// Shares `sin_w_{id}` and `fma_w_{id}` across Spec and Impl after outward perturbation certification.
+enum WitnessBindingMode {
     SharedSymbolic,
-    /// Expands `FmaMulWitness` into concrete `(fp.mul RNE a b)` (Spec) vs `(fp.fma RNE a b c)` (Impl)
-    /// and binds `SinWitness` to concrete worst-point values to synthesize a `Bitwuzla` `SAT` counterexample.
-    ConcreteCounterexample {
-        spec_sin_vals: &'a [f32],
-        impl_sin_vals: &'a [f32],
-        spec_exp_vals: &'a [f32],
-        impl_exp_vals: &'a [f32],
-        spec_log2_vals: &'a [f32],
-        impl_log2_vals: &'a [f32],
-        spec_exp2_vals: &'a [f32],
-        impl_exp2_vals: &'a [f32],
-    },
 }
 
 fn emit_bitcast_witness_decls(
     q: &mut String,
     expr: &LoweredExpr,
     is_impl: bool,
-    mode: &WitnessBindingMode<'_>,
+    mode: &WitnessBindingMode,
     bcast_map: &mut HashMap<*const LoweredExpr, String>,
     active_lets: &mut Vec<(String, String)>,
 ) {
@@ -185,10 +159,10 @@ fn emit_bitcast_witness_decls(
 fn lowered_to_smt_with_bcast(
     expr: &LoweredExpr,
     is_impl: bool,
-    mode: &WitnessBindingMode<'_>,
+    mode: &WitnessBindingMode,
     bcast_map: Option<&HashMap<*const LoweredExpr, String>>,
 ) -> String {
-    let lowered_to_smt = |e: &LoweredExpr, ii: bool, m: &WitnessBindingMode<'_>| {
+    let lowered_to_smt = |e: &LoweredExpr, ii: bool, m: &WitnessBindingMode| {
         lowered_to_smt_with_bcast(e, ii, m, bcast_map)
     };
     match expr {
@@ -198,18 +172,6 @@ fn lowered_to_smt_with_bcast(
         LoweredExpr::LitU32(v) => bv_hex(*v),
         LoweredExpr::LitBool(b) => if *b { "true" } else { "false" }.to_string(),
         LoweredExpr::Add(ty, a, b) => {
-            if *ty == IrType::F32 && is_impl {
-                if let WitnessBindingMode::ConcreteCounterexample { .. } = mode {
-                    if let LoweredExpr::FmaMulWitness { a: ma, b: mb, .. } = a.as_ref() {
-                        return format!(
-                            "(fp.fma RNE {} {} {})",
-                            lowered_to_smt(ma, is_impl, mode),
-                            lowered_to_smt(mb, is_impl, mode),
-                            lowered_to_smt(b, is_impl, mode)
-                        );
-                    }
-                }
-            }
             let op = if *ty == IrType::F32 {
                 "fp.add RNE"
             } else {
@@ -351,9 +313,7 @@ fn lowered_to_smt_with_bcast(
             let sa = lowered_to_smt(a, is_impl, mode);
             match a.ty() {
                 IrType::I32 | IrType::U32 => sa,
-                IrType::F32 => format!(
-                    "(ite (fp.isNaN {sa}) #x00000000 (ite (fp.leq {sa} (fp_from_u32 #xcf000000)) #x80000000 (ite (fp.geq {sa} (fp_from_u32 #x4f000000)) #x7fffffff ((_ fp.to_sbv 32) RTZ {sa}))))"
-                ),
+                IrType::F32 => sat_f32_to_i32_smt(&sa, true),
                 IrType::Bool => format!("(ite {sa} #x00000001 #x00000000)"),
             }
         }
@@ -361,9 +321,7 @@ fn lowered_to_smt_with_bcast(
             let sa = lowered_to_smt(a, is_impl, mode);
             match a.ty() {
                 IrType::I32 | IrType::U32 => sa,
-                IrType::F32 => format!(
-                    "(ite (or (fp.isNaN {sa}) (fp.leq {sa} (fp_from_u32 #x00000000))) #x00000000 (ite (fp.geq {sa} (fp_from_u32 #x4f800000)) #xffffffff ((_ fp.to_ubv 32) RTZ {sa})))"
-                ),
+                IrType::F32 => sat_f32_to_u32_smt(&sa, true),
                 IrType::Bool => format!("(ite {sa} #x00000001 #x00000000)"),
             }
         }
@@ -416,75 +374,12 @@ fn lowered_to_smt_with_bcast(
             }
             s
         }
-        LoweredExpr::SinWitness { id } => match mode {
-            WitnessBindingMode::SharedSymbolic => format!("sin_w_{id}"),
-            WitnessBindingMode::ConcreteCounterexample {
-                spec_sin_vals,
-                impl_sin_vals,
-                ..
-            } => {
-                let v = if is_impl {
-                    impl_sin_vals[*id]
-                } else {
-                    spec_sin_vals[*id]
-                };
-                fp_hex(v)
-            }
-        },
-        LoweredExpr::ExpWitness { id } => match mode {
-            WitnessBindingMode::SharedSymbolic => format!("exp_w_{id}"),
-            WitnessBindingMode::ConcreteCounterexample {
-                spec_exp_vals,
-                impl_exp_vals,
-                ..
-            } => {
-                let v = if is_impl {
-                    impl_exp_vals[*id]
-                } else {
-                    spec_exp_vals[*id]
-                };
-                fp_hex(v)
-            }
-        },
-        LoweredExpr::Log2Witness { id } => match mode {
-            WitnessBindingMode::SharedSymbolic => format!("log2_w_{id}"),
-            WitnessBindingMode::ConcreteCounterexample {
-                spec_log2_vals,
-                impl_log2_vals,
-                ..
-            } => {
-                let v = if is_impl {
-                    impl_log2_vals[*id]
-                } else {
-                    spec_log2_vals[*id]
-                };
-                fp_hex(v)
-            }
-        },
-        LoweredExpr::Exp2Witness { id } => match mode {
-            WitnessBindingMode::SharedSymbolic => format!("exp2_w_{id}"),
-            WitnessBindingMode::ConcreteCounterexample {
-                spec_exp2_vals,
-                impl_exp2_vals,
-                ..
-            } => {
-                let v = if is_impl {
-                    impl_exp2_vals[*id]
-                } else {
-                    spec_exp2_vals[*id]
-                };
-                fp_hex(v)
-            }
-        },
+        LoweredExpr::SinWitness { id } => format!("sin_w_{id}"),
+        LoweredExpr::ExpWitness { id } => format!("exp_w_{id}"),
+        LoweredExpr::Log2Witness { id } => format!("log2_w_{id}"),
+        LoweredExpr::Exp2Witness { id } => format!("exp2_w_{id}"),
         LoweredExpr::LookupWitness { id, .. } => format!("lkp_w_{id}"),
-        LoweredExpr::FmaMulWitness { id, a, b } => match mode {
-            WitnessBindingMode::SharedSymbolic => format!("fma_w_{id}"),
-            WitnessBindingMode::ConcreteCounterexample { .. } => format!(
-                "(fp.mul RNE {} {})",
-                lowered_to_smt(a, is_impl, mode),
-                lowered_to_smt(b, is_impl, mode)
-            ),
-        },
+        LoweredExpr::FmaMulWitness { id, .. } => format!("fma_w_{id}"),
     }
 }
 
@@ -517,87 +412,38 @@ fn emit_column_decls_ext(
                     let _ = writeln!(buf, "(assert (fp.leq col_{c_name} {}))", fp_hex(hi));
                 }
             }
-            ScalarType::U8 => {
-                let (lo, hi) = col_spec
-                    .as_ref()
-                    .and_then(|c| c.int_range)
-                    .unwrap_or((0, u8::MAX as i64));
-                let lo_u = lo.clamp(0, u8::MAX as i64) as u32;
-                let hi_u = hi.clamp(0, u8::MAX as i64) as u32;
-                assert!(
-                    lo_u <= hi_u,
-                    "VACUOUS_RANGE: column `{c_name}` has invalid u8 range ({lo_u}, {hi_u})"
-                );
+            ScalarType::U8 | ScalarType::U16 | ScalarType::U32 => {
+                let (dlo, dhi) = match ty {
+                    ScalarType::U8 => (0i64, u8::MAX as i64),
+                    ScalarType::U16 => (0i64, u16::MAX as i64),
+                    _ => (0i64, u32::MAX as i64),
+                };
+                let (lo, hi) = col_spec.as_ref().and_then(|c| c.int_range).unwrap_or((dlo, dhi));
+                let (lo_u, hi_u) = (lo.clamp(dlo, dhi) as u32, hi.clamp(dlo, dhi) as u32);
+                assert!(lo_u <= hi_u, "VACUOUS_RANGE: column `{c_name}` has invalid {ty:?} range ({lo_u}, {hi_u})");
                 let _ = writeln!(buf, "(declare-const col_{c_name} (_ BitVec 32))");
-                let _ = writeln!(buf, "(assert (bvuge col_{c_name} {}))", bv_hex(lo_u));
-                let _ = writeln!(buf, "(assert (bvule col_{c_name} {}))", bv_hex(hi_u));
-            }
-            ScalarType::U16 => {
-                let (lo, hi) = col_spec
-                    .as_ref()
-                    .and_then(|c| c.int_range)
-                    .unwrap_or((0, u16::MAX as i64));
-                let lo_u = lo.clamp(0, u16::MAX as i64) as u32;
-                let hi_u = hi.clamp(0, u16::MAX as i64) as u32;
-                assert!(
-                    lo_u <= hi_u,
-                    "VACUOUS_RANGE: column `{c_name}` has invalid u16 range ({lo_u}, {hi_u})"
-                );
-                let _ = writeln!(buf, "(declare-const col_{c_name} (_ BitVec 32))");
-                let _ = writeln!(buf, "(assert (bvuge col_{c_name} {}))", bv_hex(lo_u));
-                let _ = writeln!(buf, "(assert (bvule col_{c_name} {}))", bv_hex(hi_u));
-            }
-            ScalarType::I16 => {
-                let (lo, hi) = col_spec
-                    .as_ref()
-                    .and_then(|c| c.int_range)
-                    .unwrap_or((i16::MIN as i64, i16::MAX as i64));
-                let lo_i = lo.clamp(i16::MIN as i64, i16::MAX as i64) as i32;
-                let hi_i = hi.clamp(i16::MIN as i64, i16::MAX as i64) as i32;
-                assert!(
-                    lo_i <= hi_i,
-                    "VACUOUS_RANGE: column `{c_name}` has invalid i16 range ({lo_i}, {hi_i})"
-                );
-                let _ = writeln!(buf, "(declare-const col_{c_name} (_ BitVec 32))");
-                let _ = writeln!(buf, "(assert (bvsge col_{c_name} {}))", bv_hex(lo_i as u32));
-                let _ = writeln!(buf, "(assert (bvsle col_{c_name} {}))", bv_hex(hi_i as u32));
-            }
-            ScalarType::I32 => {
-                let (lo, hi) = col_spec
-                    .as_ref()
-                    .and_then(|c| c.int_range)
-                    .unwrap_or((i32::MIN as i64, i32::MAX as i64));
-                let lo_i = lo.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-                let hi_i = hi.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-                assert!(
-                    lo_i <= hi_i,
-                    "VACUOUS_RANGE: column `{c_name}` has invalid i32 range ({lo_i}, {hi_i})"
-                );
-                let _ = writeln!(buf, "(declare-const col_{c_name} (_ BitVec 32))");
-                if lo_i > i32::MIN {
-                    let _ = writeln!(buf, "(assert (bvsge col_{c_name} {}))", bv_hex(lo_i as u32));
-                }
-                if hi_i < i32::MAX {
-                    let _ = writeln!(buf, "(assert (bvsle col_{c_name} {}))", bv_hex(hi_i as u32));
-                }
-            }
-            ScalarType::U32 => {
-                let (lo, hi) = col_spec
-                    .as_ref()
-                    .and_then(|c| c.int_range)
-                    .unwrap_or((0, u32::MAX as i64));
-                let lo_u = lo.clamp(0, u32::MAX as i64) as u32;
-                let hi_u = hi.clamp(0, u32::MAX as i64) as u32;
-                assert!(
-                    lo_u <= hi_u,
-                    "VACUOUS_RANGE: column `{c_name}` has invalid u32 range ({lo_u}, {hi_u})"
-                );
-                let _ = writeln!(buf, "(declare-const col_{c_name} (_ BitVec 32))");
-                if lo_u > 0 {
+                if ty != ScalarType::U32 || lo_u > 0 {
                     let _ = writeln!(buf, "(assert (bvuge col_{c_name} {}))", bv_hex(lo_u));
                 }
-                if hi_u < u32::MAX {
+                if ty != ScalarType::U32 || hi_u < u32::MAX {
                     let _ = writeln!(buf, "(assert (bvule col_{c_name} {}))", bv_hex(hi_u));
+                }
+            }
+            ScalarType::I16 | ScalarType::I32 => {
+                let (dlo, dhi) = if ty == ScalarType::I16 {
+                    (i16::MIN as i64, i16::MAX as i64)
+                } else {
+                    (i32::MIN as i64, i32::MAX as i64)
+                };
+                let (lo, hi) = col_spec.as_ref().and_then(|c| c.int_range).unwrap_or((dlo, dhi));
+                let (lo_i, hi_i) = (lo.clamp(dlo, dhi) as i32, hi.clamp(dlo, dhi) as i32);
+                assert!(lo_i <= hi_i, "VACUOUS_RANGE: column `{c_name}` has invalid {ty:?} range ({lo_i}, {hi_i})");
+                let _ = writeln!(buf, "(declare-const col_{c_name} (_ BitVec 32))");
+                if ty != ScalarType::I32 || lo_i > i32::MIN {
+                    let _ = writeln!(buf, "(assert (bvsge col_{c_name} {}))", bv_hex(lo_i as u32));
+                }
+                if ty != ScalarType::I32 || hi_i < i32::MAX {
+                    let _ = writeln!(buf, "(assert (bvsle col_{c_name} {}))", bv_hex(hi_i as u32));
                 }
             }
             ScalarType::Bool => {
@@ -723,7 +569,7 @@ fn emit_lookup_witness_decls(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_integer_exact_equiv_query_ext(
+fn build_exact_equiv_query_ext(
     table: &TableSpec,
     extra: &HashMap<String, ColumnSpec>,
     cols: &[String],
@@ -735,7 +581,13 @@ fn build_integer_exact_equiv_query_ext(
     fma_witnesses: &[FmaWitnessMeta],
     spec_expr: &LoweredExpr,
     impl_expr: &LoweredExpr,
+    is_bool: bool,
 ) -> String {
+    let (sort, s_name, i_name) = if is_bool {
+        ("Bool", "spec_pred", "impl_pred")
+    } else {
+        ("(_ BitVec 32)", "spec_val", "impl_val")
+    };
     let mut q = String::new();
     emit_column_decls_ext(&mut q, table, extra, cols);
     emit_lookup_witness_decls(&mut q, table, extra, lookups);
@@ -753,14 +605,14 @@ fn build_integer_exact_equiv_query_ext(
     emit_bitcast_witness_decls(&mut q, impl_expr, true, &mode, &mut bcast_map, &mut Vec::new());
     let s_smt = lowered_to_smt_with_bcast(spec_expr, false, &mode, Some(&bcast_map));
     let i_smt = lowered_to_smt_with_bcast(impl_expr, true, &mode, Some(&bcast_map));
-    let _ = writeln!(q, "(define-fun spec_val () (_ BitVec 32) {s_smt})");
-    let _ = writeln!(q, "(define-fun impl_val () (_ BitVec 32) {i_smt})");
+    let _ = writeln!(q, "(define-fun {s_name} () {sort} {s_smt})");
+    let _ = writeln!(q, "(define-fun {i_name} () {sort} {i_smt})");
     if extra_nan_checks.is_empty() {
-        let _ = writeln!(q, "(assert (not (= spec_val impl_val)))");
+        let _ = writeln!(q, "(assert (not (= {s_name} {i_name})))");
     } else {
         let _ = writeln!(
             q,
-            "(assert (or (not (= spec_val impl_val)) {}))",
+            "(assert (or (not (= {s_name} {i_name})) {}))",
             extra_nan_checks.join(" ")
         );
     }
@@ -770,55 +622,69 @@ fn build_integer_exact_equiv_query_ext(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_bool_exact_equiv_query_ext(
-    table: &TableSpec,
-    extra: &HashMap<String, ColumnSpec>,
-    cols: &[String],
-    lookups: &[SmtLookupRecord],
-    sin_witness_count: usize,
-    exp_witness_count: usize,
-    log2_bounds: &[(f32, f32)],
-    exp2_bounds: &[(f32, f32)],
-    fma_witnesses: &[FmaWitnessMeta],
-    spec_expr: &LoweredExpr,
-    impl_expr: &LoweredExpr,
+fn build_integer_exact_equiv_query_ext(
+    table: &TableSpec, extra: &HashMap<String, ColumnSpec>, cols: &[String],
+    lookups: &[SmtLookupRecord], sin_w: usize, exp_w: usize,
+    log2_b: &[(f32, f32)], exp2_b: &[(f32, f32)], fma_w: &[FmaWitnessMeta],
+    spec_expr: &LoweredExpr, impl_expr: &LoweredExpr,
 ) -> String {
-    let mut q = String::new();
-    emit_column_decls_ext(&mut q, table, extra, cols);
-    emit_lookup_witness_decls(&mut q, table, extra, lookups);
-    let extra_nan_checks = emit_approx_witness_decls(
-        &mut q,
-        sin_witness_count,
-        exp_witness_count,
-        log2_bounds,
-        exp2_bounds,
-        fma_witnesses,
-    );
-    let mode = WitnessBindingMode::SharedSymbolic;
-    let mut bcast_map = HashMap::new();
-    emit_bitcast_witness_decls(&mut q, spec_expr, false, &mode, &mut bcast_map, &mut Vec::new());
-    emit_bitcast_witness_decls(&mut q, impl_expr, true, &mode, &mut bcast_map, &mut Vec::new());
-    let s_smt = lowered_to_smt_with_bcast(spec_expr, false, &mode, Some(&bcast_map));
-    let i_smt = lowered_to_smt_with_bcast(impl_expr, true, &mode, Some(&bcast_map));
-    let _ = writeln!(q, "(define-fun spec_pred () Bool {s_smt})");
-    let _ = writeln!(q, "(define-fun impl_pred () Bool {i_smt})");
-    if extra_nan_checks.is_empty() {
-        let _ = writeln!(q, "(assert (not (= spec_pred impl_pred)))");
-    } else {
-        let _ = writeln!(
-            q,
-            "(assert (or (not (= spec_pred impl_pred)) {}))",
-            extra_nan_checks.join(" ")
-        );
-    }
-    let _ = writeln!(q, "(check-sat)");
-    let _ = writeln!(q, "(get-model)");
-    q
+    build_exact_equiv_query_ext(table, extra, cols, lookups, sin_w, exp_w, log2_b, exp2_b, fma_w, spec_expr, impl_expr, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bool_exact_equiv_query_ext(
+    table: &TableSpec, extra: &HashMap<String, ColumnSpec>, cols: &[String],
+    lookups: &[SmtLookupRecord], sin_w: usize, exp_w: usize,
+    log2_b: &[(f32, f32)], exp2_b: &[(f32, f32)], fma_w: &[FmaWitnessMeta],
+    spec_expr: &LoweredExpr, impl_expr: &LoweredExpr,
+) -> String {
+    build_exact_equiv_query_ext(table, extra, cols, lookups, sin_w, exp_w, log2_b, exp2_b, fma_w, spec_expr, impl_expr, true)
 }
 
 /// Builds a symbolic `W = 4` `QF_BVFP` equivalence query proving that the two-stage ping-pong
-/// Hillis-Steele workgroup parallel prefix scan + cross-tile carry propagation matches the
-/// sequential `Exclusive` / `Inclusive` prefix specification across all inputs and carry states.
+#[allow(clippy::too_many_arguments)]
+fn emit_hs_tile(
+    q: &mut String,
+    p: &str,
+    sort: &str,
+    comb: &str,
+    mode: ScanMode,
+    ident: &str,
+    carry: &str,
+    x_prefix: &str,
+    emit_seq: bool,
+) {
+    if emit_seq {
+        let _ = writeln!(q, "(define-fun {p}seq_a0 () {sort} {carry})");
+        for k in 0..4 {
+            let k1 = k + 1;
+            let _ = writeln!(q, "(define-fun {p}seq_a{k1} () {sort} ({comb} {p}seq_a{k} {x_prefix}_{k}))");
+            let out_src = match mode {
+                ScanMode::Exclusive => format!("{p}seq_a{k}"),
+                ScanMode::Inclusive => format!("{p}seq_a{k1}"),
+            };
+            let _ = writeln!(q, "(define-fun {p}seq_out_{k} () {sort} {out_src})");
+        }
+    }
+    let _ = writeln!(q, "(define-fun {p}hs1_0 () {sort} {x_prefix}_0)");
+    let _ = writeln!(q, "(define-fun {p}hs1_1 () {sort} ({comb} {x_prefix}_0 {x_prefix}_1))");
+    let _ = writeln!(q, "(define-fun {p}hs1_2 () {sort} ({comb} {x_prefix}_1 {x_prefix}_2))");
+    let _ = writeln!(q, "(define-fun {p}hs1_3 () {sort} ({comb} {x_prefix}_2 {x_prefix}_3))");
+    let _ = writeln!(q, "(define-fun {p}hs2_0 () {sort} {p}hs1_0)");
+    let _ = writeln!(q, "(define-fun {p}hs2_1 () {sort} {p}hs1_1)");
+    let _ = writeln!(q, "(define-fun {p}hs2_2 () {sort} ({comb} {p}hs1_0 {p}hs1_2))");
+    let _ = writeln!(q, "(define-fun {p}hs2_3 () {sort} ({comb} {p}hs1_1 {p}hs1_3))");
+    for k in 0..4 {
+        let loc = match (mode, k) {
+            (ScanMode::Inclusive, _) => format!("{p}hs2_{k}"),
+            (ScanMode::Exclusive, 0) => ident.to_string(),
+            (ScanMode::Exclusive, _) => format!("{p}hs2_{}", k - 1),
+        };
+        let _ = writeln!(q, "(define-fun {p}par_out_{k} () {sort} ({comb} {carry} {loc}))");
+    }
+    let _ = writeln!(q, "(define-fun {p}par_ncarry () {sort} ({comb} {carry} {p}hs2_3))");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_parallel_scan_circuit_query(
     table: &TableSpec,
@@ -882,35 +748,7 @@ fn build_parallel_scan_circuit_query(
                     }
                 }
             }
-            // Sequential Spec
-            let _ = writeln!(q, "(define-fun seq_a0 () (_ BitVec 32) carry)");
-            for k in 0..4 {
-                let k1 = k + 1;
-                let _ = writeln!(q, "(define-fun seq_a{k1} () (_ BitVec 32) (mcomb seq_a{k} x_{k}))");
-                let out_src = match scan.mode {
-                    ScanMode::Exclusive => format!("seq_a{k}"),
-                    ScanMode::Inclusive => format!("seq_a{k1}"),
-                };
-                let _ = writeln!(q, "(define-fun seq_out_{k} () (_ BitVec 32) {out_src})");
-            }
-            // Parallel Hillis-Steele 2-stage ping-pong + carry
-            let _ = writeln!(q, "(define-fun hs1_0 () (_ BitVec 32) x_0)");
-            let _ = writeln!(q, "(define-fun hs1_1 () (_ BitVec 32) (mcomb x_0 x_1))");
-            let _ = writeln!(q, "(define-fun hs1_2 () (_ BitVec 32) (mcomb x_1 x_2))");
-            let _ = writeln!(q, "(define-fun hs1_3 () (_ BitVec 32) (mcomb x_2 x_3))");
-            let _ = writeln!(q, "(define-fun hs2_0 () (_ BitVec 32) hs1_0)");
-            let _ = writeln!(q, "(define-fun hs2_1 () (_ BitVec 32) hs1_1)");
-            let _ = writeln!(q, "(define-fun hs2_2 () (_ BitVec 32) (mcomb hs1_0 hs1_2))");
-            let _ = writeln!(q, "(define-fun hs2_3 () (_ BitVec 32) (mcomb hs1_1 hs1_3))");
-            for k in 0..4 {
-                let loc = match (scan.mode, k) {
-                    (ScanMode::Inclusive, _) => format!("hs2_{k}"),
-                    (ScanMode::Exclusive, 0) => ident_bv.clone(),
-                    (ScanMode::Exclusive, _) => format!("hs2_{}", k - 1),
-                };
-                let _ = writeln!(q, "(define-fun par_out_{k} () (_ BitVec 32) (mcomb carry {loc}))");
-            }
-            let _ = writeln!(q, "(define-fun par_ncarry () (_ BitVec 32) (mcomb carry hs2_3))");
+            emit_hs_tile(&mut q, "", "(_ BitVec 32)", "mcomb", scan.mode, &ident_bv, "carry", "x", true);
             let _ = writeln!(
                 q,
                 "(assert (or (not (= par_out_0 seq_out_0)) (not (= par_out_1 seq_out_1)) (not (= par_out_2 seq_out_2)) (not (= par_out_3 seq_out_3)) (not (= par_ncarry seq_a4))))"
@@ -995,33 +833,7 @@ fn build_parallel_scan_circuit_query(
                     let _ = writeln!(q, "(assert (not (fp.isNaN x_{k})))");
                     let _ = writeln!(q, "(assert (not (fp.isInfinite x_{k})))");
                 }
-                let _ = writeln!(q, "(define-fun seq_a0 () Float32 carry)");
-                for k in 0..4 {
-                    let k1 = k + 1;
-                    let _ = writeln!(q, "(define-fun seq_a{k1} () Float32 (mcomb seq_a{k} x_{k}))");
-                    let out_src = match scan.mode {
-                        ScanMode::Exclusive => format!("seq_a{k}"),
-                        ScanMode::Inclusive => format!("seq_a{k1}"),
-                    };
-                    let _ = writeln!(q, "(define-fun seq_out_{k} () Float32 {out_src})");
-                }
-                let _ = writeln!(q, "(define-fun hs1_0 () Float32 x_0)");
-                let _ = writeln!(q, "(define-fun hs1_1 () Float32 (mcomb x_0 x_1))");
-                let _ = writeln!(q, "(define-fun hs1_2 () Float32 (mcomb x_1 x_2))");
-                let _ = writeln!(q, "(define-fun hs1_3 () Float32 (mcomb x_2 x_3))");
-                let _ = writeln!(q, "(define-fun hs2_0 () Float32 hs1_0)");
-                let _ = writeln!(q, "(define-fun hs2_1 () Float32 hs1_1)");
-                let _ = writeln!(q, "(define-fun hs2_2 () Float32 (mcomb hs1_0 hs1_2))");
-                let _ = writeln!(q, "(define-fun hs2_3 () Float32 (mcomb hs1_1 hs1_3))");
-                for k in 0..4 {
-                    let loc = match (scan.mode, k) {
-                        (ScanMode::Inclusive, _) => format!("hs2_{k}"),
-                        (ScanMode::Exclusive, 0) => ident_fp.clone(),
-                        (ScanMode::Exclusive, _) => format!("hs2_{}", k - 1),
-                    };
-                    let _ = writeln!(q, "(define-fun par_out_{k} () Float32 (mcomb carry {loc}))");
-                }
-                let _ = writeln!(q, "(define-fun par_ncarry () Float32 (mcomb carry hs2_3))");
+                emit_hs_tile(&mut q, "", "Float32", "mcomb", scan.mode, &ident_fp, "carry", "x", true);
                 let _ = writeln!(
                     q,
                     "(assert (or (not (fp.eq par_out_0 seq_out_0)) (not (fp.eq par_out_1 seq_out_1)) (not (fp.eq par_out_2 seq_out_2)) (not (fp.eq par_out_3 seq_out_3)) (not (fp.eq par_ncarry seq_a4))))"
@@ -1138,48 +950,7 @@ fn build_parallel_scan_circuit_query(
             for k in 0..4 {
                 let _ = writeln!(q, "(declare-const bv_x_{k} (_ BitVec 32))");
             }
-            let _ = writeln!(q, "(define-fun bv_seq_a0 () (_ BitVec 32) bv_carry)");
-            for k in 0..4 {
-                let k1 = k + 1;
-                let _ = writeln!(
-                    q,
-                    "(define-fun bv_seq_a{k1} () (_ BitVec 32) (bvadd bv_seq_a{k} bv_x_{k}))"
-                );
-                let out_src = match scan.mode {
-                    ScanMode::Exclusive => format!("bv_seq_a{k}"),
-                    ScanMode::Inclusive => format!("bv_seq_a{k1}"),
-                };
-                let _ = writeln!(q, "(define-fun bv_seq_out_{k} () (_ BitVec 32) {out_src})");
-            }
-            let _ = writeln!(q, "(define-fun bv_hs1_0 () (_ BitVec 32) bv_x_0)");
-            let _ = writeln!(q, "(define-fun bv_hs1_1 () (_ BitVec 32) (bvadd bv_x_0 bv_x_1))");
-            let _ = writeln!(q, "(define-fun bv_hs1_2 () (_ BitVec 32) (bvadd bv_x_1 bv_x_2))");
-            let _ = writeln!(q, "(define-fun bv_hs1_3 () (_ BitVec 32) (bvadd bv_x_2 bv_x_3))");
-            let _ = writeln!(q, "(define-fun bv_hs2_0 () (_ BitVec 32) bv_hs1_0)");
-            let _ = writeln!(q, "(define-fun bv_hs2_1 () (_ BitVec 32) bv_hs1_1)");
-            let _ = writeln!(
-                q,
-                "(define-fun bv_hs2_2 () (_ BitVec 32) (bvadd bv_hs1_0 bv_hs1_2))"
-            );
-            let _ = writeln!(
-                q,
-                "(define-fun bv_hs2_3 () (_ BitVec 32) (bvadd bv_hs1_1 bv_hs1_3))"
-            );
-            for k in 0..4 {
-                let loc = match (scan.mode, k) {
-                    (ScanMode::Inclusive, _) => format!("bv_hs2_{k}"),
-                    (ScanMode::Exclusive, 0) => ident_bv.clone(),
-                    (ScanMode::Exclusive, _) => format!("bv_hs2_{}", k - 1),
-                };
-                let _ = writeln!(
-                    q,
-                    "(define-fun bv_par_out_{k} () (_ BitVec 32) (bvadd bv_carry {loc}))"
-                );
-            }
-            let _ = writeln!(
-                q,
-                "(define-fun bv_par_ncarry () (_ BitVec 32) (bvadd bv_carry bv_hs2_3))"
-            );
+            emit_hs_tile(&mut q, "bv_", "(_ BitVec 32)", "bvadd", scan.mode, &ident_bv, "bv_carry", "bv_x", true);
 
             let _ = writeln!(q, "(declare-const carry Float32)");
             let _ = writeln!(q, "(assert (not (fp.isNaN carry)))");
@@ -1193,23 +964,7 @@ fn build_parallel_scan_circuit_query(
                 let _ = writeln!(q, "(assert (fp.geq x_{k} {}))", fp_hex(lo));
                 let _ = writeln!(q, "(assert (fp.leq x_{k} {}))", fp_hex(hi));
             }
-            let _ = writeln!(q, "(define-fun hs1_0 () Float32 x_0)");
-            let _ = writeln!(q, "(define-fun hs1_1 () Float32 (fp.add RNE x_0 x_1))");
-            let _ = writeln!(q, "(define-fun hs1_2 () Float32 (fp.add RNE x_1 x_2))");
-            let _ = writeln!(q, "(define-fun hs1_3 () Float32 (fp.add RNE x_2 x_3))");
-            let _ = writeln!(q, "(define-fun hs2_0 () Float32 hs1_0)");
-            let _ = writeln!(q, "(define-fun hs2_1 () Float32 hs1_1)");
-            let _ = writeln!(q, "(define-fun hs2_2 () Float32 (fp.add RNE hs1_0 hs1_2))");
-            let _ = writeln!(q, "(define-fun hs2_3 () Float32 (fp.add RNE hs1_1 hs1_3))");
-            for k in 0..4 {
-                let loc = match (scan.mode, k) {
-                    (ScanMode::Inclusive, _) => format!("hs2_{k}"),
-                    (ScanMode::Exclusive, 0) => ident_fp.clone(),
-                    (ScanMode::Exclusive, _) => format!("hs2_{}", k - 1),
-                };
-                let _ = writeln!(q, "(define-fun par_out_{k} () Float32 (fp.add RNE carry {loc}))");
-            }
-            let _ = writeln!(q, "(define-fun par_ncarry () Float32 (fp.add RNE carry hs2_3))");
+            emit_hs_tile(&mut q, "", "Float32", "fp.add RNE", scan.mode, &ident_fp, "carry", "x", false);
 
             let mut disj = vec![
                 "(not (= bv_par_out_0 bv_seq_out_0))".to_string(),
@@ -1337,67 +1092,6 @@ fn build_parallel_compact_circuit_query(cap: usize) -> String {
     q
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_concrete_counterexample_query(
-    table: &TableSpec,
-    extra: &HashMap<String, ColumnSpec>,
-    cols: &[String],
-    lookups: &[SmtLookupRecord],
-    spec_expr: &LoweredExpr,
-    impl_expr: &LoweredExpr,
-    spec_sin_vals: &[f32],
-    impl_sin_vals: &[f32],
-    spec_exp_vals: &[f32],
-    impl_exp_vals: &[f32],
-    spec_log2_vals: &[f32],
-    impl_log2_vals: &[f32],
-    spec_exp2_vals: &[f32],
-    impl_exp2_vals: &[f32],
-    tol_abs: f32,
-    forbid_nan_inf: bool,
-) -> String {
-    let mut q = String::new();
-    emit_column_decls_ext(&mut q, table, extra, cols);
-    emit_lookup_witness_decls(&mut q, table, extra, lookups);
-    let mode = WitnessBindingMode::ConcreteCounterexample {
-        spec_sin_vals,
-        impl_sin_vals,
-        spec_exp_vals,
-        impl_exp_vals,
-        spec_log2_vals,
-        impl_log2_vals,
-        spec_exp2_vals,
-        impl_exp2_vals,
-    };
-    let mut bcast_map = HashMap::new();
-    emit_bitcast_witness_decls(&mut q, spec_expr, false, &mode, &mut bcast_map, &mut Vec::new());
-    emit_bitcast_witness_decls(&mut q, impl_expr, true, &mode, &mut bcast_map, &mut Vec::new());
-    let s_smt = lowered_to_smt_with_bcast(spec_expr, false, &mode, Some(&bcast_map));
-    let i_smt = lowered_to_smt_with_bcast(impl_expr, true, &mode, Some(&bcast_map));
-    let _ = writeln!(q, "(define-fun spec_val () Float32 {s_smt})");
-    let _ = writeln!(q, "(define-fun impl_val () Float32 {i_smt})");
-    let _ = writeln!(
-        q,
-        "(define-fun diff_val () Float32 (fp.abs (fp.sub RNE spec_val impl_val)))"
-    );
-    if forbid_nan_inf {
-        let _ = writeln!(
-            q,
-            "(assert (or (fp.isNaN spec_val) (fp.isInfinite spec_val) (fp.isNaN impl_val) (fp.isInfinite impl_val) (fp.gt diff_val {})))",
-            fp_hex(tol_abs)
-        );
-    } else {
-        let _ = writeln!(
-            q,
-            "(assert (or (not (= (fp.isNaN spec_val) (fp.isNaN impl_val))) (and (not (fp.isNaN spec_val)) (not (fp.isNaN impl_val)) (or (not (= (fp.isInfinite spec_val) (fp.isInfinite impl_val))) (and (fp.isInfinite spec_val) (not (= (fp.isNegative spec_val) (fp.isNegative impl_val)))) (and (not (fp.isInfinite spec_val)) (fp.gt diff_val {}))))))",
-            fp_hex(tol_abs)
-        );
-    }
-    let _ = writeln!(q, "(check-sat)");
-    let _ = writeln!(q, "(get-model)");
-    q
-}
-
 fn emit_approx_witness_decls(
     q: &mut String,
     sin_witness_count: usize,
@@ -1406,33 +1100,24 @@ fn emit_approx_witness_decls(
     exp2_bounds: &[(f32, f32)],
     fma_witnesses: &[FmaWitnessMeta],
 ) -> Vec<String> {
+    let mut decl_range = |prefix: &str, id: usize, lo: f32, hi: f32| {
+        let _ = writeln!(q, "(declare-const {prefix}_{id} Float32)");
+        let _ = writeln!(q, "(assert (not (fp.isNaN {prefix}_{id})))");
+        let _ = writeln!(q, "(assert (not (fp.isInfinite {prefix}_{id})))");
+        let _ = writeln!(q, "(assert (fp.geq {prefix}_{id} {}))", fp_hex(lo.min(hi)));
+        let _ = writeln!(q, "(assert (fp.leq {prefix}_{id} {}))", fp_hex(hi.max(lo)));
+    };
     for id in 0..sin_witness_count {
-        let _ = writeln!(q, "(declare-const sin_w_{id} Float32)");
-        let _ = writeln!(q, "(assert (not (fp.isNaN sin_w_{id})))");
-        let _ = writeln!(q, "(assert (not (fp.isInfinite sin_w_{id})))");
-        let _ = writeln!(q, "(assert (fp.geq sin_w_{id} {}))", fp_hex(-1.0));
-        let _ = writeln!(q, "(assert (fp.leq sin_w_{id} {}))", fp_hex(1.0));
+        decl_range("sin_w", id, -1.0, 1.0);
     }
     for id in 0..exp_witness_count {
-        let _ = writeln!(q, "(declare-const exp_w_{id} Float32)");
-        let _ = writeln!(q, "(assert (not (fp.isNaN exp_w_{id})))");
-        let _ = writeln!(q, "(assert (not (fp.isInfinite exp_w_{id})))");
-        let _ = writeln!(q, "(assert (fp.geq exp_w_{id} {}))", fp_hex(0.0));
-        let _ = writeln!(q, "(assert (fp.leq exp_w_{id} {}))", fp_hex(1.0));
+        decl_range("exp_w", id, 0.0, 1.0);
     }
     for (id, &(lo, hi)) in log2_bounds.iter().enumerate() {
-        let _ = writeln!(q, "(declare-const log2_w_{id} Float32)");
-        let _ = writeln!(q, "(assert (not (fp.isNaN log2_w_{id})))");
-        let _ = writeln!(q, "(assert (not (fp.isInfinite log2_w_{id})))");
-        let _ = writeln!(q, "(assert (fp.geq log2_w_{id} {}))", fp_hex(lo.min(hi)));
-        let _ = writeln!(q, "(assert (fp.leq log2_w_{id} {}))", fp_hex(hi.max(lo)));
+        decl_range("log2_w", id, lo, hi);
     }
     for (id, &(lo, hi)) in exp2_bounds.iter().enumerate() {
-        let _ = writeln!(q, "(declare-const exp2_w_{id} Float32)");
-        let _ = writeln!(q, "(assert (not (fp.isNaN exp2_w_{id})))");
-        let _ = writeln!(q, "(assert (not (fp.isInfinite exp2_w_{id})))");
-        let _ = writeln!(q, "(assert (fp.geq exp2_w_{id} {}))", fp_hex(lo.min(hi)));
-        let _ = writeln!(q, "(assert (fp.leq exp2_w_{id} {}))", fp_hex(hi.max(lo)));
+        decl_range("exp2_w", id, lo, hi);
     }
 
     let mode = WitnessBindingMode::SharedSymbolic;
@@ -1549,78 +1234,17 @@ fn build_shared_symbolic_lowering_query(
     q
 }
 
-fn try_fast_bitwuzla_counterexample(smt2_query: &str, timeout_ms: u32) -> Option<SmtProofOutcome> {
-    let probe = crate::probe_smt_solvers();
-    let bw_path = probe.bitwuzla_path?;
-    let seq = FAST_SMT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp_guard =
-        crate::TempFileGuard(env::temp_dir().join(format!("erminea_cex_{pid}_{seq}.smt2")));
-    let tmp = &tmp_guard.0;
-    fs::write(tmp, smt2_query).ok()?;
-    let out = Command::new(&bw_path)
-        .arg(format!("--time-limit={timeout_ms}"))
-        .arg(tmp)
-        .output()
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
-    if lines.next() == Some("sat") {
-        let model: Vec<&str> = lines.collect();
-        Some(SmtProofOutcome::SatCounterexample {
-            solver: "bitwuzla".to_string(),
-            model: model.join("\n"),
-        })
-    } else {
-        None
-    }
-}
-
 fn expr_any_node(e: &Expr, pred: fn(&Expr) -> bool) -> bool {
     if pred(e) {
         return true;
     }
-    match e {
-        Expr::Col(_) | Expr::Nb(_) | Expr::LitF32(_) | Expr::LitInt(_) | Expr::LitBool(_) => false,
-        Expr::Let(bs, body) => {
-            bs.iter().any(|(_, ve)| expr_any_node(ve, pred)) || expr_any_node(body, pred)
+    let mut hit = false;
+    e.visit_children(|c| {
+        if !hit && expr_any_node(c, pred) {
+            hit = true;
         }
-        Expr::Lookup { idx, .. } => expr_any_node(idx, pred),
-        Expr::Lookup2d { x, y, .. } => expr_any_node(x, pred) || expr_any_node(y, pred),
-        Expr::Neg(a)
-        | Expr::Abs(a)
-        | Expr::Sin2Pi(a)
-        | Expr::ExpNeg(a)
-        | Expr::Sqrt(a)
-        | Expr::Log2(a)
-        | Expr::Exp2(a)
-        | Expr::FractUnit(a)
-        | Expr::Not(a)
-        | Expr::ToF32(a)
-        | Expr::ToI32(a)
-        | Expr::ToU32(a)
-        | Expr::UnpackU8(a, _) => expr_any_node(a, pred),
-        Expr::PackU8x4(lanes) => lanes.iter().any(|l| expr_any_node(l, pred)),
-        Expr::Add(a, b)
-        | Expr::Sub(a, b)
-        | Expr::Mul(a, b)
-        | Expr::Div(a, b)
-        | Expr::Min(a, b)
-        | Expr::Max(a, b)
-        | Expr::BitOp(_, a, b)
-        | Expr::Cmp(_, a, b)
-        | Expr::Logic(_, a, b)
-        | Expr::Where(a, b) => expr_any_node(a, pred) || expr_any_node(b, pred),
-        Expr::Fma(a, b, c) | Expr::Clamp(a, b, c) | Expr::If(a, b, c) => {
-            expr_any_node(a, pred) || expr_any_node(b, pred) || expr_any_node(c, pred)
-        }
-        Expr::SelectGe(a, b, t, f) => {
-            expr_any_node(a, pred)
-                || expr_any_node(b, pred)
-                || expr_any_node(t, pred)
-                || expr_any_node(f, pred)
-        }
-    }
+    });
+    hit
 }
 
 pub fn expr_contains_sin(e: &Expr) -> bool {
@@ -2345,7 +1969,14 @@ fn compute_approx_env(
             } else {
                 0.0
             };
-            next_exp.push((0.0, 1.0, (cert_exp as f64) + in_prop));
+            let (elo, ehi) = if alo.is_finite() && ahi.is_finite() {
+                let a = (-(ahi.clamp(0.0, 87.0))).exp();
+                let b = (-(alo.clamp(0.0, 87.0))).exp();
+                (a.min(b), a.max(b))
+            } else {
+                (0.0, 1.0)
+            };
+            next_exp.push((elo, ehi, (cert_exp as f64) + in_prop));
         }
         let mut next_log2 = Vec::with_capacity(w_log2);
         let mut next_log2_smt = Vec::with_capacity(w_log2);
@@ -2418,74 +2049,18 @@ fn compute_approx_env(
 }
 
 fn expr_collect_nb_cols(e: &Expr, out: &mut Vec<String>) {
-    match e {
-        Expr::Nb(c) => {
-            if !out.iter().any(|x| x == c) {
-                out.push(c.clone());
-            }
-        }
-        Expr::Col(_) | Expr::LitF32(_) | Expr::LitInt(_) | Expr::LitBool(_) => {}
-        Expr::Let(bs, body) => {
-            for (_, ve) in bs {
-                expr_collect_nb_cols(ve, out);
-            }
-            expr_collect_nb_cols(body, out);
-        }
-        Expr::Lookup { idx, .. } => expr_collect_nb_cols(idx, out),
-        Expr::Lookup2d { x, y, .. } => {
-            expr_collect_nb_cols(x, out);
-            expr_collect_nb_cols(y, out);
-        }
-        Expr::Neg(a)
-        | Expr::Abs(a)
-        | Expr::Sin2Pi(a)
-        | Expr::ExpNeg(a)
-        | Expr::Sqrt(a)
-        | Expr::Log2(a)
-        | Expr::Exp2(a)
-        | Expr::FractUnit(a)
-        | Expr::Not(a)
-        | Expr::ToF32(a)
-        | Expr::ToI32(a)
-        | Expr::ToU32(a)
-        | Expr::UnpackU8(a, _) => expr_collect_nb_cols(a, out),
-        Expr::PackU8x4(lanes) => {
-            for l in lanes {
-                expr_collect_nb_cols(l, out);
-            }
-        }
-        Expr::Add(a, b)
-        | Expr::Sub(a, b)
-        | Expr::Mul(a, b)
-        | Expr::Div(a, b)
-        | Expr::Min(a, b)
-        | Expr::Max(a, b)
-        | Expr::BitOp(_, a, b)
-        | Expr::Cmp(_, a, b)
-        | Expr::Logic(_, a, b)
-        | Expr::Where(a, b) => {
-            expr_collect_nb_cols(a, out);
-            expr_collect_nb_cols(b, out);
-        }
-        Expr::Fma(a, b, c) | Expr::Clamp(a, b, c) | Expr::If(a, b, c) => {
-            expr_collect_nb_cols(a, out);
-            expr_collect_nb_cols(b, out);
-            expr_collect_nb_cols(c, out);
-        }
-        Expr::SelectGe(a, b, t, f) => {
-            expr_collect_nb_cols(a, out);
-            expr_collect_nb_cols(b, out);
-            expr_collect_nb_cols(t, out);
-            expr_collect_nb_cols(f, out);
+    if let Expr::Nb(c) = e {
+        if !out.iter().any(|x| x == c) {
+            out.push(c.clone());
         }
     }
+    e.visit_children(|child| expr_collect_nb_cols(child, out));
 }
 
 fn expr_mentions_any_ident(e: &Expr, names: &[String]) -> bool {
     fn go(e: &Expr, names: &[String], shadowed: &mut Vec<String>) -> bool {
         match e {
             Expr::Col(c) => !shadowed.contains(c) && names.iter().any(|n| n == c),
-            Expr::Nb(_) | Expr::LitF32(_) | Expr::LitInt(_) | Expr::LitBool(_) => false,
             Expr::Let(bs, body) => {
                 let saved = shadowed.len();
                 for (v, ve) in bs {
@@ -2499,40 +2074,14 @@ fn expr_mentions_any_ident(e: &Expr, names: &[String]) -> bool {
                 shadowed.truncate(saved);
                 hit
             }
-            Expr::Lookup { idx, .. } => go(idx, names, shadowed),
-            Expr::Lookup2d { x, y, .. } => go(x, names, shadowed) || go(y, names, shadowed),
-            Expr::Neg(a)
-            | Expr::Abs(a)
-            | Expr::Sin2Pi(a)
-            | Expr::ExpNeg(a)
-            | Expr::Sqrt(a)
-            | Expr::Log2(a)
-            | Expr::Exp2(a)
-            | Expr::FractUnit(a)
-            | Expr::Not(a)
-            | Expr::ToF32(a)
-            | Expr::ToI32(a)
-            | Expr::ToU32(a)
-            | Expr::UnpackU8(a, _) => go(a, names, shadowed),
-            Expr::PackU8x4(lanes) => lanes.iter().any(|l| go(l, names, shadowed)),
-            Expr::Add(a, b)
-            | Expr::Sub(a, b)
-            | Expr::Mul(a, b)
-            | Expr::Div(a, b)
-            | Expr::Min(a, b)
-            | Expr::Max(a, b)
-            | Expr::BitOp(_, a, b)
-            | Expr::Cmp(_, a, b)
-            | Expr::Logic(_, a, b)
-            | Expr::Where(a, b) => go(a, names, shadowed) || go(b, names, shadowed),
-            Expr::Fma(a, b, c) | Expr::Clamp(a, b, c) | Expr::If(a, b, c) => {
-                go(a, names, shadowed) || go(b, names, shadowed) || go(c, names, shadowed)
-            }
-            Expr::SelectGe(a, b, t, f) => {
-                go(a, names, shadowed)
-                    || go(b, names, shadowed)
-                    || go(t, names, shadowed)
-                    || go(f, names, shadowed)
+            _ => {
+                let mut hit = false;
+                e.visit_children(|child| {
+                    if !hit && go(child, names, shadowed) {
+                        hit = true;
+                    }
+                });
+                hit
             }
         }
     }
@@ -2630,11 +2179,6 @@ fn verify_one_expr_obligations_ext(
     let w_exp = impl_wc.exp_args.len();
     let w_log2 = impl_wc.log2_args.len();
     let w_exp2 = impl_wc.exp2_args.len();
-
-    let (_, worst_sin_x) = certs.sin.unwrap_or((0.0, 0.0));
-    let (_, worst_exp_x) = certs.exp.unwrap_or((0.0, 0.0));
-    let (_, worst_log2_x) = certs.log2.unwrap_or((0.0, 1.0));
-    let (_, worst_exp2_x) = certs.exp2_rel.unwrap_or((0.0, 0.5));
 
     let ApproxEnvBounds {
         env: aenv,
@@ -2866,45 +2410,15 @@ fn verify_one_expr_obligations_ext(
     };
 
     if exp2_overflow || !prop_err.is_finite() || prop_err > eff_tol_abs {
-        let exact_s = (std::f64::consts::TAU * (worst_sin_x as f64)).sin() as f32;
-        let poly_s = sched.sin_approx.eval_f32(worst_sin_x, sched.contract_fma);
-        let exact_e = (-(worst_exp_x as f64)).exp() as f32;
-        let poly_e = eval_exp_neg_poly_f32(worst_exp_x, sched.contract_fma);
-        let exact_l2 = (worst_log2_x.max(LOG2_MIN_NORM) as f64).log2() as f32;
-        let poly_l2 = eval_log2_poly_f32(worst_log2_x, sched.contract_fma);
-        let exact_e2 = (worst_exp2_x as f64).exp2() as f32;
-        let poly_e2 = eval_exp2_poly_f32(worst_exp2_x, sched.contract_fma);
-
-        let cex_q = build_concrete_counterexample_query(
-            table,
-            extra_specs,
-            &cols,
-            &impl_wc.lookups,
-            &spec_low,
-            &impl_low,
-            &vec![exact_s; w_sin],
-            &vec![poly_s; w_sin],
-            &vec![exact_e; w_exp],
-            &vec![poly_e; w_exp],
-            &vec![exact_l2; w_log2],
-            &vec![poly_l2; w_log2],
-            &vec![exact_e2; w_exp2],
-            &vec![poly_e2; w_exp2],
-            kernel_tol_abs,
-            forbid_nan,
-        );
-        let outcome = try_fast_bitwuzla_counterexample(&cex_q, 700).unwrap_or_else(|| {
-            SmtProofOutcome::SatCounterexample {
+        obligations.push(SmtObligationResult {
+            name: format!("{label_prefix}_approx_error_budget"),
+            tolerance_abs: kernel_tol_abs,
+            outcome: SmtProofOutcome::SatCounterexample {
                 solver: "interval_certifier".to_string(),
                 model: format!(
                     "propagated approximation/FMA error {prop_err:.3e} exceeds Spec budget {kernel_tol_abs:.3e}"
                 ),
-            }
-        });
-        obligations.push(SmtObligationResult {
-            name: format!("{label_prefix}_approx_error_budget"),
-            tolerance_abs: kernel_tol_abs,
-            outcome,
+            },
         });
         return;
     }
@@ -3119,12 +2633,10 @@ pub fn prove_kernel_schedule_smt(
         ) {
             Ok((scan_q, scan_tol, cex_fallback)) => {
                 let outcome = if let Some(reason) = cex_fallback {
-                    try_fast_bitwuzla_counterexample(&scan_q, 700).unwrap_or_else(|| {
-                        SmtProofOutcome::SatCounterexample {
-                            solver: "interval_certifier".to_string(),
-                            model: reason,
-                        }
-                    })
+                    SmtProofOutcome::SatCounterexample {
+                        solver: "interval_certifier".to_string(),
+                        model: reason,
+                    }
                 } else {
                     run_smtlib2_query(&scan_q)
                 };
@@ -3480,126 +2992,9 @@ pub fn prove_kernel_schedule_smt(
             (locals, specs)
         };
         if st.passes == 1 {
-            fn is_nonneg(
-                e: &Expr,
-                table: &TableSpec,
-                step_lets: &[(String, Expr)],
-                step_specs: &HashMap<String, ColumnSpec>,
-            ) -> bool {
-                match e {
-                    Expr::LitF32(v) => v.is_finite() && *v >= 0.0,
-                    Expr::LitInt(v) => *v >= 0,
-                    Expr::ExpNeg(_) | Expr::Exp2(_) | Expr::Sqrt(_) | Expr::Abs(_) => true,
-                    Expr::ToF32(inner) => is_nonneg(inner, table, step_lets, step_specs),
-                    Expr::Col(nm) => {
-                        if let Some((idx, (_, le))) = step_lets
-                            .iter()
-                            .enumerate()
-                            .rev()
-                            .find(|(_, (k, _))| k == nm)
-                        {
-                            is_nonneg(le, table, &step_lets[..idx], step_specs)
-                        } else {
-                            lookup_symbol_spec(table, step_specs, nm).is_some_and(|c| {
-                                c.range.is_some_and(|(lo, hi)| lo >= 0.0 && hi.is_finite())
-                                    || c.int_range.is_some_and(|(lo, _)| lo >= 0)
-                            })
-                        }
-                    }
-                    Expr::Add(a, b) | Expr::Mul(a, b) => {
-                        is_nonneg(a, table, step_lets, step_specs)
-                            && is_nonneg(b, table, step_lets, step_specs)
-                    }
-                    _ => false,
-                }
-            }
-            let is_bounded_finite =
-                |e: &Expr, step_lets: &[(String, Expr)], step_specs: &HashMap<String, ColumnSpec>| {
-                    for cand_ty in [IrType::F32, IrType::I32, IrType::U32] {
-                        let (bl, bh, be) = expr_interval_with_lets(
-                            e,
-                            step_lets,
-                            cand_ty,
-                            &step_locals,
-                            true,
-                            step_specs,
-                        );
-                        let (blo, bhi) = (bl - be, bh + be);
-                        if blo.is_finite() && bhi.is_finite() {
-                            return blo.abs().max(bhi.abs()) <= (f32::MAX as f64) * 0.5;
-                        }
-                    }
-                    false
-                };
-            let is_zero_at_center =
-                |e: &Expr, step_lets: &[(String, Expr)], step_specs: &HashMap<String, ColumnSpec>| {
-                    type BfFn<'a> = dyn Fn(&Expr, &[(String, Expr)]) -> bool + 'a;
-                    fn go(e: &Expr, step_lets: &[(String, Expr)], is_bf: &BfFn<'_>) -> bool {
-                        match e {
-                            Expr::LitF32(v) => *v == 0.0,
-                            Expr::LitInt(0) => true,
-                            Expr::Col(nm) if nm == "dx" || nm == "dy" => true,
-                            Expr::Col(nm) => {
-                                if let Some((idx, (_, le))) = step_lets
-                                    .iter()
-                                    .enumerate()
-                                    .rev()
-                                    .find(|(_, (k, _))| k == nm)
-                                {
-                                    go(le, &step_lets[..idx], is_bf)
-                                } else {
-                                    false
-                                }
-                            }
-                            Expr::ToF32(inner) | Expr::Neg(inner) | Expr::Abs(inner) => {
-                                go(inner, step_lets, is_bf)
-                            }
-                            Expr::Add(a, b) | Expr::Sub(a, b) => {
-                                go(a, step_lets, is_bf) && go(b, step_lets, is_bf)
-                            }
-                            Expr::Mul(a, b) => {
-                                (go(a, step_lets, is_bf) && is_bf(b, step_lets))
-                                    || (go(b, step_lets, is_bf) && is_bf(a, step_lets))
-                            }
-                            _ => false,
-                        }
-                    }
-                    let bf = |ex: &Expr, ls: &[(String, Expr)]| is_bounded_finite(ex, ls, step_specs);
-                    go(e, step_lets, &bf)
-                };
-            type ZcFn<'a> =
-                dyn Fn(&Expr, &[(String, Expr)], &HashMap<String, ColumnSpec>) -> bool + 'a;
-            fn is_ge_one_at_center(
-                e: &Expr,
-                table: &TableSpec,
-                step_lets: &[(String, Expr)],
-                step_specs: &HashMap<String, ColumnSpec>,
-                is_zc: &ZcFn<'_>,
-            ) -> bool {
-                match e {
-                    Expr::LitF32(v) => v.is_finite() && *v >= 1.0,
-                    Expr::ExpNeg(arg) | Expr::Exp2(arg) => is_zc(arg, step_lets, step_specs),
-                    Expr::Col(nm) => {
-                        if let Some((idx, (_, le))) = step_lets
-                            .iter()
-                            .enumerate()
-                            .rev()
-                            .find(|(_, (k, _))| k == nm)
-                        {
-                            is_ge_one_at_center(le, table, &step_lets[..idx], step_specs, is_zc)
-                        } else {
-                            false
-                        }
-                    }
-                    Expr::Add(a, b) => {
-                        (is_ge_one_at_center(a, table, step_lets, step_specs, is_zc)
-                            && is_nonneg(b, table, step_lets, step_specs))
-                            || (is_nonneg(a, table, step_lets, step_specs)
-                                && is_ge_one_at_center(b, table, step_lets, step_specs, is_zc))
-                    }
-                    _ => false,
-                }
-            }
+            let mut center_specs = step_specs.clone();
+            center_specs.insert("dx".to_string(), mk_col_spec("dx", ScalarType::I32, 0, 0, 0.0, 0.0));
+            center_specs.insert("dy".to_string(), mk_col_spec("dy", ScalarType::I32, 0, 0, 0.0, 0.0));
             for (av, (_an, ne)) in st.accs.iter().zip(st.step_next.iter()) {
                 if av.ty != ScalarType::F32 {
                     continue;
@@ -3629,34 +3024,28 @@ pub fn prove_kernel_schedule_smt(
                     true,
                     &step_specs,
                 );
-                let init_nonneg = ilo >= 0.0
-                    && (ilo - ierr).is_finite()
-                    && (ihi + ierr).is_finite()
-                    && is_nonneg(&av.init, table, &[], &pass_specs);
-                let term_nonneg = tlo >= 0.0
-                    && (tlo - terr).is_finite()
-                    && (thi + terr).is_finite()
-                    && is_nonneg(term, table, &st.step_lets, &step_specs);
-                if init_nonneg
-                    && term_nonneg
-                    && (matches!(av.init, Expr::LitF32(v) if v.is_finite() && v >= 1.0)
-                        || is_ge_one_at_center(
-                            term,
-                            table,
-                            &st.step_lets,
-                            &step_specs,
-                            &is_zero_at_center,
-                        ))
-                {
+                let (clo, _chi, cerr) = expr_interval_with_lets(
+                    term,
+                    &st.step_lets,
+                    IrType::F32,
+                    &step_locals,
+                    true,
+                    &center_specs,
+                );
+                let init_nonneg = ilo >= 0.0 && (ilo - ierr).is_finite() && (ihi + ierr).is_finite();
+                let term_nonneg = tlo >= 0.0 && (tlo - terr).is_finite() && (thi + terr).is_finite();
+                let lb = (ilo - ierr).max(clo - cerr);
+                if init_nonneg && term_nonneg && lb.is_finite() && lb >= 0.5 {
                     let upper_hi = commit_specs
                         .get(&av.name)
                         .and_then(|c| c.range)
                         .map(|(_, hi)| hi)
                         .unwrap_or(f32::MAX)
                         .max(1.0);
+                    let lo_f32 = (lb as f32).clamp(0.5, upper_hi);
                     commit_specs.insert(
                         av.name.clone(),
-                        mk_col_spec(&av.name, ScalarType::F32, 1, i32::MAX as i64, 1.0, upper_hi),
+                        mk_col_spec(&av.name, ScalarType::F32, 0, i32::MAX as i64, lo_f32, upper_hi),
                     );
                 }
             }
@@ -3993,6 +3382,30 @@ mod tests {
             run_smtlib2_query(&q2),
             SmtProofOutcome::UnsatProved { .. }
         ));
+
+        let mut unc_table = table.clone();
+        unc_table.columns[0].range = None;
+        let mut qu = String::new();
+        emit_column_decls_ext(&mut qu, &unc_table, &extra, &cols);
+        qu.push_str(&format!("(assert (fp.gt col_x {}))\n(check-sat)\n", fp_hex(1.0e6)));
+        assert!(
+            matches!(run_smtlib2_query(&qu), SmtProofOutcome::SatCounterexample { .. }),
+            "unconstrained f32 must span beyond 1e3"
+        );
+        let let_expr = LoweredExpr::Let(
+            vec![("x".to_string(), IrType::F32, LoweredExpr::LitF32(-0.0))],
+            Box::new(LoweredExpr::BitcastI32FromF32(Box::new(x_expr))),
+        );
+        let mut q3 = String::new();
+        emit_column_decls_ext(&mut q3, &table, &extra, &cols);
+        let mut bm3 = HashMap::new();
+        emit_bitcast_witness_decls(&mut q3, &let_expr, true, &mode, &mut bm3, &mut Vec::new());
+        let smt_e = lowered_to_smt_with_bcast(&let_expr, true, &mode, Some(&bm3));
+        q3.push_str(&format!("(assert (not (= {smt_e} #x80000000)))\n(check-sat)\n"));
+        assert!(
+            matches!(run_smtlib2_query(&q3), SmtProofOutcome::UnsatProved { .. }),
+            "scoped BitcastI32FromF32 inside column-shadowing Let must prove -0.0 -> 0x80000000"
+        );
     }
 
     #[test]
@@ -4021,6 +3434,35 @@ mod tests {
         assert!(
             !rep.all_proved,
             "stencil acc named ws without certified >= 1.0 center tap must fail divide-by-zero proof"
+        );
+
+        let st_zero_src = r#"
+        (spec stencil_zero_div
+          (table G (key id u32) (capacity 16)
+            (grid w h)
+            (param w i32 4 (range 1 64))
+            (param h i32 4 (range 1 64))
+            (col src f32 (range 0.0 10.0))
+            (col out f32))
+          (kernel k (table G)
+            (equivalence (max_abs_err 1.0e-2) (forbid_nan_inf true))
+            (stencil_2d
+              (axis x)
+              (radius 1 1)
+              (border clamp)
+              (acc (ws f32 0.0) (acc f32 0.0))
+              (step
+                (let d 0.0)
+                (let d 2.0)
+                (let w (if (== dx 0) 0.0 d))
+                (next (ws (+ ws w)) (acc (+ acc (* w (nb src))))))
+              (commit (update out (/ acc ws))))))
+        "#;
+        let sz_spec = parse_spec_sexp(st_zero_src).expect("parse stencil_zero_div");
+        let sz_rep = prove_kernel_schedule_smt(&sz_spec.tables[0], &sz_spec.kernels[0], &mk_sched("k", false));
+        assert!(
+            !sz_rep.all_proved,
+            "stencil_2d dividing by ws that may be 0.0 at center must be rejected: {sz_rep:?}"
         );
     }
 
@@ -4276,36 +3718,20 @@ mod tests {
             "parallel f32 scan over capacity 1024 and range 0..1e36 must reject overflow: {srep:?}"
         );
 
-        let tbl = &lspec.tables[0];
-        let empty_extra = HashMap::new();
-        let q_cex = build_concrete_counterexample_query(
-            tbl,
-            &empty_extra,
-            &[],
-            &[],
-            &LoweredExpr::Div(
-                IrType::F32,
-                Box::new(LoweredExpr::LitF32(0.0)),
-                Box::new(LoweredExpr::LitF32(0.0)),
-            ),
-            &LoweredExpr::LitF32(0.0),
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            1.0,
-            true,
-        );
+        let exp_src = r#"
+        (spec exp2_scan_overflow
+          (table T (key id u32) (capacity 8)
+            (col x_big f32 (range 0.0 100.0))
+            (col out f32))
+          (kernel k (table T)
+            (equivalence (max_abs_err 1.0e-2) (forbid_nan_inf true))
+            (scan inclusive add out (exp2 x_big))))
+        "#;
+        let exp_spec = parse_spec_sexp(exp_src).expect("parse exp2_scan_overflow");
+        let exp_rep = prove_kernel_schedule_smt(&exp_spec.tables[0], &exp_spec.kernels[0], &mk_sched("k", true));
         assert!(
-            matches!(
-                run_smtlib2_query(&q_cex),
-                SmtProofOutcome::SatCounterexample { .. }
-            ),
-            "build_concrete_counterexample_query with forbid_nan_inf: true must reject spec_val=NaN vs finite 0.0"
+            !exp_rep.all_proved,
+            "GPU scan over exp2(100) must reject overflow rather than cap at 1e6: {exp_rep:?}"
         );
     }
 
@@ -4373,123 +3799,7 @@ mod tests {
     }
 
     #[test]
-    fn round3_unconstrained_f32_spans_full_domain_and_scoped_bitcast_let_proves() {
-        // An unconstrained `f32` column must allow counterexamples outside [-1e3, 1e3].
-        let unc_src = r#"
-        (spec unc_f32_dom
-          (table T (key id u32) (capacity 8) (col x f32))
-          (kernel k_unc (table T)
-            (equivalence (exact_bits true))
-            (update x (* x 1.0))))
-        "#;
-        let unc_spec = parse_spec_sexp(unc_src).expect("parse unc_f32_dom");
-        let mut q = String::new();
-        emit_column_decls_ext(&mut q, &unc_spec.tables[0], &HashMap::new(), &["x".to_string()]);
-        q.push_str(&format!("(assert (fp.gt col_x {}))\n(check-sat)\n", fp_hex(1.0e6)));
-        assert!(
-            matches!(run_smtlib2_query(&q), SmtProofOutcome::SatCounterexample { .. }),
-            "unconstrained f32 column must not be artificially capped at 1e3:\n{q}"
-        );
-
-        // BitcastI32FromF32 inside a Let that shadows a column name must bind col_x inside the assert.
-        let inner_x = LoweredExpr::Col("x".to_string(), IrType::F32);
-        let let_expr = LoweredExpr::Let(
-            vec![("x".to_string(), IrType::F32, LoweredExpr::LitF32(-0.0))],
-            Box::new(LoweredExpr::BitcastI32FromF32(Box::new(inner_x))),
-        );
-        let mut q2 = String::new();
-        emit_column_decls_ext(&mut q2, &unc_spec.tables[0], &HashMap::new(), &["x".to_string()]);
-        let mode = WitnessBindingMode::SharedSymbolic;
-        let mut bm = HashMap::new();
-        emit_bitcast_witness_decls(&mut q2, &let_expr, true, &mode, &mut bm, &mut Vec::new());
-        let smt_e = lowered_to_smt_with_bcast(&let_expr, true, &mode, Some(&bm));
-        q2.push_str(&format!("(assert (not (= {smt_e} #x80000000)))\n(check-sat)\n"));
-        assert!(
-            matches!(run_smtlib2_query(&q2), SmtProofOutcome::UnsatProved { .. }),
-            "scoped BitcastI32FromF32 inside column-shadowing Let must prove -0.0 -> 0x80000000:\n{q2}"
-        );
-    }
-
-    #[test]
-    fn round4_cast_fma_exp2_scan_overflow_and_stencil_zero_div_rejected() {
-        // 1. ToU32(i32) bit-reinterpretation under FMA + ExactBits must NOT prove via continuous interval.
-        let cast_src = r#"
-        (spec cast_fma_r4
-          (table T (key id u32) (capacity 4)
-            (col xi i32 (range -10 10))
-            (col y f32 (range 1.0 2.0))
-            (col out f32))
-          (kernel k (table T)
-            (equivalence (exact_bits true))
-            (update out (+ (* (to_f32 (to_u32 xi)) 1.0000001) y))))
-        "#;
-        let cast_spec = parse_spec_sexp(cast_src).expect("parse cast_fma_r4");
-        let mut fma_sched = mk_sched("k", false);
-        fma_sched.contract_fma = true;
-        let cast_rep = prove_kernel_schedule_smt(&cast_spec.tables[0], &cast_spec.kernels[0], &fma_sched);
-        assert!(
-            !cast_rep.all_proved,
-            "FMA contraction on ToF32(ToU32(-1)) must NOT be falsely proved: {cast_rep:?}"
-        );
-
-        // 2. Scan with (exp2 x_big) overflowing f32 must be rejected, not capped at 1e6.
-        let exp_src = r#"
-        (spec exp2_scan_r4
-          (table T (key id u32) (capacity 8)
-            (col x_big f32 (range 0.0 100.0))
-            (col out f32))
-          (kernel k (table T)
-            (equivalence (max_abs_err 1.0e-2) (forbid_nan_inf true))
-            (scan inclusive add out (exp2 x_big))))
-        "#;
-        let exp_spec = parse_spec_sexp(exp_src).expect("parse exp2_scan_r4");
-        let exp_rep = prove_kernel_schedule_smt(
-            &exp_spec.tables[0],
-            &exp_spec.kernels[0],
-            &mk_sched("k", true),
-        );
-        assert!(
-            !exp_rep.all_proved,
-            "GPU scan over exp2(100) must reject overflow rather than cap at 1e6: {exp_rep:?}"
-        );
-
-        // 3. Stencil with divisor ws that can be 0.0 at center must be rejected.
-        let st_src = r#"
-        (spec stencil_zero_div_r4
-          (table G (key id u32) (capacity 16)
-            (grid w h)
-            (param w i32 4 (range 1 64))
-            (param h i32 4 (range 1 64))
-            (col src f32 (range 0.0 10.0))
-            (col out f32))
-          (kernel k (table G)
-            (equivalence (max_abs_err 1.0e-2) (forbid_nan_inf true))
-            (stencil_2d
-              (axis x)
-              (radius 1 1)
-              (border clamp)
-              (acc (ws f32 0.0) (acc f32 0.0))
-              (step
-                (let d 0.0)
-                (let d 2.0)
-                (let w (if (== dx 0) 0.0 d))
-                (next (ws (+ ws w)) (acc (+ acc (* w (nb src))))))
-              (commit (update out (/ acc ws))))))
-        "#;
-        let st_spec = parse_spec_sexp(st_src).expect("parse stencil_zero_div_r4");
-        let st_rep = prove_kernel_schedule_smt(
-            &st_spec.tables[0],
-            &st_spec.kernels[0],
-            &mk_sched("k", false),
-        );
-        assert!(
-            !st_rep.all_proved,
-            "stencil_2d dividing by ws that may be 0.0 must be rejected: {st_rep:?}"
-        );
-    }
-
-    #[test]
-    fn round5_gpu_scan_reassoc_soundness_and_narrow_excl_min_scan_proved() {
+    fn gpu_scan_reassoc_soundness_and_narrow_excl_min_scan_proved() {
         // 1. Failing GPU f32 add scan must NOT return UnsatProved via 3-term query fallback.
         let bad_scan_src = r#"
         (spec gpu_scan_reassoc_unsound

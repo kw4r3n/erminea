@@ -16,7 +16,7 @@
 3. **128-bit コンテンツハッシュ SMT 証明キャッシュ（`.erminea-cache/smt_proof_cache.tsv`）**:
    - ソルバ種別・バージョン・SMT2 クエリの 128-bit ハッシュをキーに `unsat` 証明義務を永続キャッシュし、26 アクション規模の `QF_ABVFP` 検証を `11.3 s` → **`~39 ms`** へ短縮します（`ERMINEA_NO_CACHE=1` で無効化）。
 4. **マルチ環境ゼロコピー配布バンドル & パイプライン（`erminea emit-bundle`）**:
-   - C11 単一ヘッダ ABI（`erminea_rt.h` + `<spec>_bundle.h`）、Python/NumPy ゼロコピー共有ライブラリ（`<spec>_bundle.py`）、ゼロ依存 Rust FFI ラッパ（`<spec>_bundle.rs`）、外部インポートゼロの WebAssembly `simd128`（`.wasm` + `_wasm.mjs`）、および Zero-Readback WebGPU Compute WGSL（`.wgsl` + `_webgpu.mjs`；3 パス `scan_wg_local`/`spine`/`scatter` 対応）を一括出力します。
+   - C11 単一ヘッダ ABI（`erminea_rt.h` + `<spec>_bundle.h`）、外部インポートゼロの WebAssembly `simd128`（`.wasm` + `_wasm.mjs`）、および Zero-Readback WebGPU Compute WGSL（`.wgsl` + `_webgpu.mjs`；3 パス `scan_wg_local`/`spine`/`scatter` 統一）を一括出力します。
    - `u8`/`u16`/`i16` カーネルカラム、`unpack_u8`/`pack_u8x4`、複数出力 `(reduce ...)`、`(kernel_template ...)` / `(instantiate_kernel ...)`、および `(pipeline ...)` ランナー生成に対応し、`autotune-host` は複数試行の **中央値 + IQR（四分位範囲）** でジッタ耐性のある最適化を行います。
 
 ## クイックスタート

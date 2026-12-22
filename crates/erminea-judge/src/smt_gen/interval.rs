@@ -1,5 +1,35 @@
 use super::*;
 
+fn make_let_col_spec(var: &str, vty: IrType, l: f64, h: f64) -> ColumnSpec {
+    let f32_max = f32::MAX as f64;
+    let sty = match vty {
+        IrType::F32 => ScalarType::F32,
+        IrType::I32 => ScalarType::I32,
+        IrType::U32 => ScalarType::U32,
+        IrType::Bool => ScalarType::Bool,
+    };
+    let lf = l.clamp(-f32_max, f32_max) as f32;
+    let hf = h.clamp(-f32_max, f32_max) as f32;
+    let (li, hi) = if vty == IrType::U32 {
+        (
+            l.clamp(0.0, u32::MAX as f64) as i64,
+            h.clamp(0.0, u32::MAX as f64) as i64,
+        )
+    } else {
+        (
+            l.clamp(i32::MIN as f64, i32::MAX as f64) as i64,
+            h.clamp(i32::MIN as f64, i32::MAX as f64) as i64,
+        )
+    };
+    ColumnSpec {
+        name: var.to_string(),
+        ty: sty,
+        range: Some((lf.min(hf), hf.max(lf))),
+        int_range: Some((li.min(hi), hi.max(li))),
+        domain: None,
+    }
+}
+
 fn expr_has_approx_witness_env(
     e: &LoweredExpr,
     let_env: &HashMap<String, LetBoundInfo>,
@@ -242,35 +272,7 @@ fn propagate_approx_error_interval_inner(
                         has_witness: hw,
                     },
                 );
-                let sty = match vty {
-                    IrType::F32 => ScalarType::F32,
-                    IrType::I32 => ScalarType::I32,
-                    IrType::U32 => ScalarType::U32,
-                    IrType::Bool => ScalarType::Bool,
-                };
-                let lf = l.clamp(-f32_max, f32_max) as f32;
-                let hf = h.clamp(-f32_max, f32_max) as f32;
-                let (li, hi) = if *vty == IrType::U32 {
-                    (
-                        l.clamp(0.0, u32::MAX as f64) as i64,
-                        h.clamp(0.0, u32::MAX as f64) as i64,
-                    )
-                } else {
-                    (
-                        l.clamp(i32::MIN as f64, i32::MAX as f64) as i64,
-                        h.clamp(i32::MIN as f64, i32::MAX as f64) as i64,
-                    )
-                };
-                local_extra.insert(
-                    var.clone(),
-                    ColumnSpec {
-                        name: var.clone(),
-                        ty: sty,
-                        range: Some((lf.min(hf), hf.max(lf))),
-                        int_range: Some((li.min(hi), hi.max(li))),
-                        domain: None,
-                    },
-                );
+                local_extra.insert(var.clone(), make_let_col_spec(var, *vty, l, h));
             }
             propagate_approx_error_interval_inner(body, table, &local_extra, &local_lets, aenv)
         }
@@ -641,77 +643,12 @@ fn propagate_approx_error_interval_inner(
             }
             (0.0, 1.0, 1.0)
         }
-        LoweredExpr::CmpInt(pred, a, b) => {
-            let (la, ha, ea) =
+        LoweredExpr::CmpInt(_, a, b) => {
+            let (_, _, ea) =
                 propagate_approx_error_interval_inner(a, table, extra, let_env, aenv);
-            let (lb, hb, eb) =
+            let (_, _, eb) =
                 propagate_approx_error_interval_inner(b, table, extra, let_env, aenv);
-            if !la.is_finite()
-                || !ha.is_finite()
-                || !lb.is_finite()
-                || !hb.is_finite()
-                || !ea.is_finite()
-                || !eb.is_finite()
-            {
-                return (0.0, 1.0, 1.0);
-            }
-            if ea == 0.0 && eb == 0.0 {
-                return (0.0, 1.0, 0.0);
-            }
-            let (alo, ahi) = (la - ea, ha + ea);
-            let (blo, bhi) = (lb - eb, hb + eb);
-            let domain_ok = match pred {
-                IntCmpPred::Ult | IntCmpPred::Ule | IntCmpPred::Ugt | IntCmpPred::Uge => {
-                    alo >= 0.0 && blo >= 0.0 && ahi <= u32::MAX as f64 && bhi <= u32::MAX as f64
-                }
-                IntCmpPred::Slt | IntCmpPred::Sle | IntCmpPred::Sgt | IntCmpPred::Sge => {
-                    alo >= i32::MIN as f64
-                        && blo >= i32::MIN as f64
-                        && ahi <= i32::MAX as f64
-                        && bhi <= i32::MAX as f64
-                }
-                IntCmpPred::Eq | IntCmpPred::Ne => {
-                    (alo >= 0.0 && blo >= 0.0 && ahi <= u32::MAX as f64 && bhi <= u32::MAX as f64)
-                        || (alo >= i32::MIN as f64
-                            && blo >= i32::MIN as f64
-                            && ahi <= i32::MAX as f64
-                            && bhi <= i32::MAX as f64)
-                }
-            };
-            if !domain_ok {
-                return (0.0, 1.0, 1.0);
-            }
-            if ahi < blo {
-                let v = match pred {
-                    IntCmpPred::Slt
-                    | IntCmpPred::Sle
-                    | IntCmpPred::Ult
-                    | IntCmpPred::Ule
-                    | IntCmpPred::Ne => 1.0,
-                    IntCmpPred::Sgt
-                    | IntCmpPred::Sge
-                    | IntCmpPred::Ugt
-                    | IntCmpPred::Uge
-                    | IntCmpPred::Eq => 0.0,
-                };
-                return (v, v, 0.0);
-            }
-            if alo > bhi {
-                let v = match pred {
-                    IntCmpPred::Sgt
-                    | IntCmpPred::Sge
-                    | IntCmpPred::Ugt
-                    | IntCmpPred::Uge
-                    | IntCmpPred::Ne => 1.0,
-                    IntCmpPred::Slt
-                    | IntCmpPred::Sle
-                    | IntCmpPred::Ult
-                    | IntCmpPred::Ule
-                    | IntCmpPred::Eq => 0.0,
-                };
-                return (v, v, 0.0);
-            }
-            (0.0, 1.0, 1.0)
+            (0.0, 1.0, if ea > 0.0 || eb > 0.0 { 1.0 } else { 0.0 })
         }
         LoweredExpr::Logic(_, a, b) => {
             let (_, _, ea) =
@@ -760,21 +697,8 @@ fn propagate_approx_error_interval_inner(
                     if ea > 0.0 { 1.0 } else { 0.0 },
                 ),
                 IrType::U32 => {
-                    if !la.is_finite() || !ha.is_finite() || !ea.is_finite() {
-                        return (i32::MIN as f64, i32::MAX as f64, f64::INFINITY);
-                    }
-                    let (lo_e, hi_e) = (la - ea, ha + ea);
-                    if ea > 0.0 {
-                        if lo_e < 0.0
-                            || hi_e > u32::MAX as f64
-                            || (lo_e <= i32::MAX as f64 && hi_e > i32::MAX as f64)
-                        {
-                            (i32::MIN as f64, i32::MAX as f64, f64::INFINITY)
-                        } else if lo_e > i32::MAX as f64 {
-                            (la - 4_294_967_296.0, ha - 4_294_967_296.0, ea)
-                        } else {
-                            (la, ha, ea)
-                        }
+                    if ea > 0.0 || !la.is_finite() || !ha.is_finite() {
+                        (i32::MIN as f64, i32::MAX as f64, f64::INFINITY)
                     } else if la >= 0.0 && ha <= i32::MAX as f64 {
                         (la, ha, 0.0)
                     } else if la > i32::MAX as f64 && ha <= u32::MAX as f64 {
@@ -808,21 +732,8 @@ fn propagate_approx_error_interval_inner(
                     if ea > 0.0 { 1.0 } else { 0.0 },
                 ),
                 IrType::I32 => {
-                    if !la.is_finite() || !ha.is_finite() || !ea.is_finite() {
-                        return (0.0, u32::MAX as f64, f64::INFINITY);
-                    }
-                    let (lo_e, hi_e) = (la - ea, ha + ea);
-                    if ea > 0.0 {
-                        if lo_e < i32::MIN as f64
-                            || hi_e > i32::MAX as f64
-                            || (lo_e < 0.0 && hi_e >= 0.0)
-                        {
-                            (0.0, u32::MAX as f64, f64::INFINITY)
-                        } else if hi_e < 0.0 {
-                            (la + 4_294_967_296.0, ha + 4_294_967_296.0, ea)
-                        } else {
-                            (la, ha, ea)
-                        }
+                    if ea > 0.0 || !la.is_finite() || !ha.is_finite() {
+                        (0.0, u32::MAX as f64, f64::INFINITY)
                     } else if la >= 0.0 && ha <= i32::MAX as f64 {
                         (la, ha, 0.0)
                     } else if ha < 0.0 && la >= i32::MIN as f64 {
@@ -952,35 +863,7 @@ pub(super) fn collect_fma_witnesses_scoped(
             for (var, vty, ve) in bs {
                 collect_fma_witnesses_scoped(ve, table, &local_extra, active_lets, aenv, out);
                 let (l, h, _) = propagate_approx_error_interval_env(ve, table, &local_extra, aenv);
-                let sty = match vty {
-                    IrType::F32 => ScalarType::F32,
-                    IrType::I32 => ScalarType::I32,
-                    IrType::U32 => ScalarType::U32,
-                    IrType::Bool => ScalarType::Bool,
-                };
-                let lf = l.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32;
-                let hf = h.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32;
-                let (li, hi) = if *vty == IrType::U32 {
-                    (
-                        l.clamp(0.0, u32::MAX as f64) as i64,
-                        h.clamp(0.0, u32::MAX as f64) as i64,
-                    )
-                } else {
-                    (
-                        l.clamp(i32::MIN as f64, i32::MAX as f64) as i64,
-                        h.clamp(i32::MIN as f64, i32::MAX as f64) as i64,
-                    )
-                };
-                local_extra.insert(
-                    var.clone(),
-                    ColumnSpec {
-                        name: var.clone(),
-                        ty: sty,
-                        range: Some((lf.min(hf), hf.max(lf))),
-                        int_range: Some((li.min(hi), hi.max(li))),
-                        domain: None,
-                    },
-                );
+                local_extra.insert(var.clone(), make_let_col_spec(var, *vty, l, h));
                 active_lets.push((var.clone(), *vty, ve.clone()));
             }
             collect_fma_witnesses_scoped(body, table, &local_extra, active_lets, aenv, out);
