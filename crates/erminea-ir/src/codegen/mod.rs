@@ -2719,8 +2719,7 @@ pub(crate) fn emit_cpu_params_prolog(
                 let raw_reg = format!("%prm_raw_{idx}");
                 let _ = writeln!(
                     out,
-                    "{indent}{raw_reg} = memref.load %params[{idx_reg}] : memref<{}xi32>",
-                    params.len()
+                    "{indent}{raw_reg} = memref.load %params[{idx_reg}] : memref<?xi32>"
                 );
                 let _ = writeln!(out, "{indent}{s_reg} = arith.bitcast {raw_reg} : i32 to f32");
             } else if ir_ty == IrType::Bool {
@@ -2728,16 +2727,14 @@ pub(crate) fn emit_cpu_params_prolog(
                 let z_reg = format!("%prm_bz_{idx}");
                 let _ = writeln!(
                     out,
-                    "{indent}{raw_reg} = memref.load %params[{idx_reg}] : memref<{}xi32>",
-                    params.len()
+                    "{indent}{raw_reg} = memref.load %params[{idx_reg}] : memref<?xi32>"
                 );
                 let _ = writeln!(out, "{indent}{z_reg} = arith.constant 0 : i32");
                 let _ = writeln!(out, "{indent}{s_reg} = arith.cmpi ne, {raw_reg}, {z_reg} : i32");
             } else {
                 let _ = writeln!(
                     out,
-                    "{indent}{s_reg} = memref.load %params[{idx_reg}] : memref<{}xi32>",
-                    params.len()
+                    "{indent}{s_reg} = memref.load %params[{idx_reg}] : memref<?xi32>"
                 );
             }
         } else if ir_ty == IrType::F32 {
@@ -2860,7 +2857,7 @@ pub(crate) fn emit_cpu_mlir_func_header(
     }
     if dynamic_capacity && !params.is_empty() {
         let _ = writeln!(out, "    %out: memref<{out_len}xf32> {{llvm.noalias}},");
-        let _ = writeln!(out, "    %params: memref<{}xi32> {{llvm.noalias}}", params.len());
+        let _ = writeln!(out, "    %params: memref<?xi32> {{llvm.noalias}}");
     } else {
         let _ = writeln!(out, "    %out: memref<{out_len}xf32> {{llvm.noalias}}");
     }

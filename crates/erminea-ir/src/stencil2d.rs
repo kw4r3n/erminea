@@ -13,9 +13,10 @@ use crate::codegen::{
 };
 use crate::sched_ast::SinApproxMode;
 use erminea_spec::{
-    KernelSpec, ParamSpec, SpecModule, Stencil2dSpec, StencilAxis, StencilBorder, TableSpec,
+    BinIntOp, Expr, KernelSpec, ParamSpec, ScalarType, SpecModule, Stencil2dSpec, StencilAxis,
+    StencilBorder, TableSpec,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 #[derive(Debug, Clone)]
@@ -32,6 +33,8 @@ pub struct LoweredStencil2d {
     pub center_cols: Vec<String>,
     pub nb_cols: Vec<(String, IrType)>,
     pub tap_uniform_lets: Vec<bool>,
+    pub tap_active_cond: Option<LoweredExpr>,
+    pub pre_cond_let_count: usize,
     pub states: Vec<(String, IrType, LoweredExpr)>,
     pub accs: Vec<(String, IrType, LoweredExpr)>,
     pub step_lets: Vec<(String, IrType, LoweredExpr)>,
@@ -55,8 +58,8 @@ impl LoweredStencil2d {
     }
 }
 
-fn expr_has_nb(e: &erminea_spec::Expr) -> bool {
-    let mut found = matches!(e, erminea_spec::Expr::Nb(_));
+fn expr_has_nb(e: &Expr) -> bool {
+    let mut found = matches!(e, Expr::Nb(_));
     if !found {
         e.visit_children(|child| {
             if !found && expr_has_nb(child) {
@@ -65,6 +68,161 @@ fn expr_has_nb(e: &erminea_spec::Expr) -> bool {
         });
     }
     found
+}
+
+fn expr_uses_sym(e: &Expr, name: &str) -> bool {
+    let mut syms = Vec::new();
+    e.collect_columns_scoped(&[], &mut syms);
+    syms.iter().any(|s| s == name)
+}
+
+fn is_tap_uniform_ast(e: &Expr, unif: &[String]) -> bool {
+    if expr_has_nb(e) {
+        return false;
+    }
+    let mut syms = Vec::new();
+    e.collect_columns_scoped(&[], &mut syms);
+    syms.iter().all(|sym| unif.iter().any(|u| u == sym))
+}
+
+fn is_nonneg_i32_mask_ast(e: &Expr) -> bool {
+    match e {
+        Expr::LitInt(v) => *v >= 0 && *v <= i32::MAX as i64,
+        Expr::ToU32(inner) | Expr::ToI32(inner) => {
+            matches!(inner.as_ref(), Expr::LitInt(v) if *v >= 0 && *v <= i32::MAX as i64)
+        }
+        _ => false,
+    }
+}
+
+fn is_nonneg_int_ast(e: &Expr) -> bool {
+    match e {
+        Expr::LitInt(v) => *v >= 0,
+        Expr::UnpackU8(_, _) | Expr::ToU32(_) => true,
+        Expr::ToI32(inner) => is_nonneg_int_ast(inner),
+        Expr::BitOp(BinIntOp::BitAnd, a, b) => {
+            is_nonneg_i32_mask_ast(a) || is_nonneg_i32_mask_ast(b)
+        }
+        _ => false,
+    }
+}
+
+fn is_nonneg_finite_f32_ast(e: &Expr, nonneg_lets: &HashSet<String>) -> bool {
+    match e {
+        Expr::LitF32(v) => v.is_finite() && *v >= 0.0 && !v.is_sign_negative(),
+        Expr::ExpNeg(_) => true,
+        Expr::Col(s) => nonneg_lets.contains(s),
+        Expr::ToF32(inner) => is_nonneg_int_ast(inner),
+        _ => false,
+    }
+}
+
+fn match_acc_add_w_term<'a>(acc_name: &str, w_name: &str, ne: &'a Expr) -> Option<Option<&'a Expr>> {
+    let Expr::Add(lhs, rhs) = ne else {
+        return None;
+    };
+    let term = if matches!(lhs.as_ref(), Expr::Col(s) if s == acc_name) {
+        rhs.as_ref()
+    } else if matches!(rhs.as_ref(), Expr::Col(s) if s == acc_name) {
+        lhs.as_ref()
+    } else {
+        return None;
+    };
+    if matches!(term, Expr::Col(s) if s == w_name) {
+        return Some(None);
+    }
+    if let Expr::Mul(m1, m2) = term {
+        if matches!(m1.as_ref(), Expr::Col(s) if s == w_name) {
+            return Some(Some(m2.as_ref()));
+        }
+        if matches!(m2.as_ref(), Expr::Col(s) if s == w_name) {
+            return Some(Some(m1.as_ref()));
+        }
+    }
+    None
+}
+
+fn detect_tap_active_cond<'a>(
+    st: &'a Stencil2dSpec,
+    uniform_after: &[Vec<String>],
+    final_uniform: &[String],
+) -> Option<(&'a Expr, usize, Option<(usize, &'a Expr)>, Option<Vec<&'a Expr>>)> {
+    // Pattern A: Every accumulator updates via `(if cond then_expr acc_name)` with tap-uniform `cond`.
+    if !st.accs.is_empty() && st.step_next.len() == st.accs.len() {
+        if let Some((_, Expr::If(first_cond, _, _))) = st.step_next.first() {
+            if is_tap_uniform_ast(first_cond, final_uniform) {
+                let mut then_branches = Vec::with_capacity(st.step_next.len());
+                let mut all_match = true;
+                for (av, (_, ne)) in st.accs.iter().zip(st.step_next.iter()) {
+                    match ne {
+                        Expr::If(c, tb, eb)
+                            if c == first_cond
+                                && matches!(eb.as_ref(), Expr::Col(s) if s == &av.name) =>
+                        {
+                            then_branches.push(tb.as_ref());
+                        }
+                        _ => {
+                            all_match = false;
+                            break;
+                        }
+                    }
+                }
+                if all_match {
+                    return Some((first_cond.as_ref(), st.step_lets.len(), None, Some(then_branches)));
+                }
+            }
+        }
+    }
+
+    // Pattern B: Zero-weight non-negative additive accumulation (`w = if cond then >=0 else 0.0`).
+    let all_accs_nonneg_f32 = !st.accs.is_empty()
+        && st.step_next.len() == st.accs.len()
+        && st.accs.iter().all(|av| {
+            av.ty == ScalarType::F32
+                && matches!(av.init, Expr::LitF32(v) if v.is_finite() && v >= 0.0 && !v.is_sign_negative())
+        });
+    if all_accs_nonneg_f32 {
+        let mut nonneg_lets: HashSet<String> = HashSet::new();
+        for (w_idx, (w_name, we)) in st.step_lets.iter().enumerate() {
+            if let Expr::If(c, then_w, else_w) = we {
+                let unif_before = &uniform_after[w_idx];
+                let else_is_pos_zero =
+                    matches!(else_w.as_ref(), Expr::LitF32(v) if *v == 0.0 && !v.is_sign_negative());
+                if else_is_pos_zero
+                    && is_tap_uniform_ast(c, unif_before)
+                    && is_nonneg_finite_f32_ast(then_w, &nonneg_lets)
+                    && !st.step_lets[w_idx + 1..]
+                        .iter()
+                        .any(|(_, later_e)| expr_uses_sym(later_e, w_name))
+                {
+                    let mut all_nonneg_after = nonneg_lets.clone();
+                    for (ln, le) in &st.step_lets[w_idx + 1..] {
+                        if is_nonneg_finite_f32_ast(le, &all_nonneg_after) {
+                            all_nonneg_after.insert(ln.clone());
+                        } else {
+                            all_nonneg_after.remove(ln);
+                        }
+                    }
+                    let all_next_ok = st.accs.iter().zip(st.step_next.iter()).all(|(av, (_, ne))| {
+                        match match_acc_add_w_term(&av.name, w_name, ne) {
+                            Some(None) => true,
+                            Some(Some(factor)) => is_nonneg_finite_f32_ast(factor, &all_nonneg_after),
+                            None => false,
+                        }
+                    });
+                    if all_next_ok {
+                        return Some((c.as_ref(), w_idx, Some((w_idx, then_w.as_ref())), None));
+                    }
+                }
+            }
+            if is_nonneg_finite_f32_ast(we, &nonneg_lets) {
+                nonneg_lets.insert(w_name.clone());
+            } else {
+                nonneg_lets.remove(w_name);
+            }
+        }
+    }
+    None
 }
 
 pub fn lower_stencil2d_for_mlir(
@@ -145,15 +303,83 @@ pub fn lower_stencil2d_for_mlir(
         nb_cols.push((nn, IrType::from_scalar(cs.ty)?));
     }
 
+    let mut uniform_let_names: Vec<String> = tbl.params.iter().map(|p| p.name.clone()).collect();
+    uniform_let_names.push("dx".to_string());
+    uniform_let_names.push("dy".to_string());
+    if let Some(ref pv) = st.pass_var {
+        if !uniform_let_names.iter().any(|u| u == pv) {
+            uniform_let_names.push(pv.clone());
+        }
+    }
+    for sv in &st.states {
+        uniform_let_names.retain(|u| u != &sv.name);
+    }
+    for av in &st.accs {
+        uniform_let_names.retain(|u| u != &av.name);
+    }
+    let mut uniform_before: Vec<Vec<String>> = Vec::with_capacity(st.step_lets.len());
+    let mut tap_uniform_lets = Vec::with_capacity(st.step_lets.len());
+    for (ln, le) in &st.step_lets {
+        uniform_before.push(uniform_let_names.clone());
+        let is_unif = is_tap_uniform_ast(le, &uniform_let_names);
+        if is_unif {
+            if !uniform_let_names.iter().any(|u| u == ln) {
+                uniform_let_names.push(ln.clone());
+            }
+        } else {
+            uniform_let_names.retain(|u| u != ln);
+        }
+        tap_uniform_lets.push(is_unif);
+    }
+
+    let (tap_active_cond, pre_cond_let_count, let_override, next_overrides) =
+        if let Some((cond_ast, pre_cnt, l_ov, n_ov)) =
+            detect_tap_active_cond(st, &uniform_before, &uniform_let_names)
+        {
+            let mut cond_locals = acc_locals.clone();
+            cond_locals.insert("dx".to_string(), IrType::I32);
+            cond_locals.insert("dy".to_string(), IrType::I32);
+            for (li, (ln, le)) in st.step_lets.iter().enumerate() {
+                if li < pre_cnt && tap_uniform_lets[li] {
+                    let tmp = lower_expr_with_locals_for_mlir(
+                        tbl,
+                        le,
+                        None,
+                        contract_fma,
+                        sin_approx,
+                        &cond_locals,
+                        true,
+                    )?;
+                    cond_locals.insert(ln.clone(), tmp.ty());
+                }
+            }
+            let cond_low = lower_expr_with_locals_for_mlir(
+                tbl,
+                cond_ast,
+                Some(IrType::Bool),
+                contract_fma,
+                sin_approx,
+                &cond_locals,
+                false,
+            )?;
+            (Some(coerce_to_type(cond_low, IrType::Bool)), pre_cnt, l_ov, n_ov)
+        } else {
+            (None, 0, None, None)
+        };
+
     let mut step_locals = acc_locals.clone();
     step_locals.insert("dx".to_string(), IrType::I32);
     step_locals.insert("dy".to_string(), IrType::I32);
 
     let mut step_lets = Vec::with_capacity(st.step_lets.len());
-    for (ln, le) in &st.step_lets {
+    for (li, (ln, le)) in st.step_lets.iter().enumerate() {
+        let src_expr = match let_override {
+            Some((ov_idx, ov_e)) if ov_idx == li => ov_e,
+            _ => le,
+        };
         let low = lower_expr_with_locals_for_mlir(
             tbl,
-            le,
+            src_expr,
             None,
             contract_fma,
             sin_approx,
@@ -166,10 +392,14 @@ pub fn lower_stencil2d_for_mlir(
     }
 
     let mut step_next = Vec::with_capacity(st.step_next.len());
-    for ((an, aty, _), (_, ne)) in accs.iter().zip(st.step_next.iter()) {
+    for (ai, ((an, aty, _), (_, ne))) in accs.iter().zip(st.step_next.iter()).enumerate() {
+        let src_expr = next_overrides
+            .as_ref()
+            .map(|v| v[ai])
+            .unwrap_or(ne);
         let low = lower_expr_with_locals_for_mlir(
             tbl,
-            ne,
+            src_expr,
             Some(*aty),
             contract_fma,
             sin_approx,
@@ -225,35 +455,6 @@ pub fn lower_stencil2d_for_mlir(
     st.collect_symbols(&mut raw_syms);
     let center_cols: Vec<String> = raw_syms.into_iter().filter(|s| tbl.find_column(s).is_some()).collect();
 
-    let mut uniform_let_names: Vec<String> = tbl.params.iter().map(|p| p.name.clone()).collect();
-    uniform_let_names.push("dx".to_string());
-    uniform_let_names.push("dy".to_string());
-    if let Some(ref pv) = st.pass_var {
-        if !uniform_let_names.iter().any(|u| u == pv) {
-            uniform_let_names.push(pv.clone());
-        }
-    }
-    for sv in &st.states {
-        uniform_let_names.retain(|u| u != &sv.name);
-    }
-    for av in &st.accs {
-        uniform_let_names.retain(|u| u != &av.name);
-    }
-    let mut tap_uniform_lets = Vec::with_capacity(st.step_lets.len());
-    for (ln, le) in &st.step_lets {
-        let mut lsyms = Vec::new();
-        le.collect_columns_scoped(&[], &mut lsyms);
-        let is_unif = !expr_has_nb(le) && lsyms.iter().all(|sym| uniform_let_names.iter().any(|u| u == sym));
-        if is_unif {
-            if !uniform_let_names.iter().any(|u| u == ln) {
-                uniform_let_names.push(ln.clone());
-            }
-        } else {
-            uniform_let_names.retain(|u| u != ln);
-        }
-        tap_uniform_lets.push(is_unif);
-    }
-
     Ok(LoweredStencil2d {
         axis: st.axis,
         max_radius: st.max_radius,
@@ -267,6 +468,8 @@ pub fn lower_stencil2d_for_mlir(
         center_cols,
         nb_cols,
         tap_uniform_lets,
+        tap_active_cond,
+        pre_cond_let_count,
         states,
         accs,
         step_lets,
@@ -291,6 +494,13 @@ fn emit_mlir_border_i32(
     crate::codegen::emit_bounded_coord_scalar(out, indent, tag, coord_i32, dim_i32, mode)
 }
 
+struct TapLutPlan {
+    cond_memref: Option<String>,
+    let_memrefs: Vec<Option<(String, IrType)>>,
+    span_x: String,
+    max_taps: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_mlir_stencil_point(
     out: &mut String,
@@ -303,6 +513,7 @@ fn emit_mlir_stencil_point(
     st: &LoweredStencil2d,
     base_env: &HashMap<String, String>,
     scalar_base_env: Option<&HashMap<String, String>>,
+    tap_lut: Option<&TapLutPlan>,
     center_idx: &str,
     x_i32: &str,
     y_i32: &str,
@@ -602,6 +813,15 @@ fn emit_mlir_stencil_point(
     } else {
         format!("%{tag}_dy_i")
     };
+    let tap_row_off = tap_lut.map(|lut| {
+        let r = format!("%{tag}_tap_row");
+        let _ = writeln!(
+            out,
+            "{dy_indent}{r} = arith.muli %{tag}_dyu, {} : index",
+            lut.span_x
+        );
+        r
+    });
 
     let dx_lhs = if st.accs.len() == 1 {
         format!("%{tag}_ax_res")
@@ -647,153 +867,6 @@ fn emit_mlir_stencil_point(
         step_env.insert(an.clone(), format!("%{tag}_ax_{i}"));
     }
 
-    if interior_x_in_bounds {
-        let _ = writeln!(
-            out,
-            "{dx_indent}%{tag}_nb_i32 = arith.addi %{tag}_row_off_i, %{tag}_xc : i32"
-        );
-        let _ = writeln!(
-            out,
-            "{dx_indent}%{tag}_nb_idx = arith.index_cast %{tag}_nb_i32 : i32 to index"
-        );
-        for (nb_i, (nb_col, nb_ty)) in st.nb_cols.iter().enumerate() {
-            let elem = nb_ty.mlir_storage_scalar();
-            let mty = memref_ty(elem);
-            let v_ty = val_ty(*nb_ty);
-            let st_vty = match lanes {
-                Some(l) => format!("vector<{l}x{elem}>"),
-                None => elem.to_string(),
-            };
-            let nb_reg = format!("%{tag}_nb_{nb_col}");
-            if st.border == StencilBorder::Zero {
-                let z_lit = if *nb_ty == IrType::F32 { "0.000000000e+00" } else { "0" };
-                let _ = writeln!(out, "{dx_indent}{nb_reg} = scf.if %{tag}_yin -> ({v_ty}) {{");
-                if lanes.is_some() {
-                    let _ = writeln!(
-                        out,
-                        "{dx_indent}  %{tag}_ld_{nb_i} = vector.load %col_{nb_col}[%{tag}_nb_idx] : {mty}, {st_vty}"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{dx_indent}  %{tag}_ld_{nb_i} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}"
-                    );
-                }
-                if *nb_ty == IrType::Bool {
-                    let z_c = if lanes.is_some() { format!("dense<0> : {st_vty}") } else { "0 : i32".to_string() };
-                    let _ = writeln!(out, "{dx_indent}  %{tag}_lz_{nb_i} = arith.constant {z_c}");
-                    let _ = writeln!(out, "{dx_indent}  %{tag}_lb_{nb_i} = arith.cmpi ne, %{tag}_ld_{nb_i}, %{tag}_lz_{nb_i} : {st_vty}");
-                    let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_lb_{nb_i} : {v_ty}");
-                } else {
-                    let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_ld_{nb_i} : {v_ty}");
-                }
-                let _ = writeln!(out, "{dx_indent}}} else {{");
-                if lanes.is_some() {
-                    let _ = writeln!(
-                        out,
-                        "{dx_indent}  %{tag}_zv_{nb_i} = arith.constant dense<{z_lit}> : {v_ty}"
-                    );
-                } else {
-                    let _ = writeln!(out, "{dx_indent}  %{tag}_zv_{nb_i} = arith.constant {z_lit} : {v_ty}");
-                }
-                let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_zv_{nb_i} : {v_ty}");
-                let _ = writeln!(out, "{dx_indent}}}");
-            } else if lanes.is_some() {
-                if *nb_ty == IrType::Bool {
-                    let _ = writeln!(out, "{dx_indent}%{tag}_nbr_{nb_i} = vector.load %col_{nb_col}[%{tag}_nb_idx] : {mty}, {st_vty}");
-                    let _ = writeln!(out, "{dx_indent}%{tag}_nbz_{nb_i} = arith.constant dense<0> : {st_vty}");
-                    let _ = writeln!(out, "{dx_indent}{nb_reg} = arith.cmpi ne, %{tag}_nbr_{nb_i}, %{tag}_nbz_{nb_i} : {st_vty}");
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{dx_indent}{nb_reg} = vector.load %col_{nb_col}[%{tag}_nb_idx] : {mty}, {v_ty}"
-                    );
-                }
-            } else if *nb_ty == IrType::Bool {
-                let _ = writeln!(out, "{dx_indent}%{tag}_nbr_{nb_i} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}");
-                let _ = writeln!(out, "{dx_indent}%{tag}_nbz_{nb_i} = arith.constant 0 : i32");
-                let _ = writeln!(out, "{dx_indent}{nb_reg} = arith.cmpi ne, %{tag}_nbr_{nb_i}, %{tag}_nbz_{nb_i} : i32");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "{dx_indent}{nb_reg} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}"
-                );
-            }
-            step_env.insert(format!("__nb__{nb_col}"), nb_reg);
-        }
-    } else {
-        let x_nb_i32 = emit_mlir_border_i32(
-            out,
-            &dx_indent,
-            &format!("{tag}_bx"),
-            &format!("%{tag}_xc"),
-            w_i32,
-            st.border,
-        );
-        let _ = writeln!(
-            out,
-            "{dx_indent}%{tag}_nb_i32 = arith.addi %{tag}_row_off_i, {x_nb_i32} : i32"
-        );
-        let _ = writeln!(
-            out,
-            "{dx_indent}%{tag}_nb_idx = arith.index_cast %{tag}_nb_i32 : i32 to index"
-        );
-        if st.border == StencilBorder::Zero {
-            let _ = writeln!(out, "{dx_indent}%{tag}_z0x = arith.constant 0 : i32");
-            let _ = writeln!(
-                out,
-                "{dx_indent}%{tag}_xge0 = arith.cmpi sge, %{tag}_xc, %{tag}_z0x : i32"
-            );
-            let _ = writeln!(
-                out,
-                "{dx_indent}%{tag}_xltw = arith.cmpi slt, %{tag}_xc, {w_i32} : i32"
-            );
-            let _ = writeln!(
-                out,
-                "{dx_indent}%{tag}_xin = arith.andi %{tag}_xge0, %{tag}_xltw : i1"
-            );
-            let _ = writeln!(
-                out,
-                "{dx_indent}%{tag}_xyin = arith.andi %{tag}_yin, %{tag}_xin : i1"
-            );
-        }
-        for (nb_i, (nb_col, nb_ty)) in st.nb_cols.iter().enumerate() {
-            let elem = nb_ty.mlir_storage_scalar();
-            let val_e = nb_ty.mlir_scalar();
-            let mty = memref_ty(elem);
-            let nb_reg = format!("%{tag}_nb_{nb_col}");
-            if st.border == StencilBorder::Zero {
-                let z_lit = if *nb_ty == IrType::F32 { "0.000000000e+00" } else { "0" };
-                let _ = writeln!(out, "{dx_indent}{nb_reg} = scf.if %{tag}_xyin -> ({val_e}) {{");
-                let _ = writeln!(
-                    out,
-                    "{dx_indent}  %{tag}_ld_{nb_i} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}"
-                );
-                if *nb_ty == IrType::Bool {
-                    let _ = writeln!(out, "{dx_indent}  %{tag}_lz_{nb_i} = arith.constant 0 : i32");
-                    let _ = writeln!(out, "{dx_indent}  %{tag}_lb_{nb_i} = arith.cmpi ne, %{tag}_ld_{nb_i}, %{tag}_lz_{nb_i} : i32");
-                    let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_lb_{nb_i} : {val_e}");
-                } else {
-                    let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_ld_{nb_i} : {val_e}");
-                }
-                let _ = writeln!(out, "{dx_indent}}} else {{");
-                let _ = writeln!(out, "{dx_indent}  %{tag}_zv_{nb_i} = arith.constant {z_lit} : {val_e}");
-                let _ = writeln!(out, "{dx_indent}  scf.yield %{tag}_zv_{nb_i} : {val_e}");
-                let _ = writeln!(out, "{dx_indent}}}");
-            } else if *nb_ty == IrType::Bool {
-                let _ = writeln!(out, "{dx_indent}%{tag}_nbr_{nb_i} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}");
-                let _ = writeln!(out, "{dx_indent}%{tag}_nbz_{nb_i} = arith.constant 0 : i32");
-                let _ = writeln!(out, "{dx_indent}{nb_reg} = arith.cmpi ne, %{tag}_nbr_{nb_i}, %{tag}_nbz_{nb_i} : i32");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "{dx_indent}{nb_reg} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}"
-                );
-            }
-            step_env.insert(format!("__nb__{nb_col}"), nb_reg);
-        }
-    }
-
     let mut scalar_step_env: Option<HashMap<String, String>> = scalar_base_env.map(|sb| {
         let mut m = sb.clone();
         m.insert("dy".to_string(), format!("%{tag}_dy_i"));
@@ -810,33 +883,289 @@ fn emit_mlir_stencil_point(
         }
         m
     });
-    let mut step_em = mk_em(lanes, &dx_indent);
-    step_em.set_prefix(&format!("{tag}_st_"));
-    for (li, (ln, lty, le)) in st.step_lets.iter().enumerate() {
-        if let (Some(l), Some(ref mut s_env), true) = (
-            lanes,
-            scalar_step_env.as_mut(),
-            st.tap_uniform_lets.get(li).copied().unwrap_or(false),
-        ) {
-            let mut sc_em = mk_em(None, &dx_indent);
+
+    let tap_flat_reg = tap_row_off.as_ref().map(|row_off| {
+        let r = format!("%{tag}_tap_flat");
+        let _ = writeln!(out, "{dx_indent}{r} = arith.addi {row_off}, %{tag}_dxu : index");
+        r
+    });
+
+    let emit_tap_uniform_val = |out: &mut String,
+                                em_ind: &str,
+                                li: usize,
+                                ln: &str,
+                                lty: IrType,
+                                le: &LoweredExpr,
+                                s_env: &mut HashMap<String, String>,
+                                v_env: &mut HashMap<String, String>|
+     -> Result<(), String> {
+        let sr = if let (Some(lut), Some(flat)) = (tap_lut, tap_flat_reg.as_ref()) {
+            let (mem_name, mem_ty) = lut.let_memrefs[li]
+                .as_ref()
+                .ok_or_else(|| format!("missing tap LUT for uniform let `{ln}`"))?;
+            let st_elem = mem_ty.mlir_storage_scalar();
+            let raw = format!("%{tag}_tl_{li}");
+            let _ = writeln!(
+                out,
+                "{em_ind}{raw} = memref.load {mem_name}[{flat}] : memref<{}x{st_elem}>",
+                lut.max_taps
+            );
+            if *mem_ty == IrType::Bool {
+                let z = format!("%{tag}_tlz_{li}");
+                let b = format!("%{tag}_tlb_{li}");
+                let _ = writeln!(out, "{em_ind}{z} = arith.constant 0 : i32");
+                let _ = writeln!(out, "{em_ind}{b} = arith.cmpi ne, {raw}, {z} : i32");
+                b
+            } else {
+                raw
+            }
+        } else {
+            let mut sc_em = mk_em(None, em_ind);
             sc_em.set_prefix(&format!("{tag}_stu_{li}_"));
-            let sr = sc_em.emit_expr(le, s_env)?;
+            let r = sc_em.emit_expr(le, s_env)?;
             out.push_str(&sc_em.buf);
-            s_env.insert(ln.clone(), sr.clone());
+            r
+        };
+        s_env.insert(ln.to_string(), sr.clone());
+        if let Some(l) = lanes {
             let bc = format!("%{tag}_stubc_{li}");
             let _ = writeln!(
                 out,
-                "{dx_indent}{bc} = vector.broadcast {sr} : {} to {}",
+                "{em_ind}{bc} = vector.broadcast {sr} : {} to {}",
                 lty.mlir_scalar(),
                 lty.mlir_vec(l)
             );
-            step_env.insert(ln.clone(), bc);
+            v_env.insert(ln.to_string(), bc);
         } else {
-            let r = step_em.emit_expr(le, &step_env)?;
-            step_env.insert(ln.clone(), r);
-            if let Some(ref mut s_env) = scalar_step_env {
-                s_env.remove(ln);
+            v_env.insert(ln.to_string(), sr);
+        }
+        Ok(())
+    };
+
+    let pre_emit_limit = if st.tap_active_cond.is_some() {
+        st.pre_cond_let_count
+    } else {
+        0
+    };
+    if pre_emit_limit > 0 {
+        if let Some(ref mut s_env) = scalar_step_env {
+            for li in 0..pre_emit_limit.min(st.step_lets.len()) {
+                if st.tap_uniform_lets.get(li).copied().unwrap_or(false) {
+                    let (ln, lty, le) = &st.step_lets[li];
+                    emit_tap_uniform_val(out, &dx_indent, li, ln, *lty, le, s_env, &mut step_env)?;
+                }
             }
+        }
+    }
+
+    let has_tap_cond = st.tap_active_cond.is_some();
+    let active_indent = if let Some(ref cond_expr) = st.tap_active_cond {
+        let cond_reg = if let (Some(lut), Some(flat)) = (tap_lut, tap_flat_reg.as_ref()) {
+            let mem_name = lut
+                .cond_memref
+                .as_ref()
+                .ok_or_else(|| "missing tap condition LUT".to_string())?;
+            let raw = format!("%{tag}_tcr");
+            let z = format!("%{tag}_tcz");
+            let b = format!("%{tag}_tap_ok");
+            let _ = writeln!(
+                out,
+                "{dx_indent}{raw} = memref.load {mem_name}[{flat}] : memref<{}xi32>",
+                lut.max_taps
+            );
+            let _ = writeln!(out, "{dx_indent}{z} = arith.constant 0 : i32");
+            let _ = writeln!(out, "{dx_indent}{b} = arith.cmpi ne, {raw}, {z} : i32");
+            b
+        } else {
+            let s_env = scalar_step_env
+                .as_ref()
+                .ok_or_else(|| "tap_active_cond requires scalar_base_env".to_string())?;
+            let mut c_em = mk_em(None, &dx_indent);
+            c_em.set_prefix(&format!("{tag}_tc_"));
+            let r = c_em.emit_expr(cond_expr, s_env)?;
+            out.push_str(&c_em.buf);
+            r
+        };
+        let tap_lhs = if st.accs.len() == 1 {
+            format!("%{tag}_tap_res")
+        } else {
+            format!("%{tag}_tap_res:{}", st.accs.len())
+        };
+        let _ = writeln!(
+            out,
+            "{dx_indent}{tap_lhs} = scf.if {cond_reg} -> ({acc_ty_list}) {{"
+        );
+        format!("{dx_indent}  ")
+    } else {
+        dx_indent.clone()
+    };
+
+    if interior_x_in_bounds {
+        let _ = writeln!(
+            out,
+            "{active_indent}%{tag}_nb_i32 = arith.addi %{tag}_row_off_i, %{tag}_xc : i32"
+        );
+        let _ = writeln!(
+            out,
+            "{active_indent}%{tag}_nb_idx = arith.index_cast %{tag}_nb_i32 : i32 to index"
+        );
+        for (nb_i, (nb_col, nb_ty)) in st.nb_cols.iter().enumerate() {
+            let elem = nb_ty.mlir_storage_scalar();
+            let mty = memref_ty(elem);
+            let v_ty = val_ty(*nb_ty);
+            let st_vty = match lanes {
+                Some(l) => format!("vector<{l}x{elem}>"),
+                None => elem.to_string(),
+            };
+            let nb_reg = format!("%{tag}_nb_{nb_col}");
+            if st.border == StencilBorder::Zero {
+                let z_lit = if *nb_ty == IrType::F32 { "0.000000000e+00" } else { "0" };
+                let _ = writeln!(out, "{active_indent}{nb_reg} = scf.if %{tag}_yin -> ({v_ty}) {{");
+                if lanes.is_some() {
+                    let _ = writeln!(
+                        out,
+                        "{active_indent}  %{tag}_ld_{nb_i} = vector.load %col_{nb_col}[%{tag}_nb_idx] : {mty}, {st_vty}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{active_indent}  %{tag}_ld_{nb_i} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}"
+                    );
+                }
+                if *nb_ty == IrType::Bool {
+                    let z_c = if lanes.is_some() { format!("dense<0> : {st_vty}") } else { "0 : i32".to_string() };
+                    let _ = writeln!(out, "{active_indent}  %{tag}_lz_{nb_i} = arith.constant {z_c}");
+                    let _ = writeln!(out, "{active_indent}  %{tag}_lb_{nb_i} = arith.cmpi ne, %{tag}_ld_{nb_i}, %{tag}_lz_{nb_i} : {st_vty}");
+                    let _ = writeln!(out, "{active_indent}  scf.yield %{tag}_lb_{nb_i} : {v_ty}");
+                } else {
+                    let _ = writeln!(out, "{active_indent}  scf.yield %{tag}_ld_{nb_i} : {v_ty}");
+                }
+                let _ = writeln!(out, "{active_indent}}} else {{");
+                if lanes.is_some() {
+                    let _ = writeln!(
+                        out,
+                        "{active_indent}  %{tag}_zv_{nb_i} = arith.constant dense<{z_lit}> : {v_ty}"
+                    );
+                } else {
+                    let _ = writeln!(out, "{active_indent}  %{tag}_zv_{nb_i} = arith.constant {z_lit} : {v_ty}");
+                }
+                let _ = writeln!(out, "{active_indent}  scf.yield %{tag}_zv_{nb_i} : {v_ty}");
+                let _ = writeln!(out, "{active_indent}}}");
+            } else if lanes.is_some() {
+                if *nb_ty == IrType::Bool {
+                    let _ = writeln!(out, "{active_indent}%{tag}_nbr_{nb_i} = vector.load %col_{nb_col}[%{tag}_nb_idx] : {mty}, {st_vty}");
+                    let _ = writeln!(out, "{active_indent}%{tag}_nbz_{nb_i} = arith.constant dense<0> : {st_vty}");
+                    let _ = writeln!(out, "{active_indent}{nb_reg} = arith.cmpi ne, %{tag}_nbr_{nb_i}, %{tag}_nbz_{nb_i} : {st_vty}");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{active_indent}{nb_reg} = vector.load %col_{nb_col}[%{tag}_nb_idx] : {mty}, {v_ty}"
+                    );
+                }
+            } else if *nb_ty == IrType::Bool {
+                let _ = writeln!(out, "{active_indent}%{tag}_nbr_{nb_i} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}");
+                let _ = writeln!(out, "{active_indent}%{tag}_nbz_{nb_i} = arith.constant 0 : i32");
+                let _ = writeln!(out, "{active_indent}{nb_reg} = arith.cmpi ne, %{tag}_nbr_{nb_i}, %{tag}_nbz_{nb_i} : i32");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{active_indent}{nb_reg} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}"
+                );
+            }
+            step_env.insert(format!("__nb__{nb_col}"), nb_reg);
+        }
+    } else {
+        let x_nb_i32 = emit_mlir_border_i32(
+            out,
+            &active_indent,
+            &format!("{tag}_bx"),
+            &format!("%{tag}_xc"),
+            w_i32,
+            st.border,
+        );
+        let _ = writeln!(
+            out,
+            "{active_indent}%{tag}_nb_i32 = arith.addi %{tag}_row_off_i, {x_nb_i32} : i32"
+        );
+        let _ = writeln!(
+            out,
+            "{active_indent}%{tag}_nb_idx = arith.index_cast %{tag}_nb_i32 : i32 to index"
+        );
+        if st.border == StencilBorder::Zero {
+            let _ = writeln!(out, "{active_indent}%{tag}_z0x = arith.constant 0 : i32");
+            let _ = writeln!(
+                out,
+                "{active_indent}%{tag}_xge0 = arith.cmpi sge, %{tag}_xc, %{tag}_z0x : i32"
+            );
+            let _ = writeln!(
+                out,
+                "{active_indent}%{tag}_xltw = arith.cmpi slt, %{tag}_xc, {w_i32} : i32"
+            );
+            let _ = writeln!(
+                out,
+                "{active_indent}%{tag}_xin = arith.andi %{tag}_xge0, %{tag}_xltw : i1"
+            );
+            let _ = writeln!(
+                out,
+                "{active_indent}%{tag}_xyin = arith.andi %{tag}_yin, %{tag}_xin : i1"
+            );
+        }
+        for (nb_i, (nb_col, nb_ty)) in st.nb_cols.iter().enumerate() {
+            let elem = nb_ty.mlir_storage_scalar();
+            let val_e = nb_ty.mlir_scalar();
+            let mty = memref_ty(elem);
+            let nb_reg = format!("%{tag}_nb_{nb_col}");
+            if st.border == StencilBorder::Zero {
+                let z_lit = if *nb_ty == IrType::F32 { "0.000000000e+00" } else { "0" };
+                let _ = writeln!(out, "{active_indent}{nb_reg} = scf.if %{tag}_xyin -> ({val_e}) {{");
+                let _ = writeln!(
+                    out,
+                    "{active_indent}  %{tag}_ld_{nb_i} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}"
+                );
+                if *nb_ty == IrType::Bool {
+                    let _ = writeln!(out, "{active_indent}  %{tag}_lz_{nb_i} = arith.constant 0 : i32");
+                    let _ = writeln!(out, "{active_indent}  %{tag}_lb_{nb_i} = arith.cmpi ne, %{tag}_ld_{nb_i}, %{tag}_lz_{nb_i} : i32");
+                    let _ = writeln!(out, "{active_indent}  scf.yield %{tag}_lb_{nb_i} : {val_e}");
+                } else {
+                    let _ = writeln!(out, "{active_indent}  scf.yield %{tag}_ld_{nb_i} : {val_e}");
+                }
+                let _ = writeln!(out, "{active_indent}}} else {{");
+                let _ = writeln!(out, "{active_indent}  %{tag}_zv_{nb_i} = arith.constant {z_lit} : {val_e}");
+                let _ = writeln!(out, "{active_indent}  scf.yield %{tag}_zv_{nb_i} : {val_e}");
+                let _ = writeln!(out, "{active_indent}}}");
+            } else if *nb_ty == IrType::Bool {
+                let _ = writeln!(out, "{active_indent}%{tag}_nbr_{nb_i} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}");
+                let _ = writeln!(out, "{active_indent}%{tag}_nbz_{nb_i} = arith.constant 0 : i32");
+                let _ = writeln!(out, "{active_indent}{nb_reg} = arith.cmpi ne, %{tag}_nbr_{nb_i}, %{tag}_nbz_{nb_i} : i32");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{active_indent}{nb_reg} = memref.load %col_{nb_col}[%{tag}_nb_idx] : {mty}"
+                );
+            }
+            step_env.insert(format!("__nb__{nb_col}"), nb_reg);
+        }
+    }
+
+    let mut step_em = mk_em(lanes, &active_indent);
+    step_em.set_prefix(&format!("{tag}_st_"));
+    for (li, (ln, lty, le)) in st.step_lets.iter().enumerate() {
+        let is_unif = st.tap_uniform_lets.get(li).copied().unwrap_or(false);
+        if is_unif && li < pre_emit_limit {
+            continue;
+        }
+        if is_unif {
+            if let Some(ref mut s_env) = scalar_step_env {
+                if lanes.is_some() || tap_lut.is_some() {
+                    emit_tap_uniform_val(out, &active_indent, li, ln, *lty, le, s_env, &mut step_env)?;
+                    continue;
+                }
+            }
+        }
+        let r = step_em.emit_expr(le, &step_env)?;
+        step_env.insert(ln.clone(), r);
+        if let Some(ref mut s_env) = scalar_step_env {
+            s_env.remove(ln);
         }
     }
     let mut next_acc_regs = Vec::with_capacity(st.step_next.len());
@@ -844,11 +1173,41 @@ fn emit_mlir_stencil_point(
         next_acc_regs.push(step_em.emit_expr(ne, &step_env)?);
     }
     out.push_str(&step_em.buf);
-    let _ = writeln!(
-        out,
-        "{dx_indent}scf.yield {} : {acc_ty_list}",
-        next_acc_regs.join(", ")
-    );
+    if has_tap_cond {
+        let _ = writeln!(
+            out,
+            "{active_indent}scf.yield {} : {acc_ty_list}",
+            next_acc_regs.join(", ")
+        );
+        let passthrough: Vec<String> = (0..st.accs.len())
+            .map(|i| format!("%{tag}_ax_{i}"))
+            .collect();
+        let _ = writeln!(out, "{dx_indent}}} else {{");
+        let _ = writeln!(
+            out,
+            "{active_indent}scf.yield {} : {acc_ty_list}",
+            passthrough.join(", ")
+        );
+        let _ = writeln!(out, "{dx_indent}}}");
+        let dx_yields_if: Vec<String> = if st.accs.len() == 1 {
+            vec![format!("%{tag}_tap_res")]
+        } else {
+            (0..st.accs.len())
+                .map(|i| format!("%{tag}_tap_res#{i}"))
+                .collect()
+        };
+        let _ = writeln!(
+            out,
+            "{dx_indent}scf.yield {} : {acc_ty_list}",
+            dx_yields_if.join(", ")
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{dx_indent}scf.yield {} : {acc_ty_list}",
+            next_acc_regs.join(", ")
+        );
+    }
     let _ = writeln!(out, "{dy_indent}}}");
 
     let dy_yields: Vec<String> = if st.accs.len() == 1 {
@@ -1072,12 +1431,169 @@ pub fn emit_cpu_stencil2d_plan(
     } else {
         let _ = writeln!(out, "    %vec_end = arith.addi %left_end, %c0 : index");
     }
+    if dynamic_capacity && !params.is_empty() {
+        let n_prm = params.len();
+        let _ = writeln!(out, "    %p_len_yr = memref.dim %params, %c0 : memref<?xi32>");
+        let _ = writeln!(out, "    %c_yr_req = arith.constant {} : index", n_prm + 2);
+        let _ = writeln!(out, "    %has_yr = arith.cmpi uge, %p_len_yr, %c_yr_req : index");
+        let _ = writeln!(out, "    %y_beg, %y_end = scf.if %has_yr -> (index, index) {{");
+        let _ = writeln!(out, "      %c_yb_i = arith.constant {n_prm} : index");
+        let _ = writeln!(out, "      %c_ye_i = arith.constant {} : index", n_prm + 1);
+        let _ = writeln!(out, "      %yb_r = memref.load %params[%c_yb_i] : memref<?xi32>");
+        let _ = writeln!(out, "      %ye_r = memref.load %params[%c_ye_i] : memref<?xi32>");
+        let _ = writeln!(out, "      %c0_yi = arith.constant 0 : i32");
+        let _ = writeln!(out, "      %h_yi = arith.index_cast %h_idx_ok : index to i32");
+        let _ = writeln!(out, "      %yb_lt0 = arith.cmpi slt, %yb_r, %c0_yi : i32");
+        let _ = writeln!(out, "      %yb_c0 = arith.select %yb_lt0, %c0_yi, %yb_r : i32");
+        let _ = writeln!(out, "      %yb_gth = arith.cmpi sgt, %yb_c0, %h_yi : i32");
+        let _ = writeln!(out, "      %yb_cl = arith.select %yb_gth, %h_yi, %yb_c0 : i32");
+        let _ = writeln!(out, "      %ye_lt = arith.cmpi slt, %ye_r, %yb_cl : i32");
+        let _ = writeln!(out, "      %ye_c0 = arith.select %ye_lt, %yb_cl, %ye_r : i32");
+        let _ = writeln!(out, "      %ye_gth = arith.cmpi sgt, %ye_c0, %h_yi : i32");
+        let _ = writeln!(out, "      %ye_cl = arith.select %ye_gth, %h_yi, %ye_c0 : i32");
+        let _ = writeln!(out, "      %yb_x = arith.index_cast %yb_cl : i32 to index");
+        let _ = writeln!(out, "      %ye_x = arith.index_cast %ye_cl : i32 to index");
+        let _ = writeln!(out, "      scf.yield %yb_x, %ye_x : index, index");
+        let _ = writeln!(out, "    }} else {{");
+        let _ = writeln!(out, "      scf.yield %c0, %h_idx_ok : index, index");
+        let _ = writeln!(out, "    }}");
+    } else {
+        let _ = writeln!(out, "    %y_beg = arith.addi %c0, %c0 : index");
+        let _ = writeln!(out, "    %y_end = arith.addi %h_idx_ok, %c0 : index");
+    }
+
+    let max_r_usize = st.max_radius.max(0) as usize;
+    let (max_sy, max_sx) = match st.axis {
+        StencilAxis::X => (1usize, 2 * max_r_usize + 1),
+        StencilAxis::Y => (2 * max_r_usize + 1, 1usize),
+        StencilAxis::XY => (2 * max_r_usize + 1, 2 * max_r_usize + 1),
+    };
+    let max_taps = max_sy.saturating_mul(max_sx);
+    let multi_pass = st.passes > 1 || !st.after_pass.is_empty();
+    let use_tap_lut = !multi_pass
+        && st.radius_is_uniform
+        && max_taps > 0
+        && max_taps <= 4096
+        && (st.tap_uniform_lets.iter().any(|&u| u) || st.tap_active_cond.is_some());
+
+    let tap_lut_plan = if use_tap_lut {
+        let mut cond_memref = None;
+        let mut let_memrefs = vec![None; st.step_lets.len()];
+        for (li, (_, lty, _)) in st.step_lets.iter().enumerate() {
+            if st.tap_uniform_lets.get(li).copied().unwrap_or(false) {
+                let mn = format!("%tap_lut_let_{li}");
+                let st_elem = lty.mlir_storage_scalar();
+                let _ = writeln!(out, "    {mn} = memref.alloca() : memref<{max_taps}x{st_elem}>");
+                let_memrefs[li] = Some((mn, *lty));
+            }
+        }
+        if st.tap_active_cond.is_some() {
+            let cn = "%tap_lut_cond".to_string();
+            let _ = writeln!(out, "    {cn} = memref.alloca() : memref<{max_taps}xi32>");
+            cond_memref = Some(cn);
+        }
+        let mut lrad_em = SsaEmitter::new_scalar("    ");
+        lrad_em.set_memref_ctx(&cap_dim, false);
+        lrad_em.set_prefix("lut_r_");
+        let lr_raw = lrad_em.emit_expr(&st.radius_expr, &scalar_param_env)?;
+        out.push_str(&lrad_em.buf);
+        let _ = writeln!(out, "    %lut_rz = arith.constant 0 : i32");
+        let _ = writeln!(out, "    %lut_rmx = arith.constant {} : i32", st.max_radius);
+        let _ = writeln!(out, "    %lut_rlt = arith.cmpi slt, {lr_raw}, %lut_rz : i32");
+        let _ = writeln!(out, "    %lut_rc0 = arith.select %lut_rlt, %lut_rz, {lr_raw} : i32");
+        let _ = writeln!(out, "    %lut_rgt = arith.cmpi sgt, %lut_rc0, %lut_rmx : i32");
+        let _ = writeln!(out, "    %lut_rcl = arith.select %lut_rgt, %lut_rmx, %lut_rc0 : i32");
+        let lut_ry = match st.axis {
+            StencilAxis::XY | StencilAxis::Y => "%lut_rcl".to_string(),
+            StencilAxis::X => {
+                let _ = writeln!(out, "    %lut_ry0 = arith.constant 0 : i32");
+                "%lut_ry0".to_string()
+            }
+        };
+        let lut_rx = match st.axis {
+            StencilAxis::XY | StencilAxis::X => "%lut_rcl".to_string(),
+            StencilAxis::Y => {
+                let _ = writeln!(out, "    %lut_rx0 = arith.constant 0 : i32");
+                "%lut_rx0".to_string()
+            }
+        };
+        let _ = writeln!(out, "    %lut_two = arith.constant 2 : i32");
+        let _ = writeln!(out, "    %lut_one = arith.constant 1 : i32");
+        let _ = writeln!(out, "    %lut_2ry = arith.muli {lut_ry}, %lut_two : i32");
+        let _ = writeln!(out, "    %lut_spy_i = arith.addi %lut_2ry, %lut_one : i32");
+        let _ = writeln!(out, "    %lut_2rx = arith.muli {lut_rx}, %lut_two : i32");
+        let _ = writeln!(out, "    %lut_spx_i = arith.addi %lut_2rx, %lut_one : i32");
+        let _ = writeln!(out, "    %lut_spy = arith.index_cast %lut_spy_i : i32 to index");
+        let _ = writeln!(out, "    %lut_spx = arith.index_cast %lut_spx_i : i32 to index");
+        let _ = writeln!(out, "    scf.if %grid_ok {{");
+        let _ = writeln!(out, "      scf.for %lut_dyu = %c0 to %lut_spy step %c1 {{");
+        let _ = writeln!(out, "        %lut_dyu_i = arith.index_cast %lut_dyu : index to i32");
+        let _ = writeln!(out, "        %lut_dy_i = arith.subi %lut_dyu_i, {lut_ry} : i32");
+        let _ = writeln!(out, "        %lut_row = arith.muli %lut_dyu, %lut_spx : index");
+        let _ = writeln!(out, "        scf.for %lut_dxu = %c0 to %lut_spx step %c1 {{");
+        let _ = writeln!(out, "          %lut_dxu_i = arith.index_cast %lut_dxu : index to i32");
+        let _ = writeln!(out, "          %lut_dx_i = arith.subi %lut_dxu_i, {lut_rx} : i32");
+        let _ = writeln!(out, "          %lut_flat = arith.addi %lut_row, %lut_dxu : index");
+        let mut lut_env = scalar_param_env.clone();
+        lut_env.insert("dy".to_string(), "%lut_dy_i".to_string());
+        lut_env.insert("dx".to_string(), "%lut_dx_i".to_string());
+        if let Some(ref pv) = st.pass_var {
+            let _ = writeln!(out, "          %lut_p0 = arith.constant 0 : i32");
+            lut_env.insert(pv.clone(), "%lut_p0".to_string());
+        }
+        for (li, (ln, lty, le)) in st.step_lets.iter().enumerate() {
+            if let Some((ref mem_name, _)) = let_memrefs[li] {
+                let mut lem = SsaEmitter::new_scalar("          ");
+                lem.set_memref_ctx(&cap_dim, false);
+                lem.set_prefix(&format!("lut_l_{li}_"));
+                let lr = lem.emit_expr(le, &lut_env)?;
+                out.push_str(&lem.buf);
+                lut_env.insert(ln.clone(), lr.clone());
+                let st_elem = lty.mlir_storage_scalar();
+                let sreg = if *lty == IrType::Bool {
+                    let ext = format!("%lut_ext_{li}");
+                    let _ = writeln!(out, "          {ext} = arith.extui {lr} : i1 to i32");
+                    ext
+                } else {
+                    lr
+                };
+                let _ = writeln!(
+                    out,
+                    "          memref.store {sreg}, {mem_name}[%lut_flat] : memref<{max_taps}x{st_elem}>"
+                );
+            }
+        }
+        if let (Some(ref cond_mem), Some(ref cond_expr)) = (&cond_memref, &st.tap_active_cond) {
+            let mut cem = SsaEmitter::new_scalar("          ");
+            cem.set_memref_ctx(&cap_dim, false);
+            cem.set_prefix("lut_c_");
+            let cr = cem.emit_expr(cond_expr, &lut_env)?;
+            out.push_str(&cem.buf);
+            let _ = writeln!(out, "          %lut_cext = arith.extui {cr} : i1 to i32");
+            let _ = writeln!(
+                out,
+                "          memref.store %lut_cext, {cond_mem}[%lut_flat] : memref<{max_taps}xi32>"
+            );
+        }
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "    }}");
+        Some(TapLutPlan {
+            cond_memref,
+            let_memrefs,
+            span_x: "%lut_spx".to_string(),
+            max_taps,
+        })
+    } else {
+        None
+    };
+
     let _ = writeln!(out, "    scf.for %step = %c0 to %c_steps step %c1 {{");
     let _ = writeln!(
         out,
         "      memref.store %zero_f, %out[%step] : memref<{tile_steps}xf32>"
     );
-    let _ = writeln!(out, "      scf.for %y = %c0 to %h_idx_ok step %c1 {{");
+    let _ = writeln!(out, "      scf.for %y = %y_beg to %y_end step %c1 {{");
     let _ = writeln!(out, "        %y_i32 = arith.index_cast %y : index to i32");
     let _ = writeln!(out, "        %y_row_base = arith.muli %y, %w_idx : index");
 
@@ -1095,7 +1611,8 @@ pub fn emit_cpu_stencil2d_plan(
             hot_cols,
             st,
             &scalar_param_env,
-            None,
+            Some(&scalar_param_env),
+            tap_lut_plan.as_ref(),
             "%cl_idx",
             "%xl_i32",
             "%y_i32",
@@ -1110,8 +1627,23 @@ pub fn emit_cpu_stencil2d_plan(
     let _ = writeln!(out, "          %xv_i32 = arith.index_cast %xv : index to i32");
     let _ = writeln!(out, "          %cv_idx = arith.addi %y_row_base, %xv : index");
     emit_mlir_stencil_point(
-        &mut out, "          ", "mid", Some(lanes), &cap_dim, "", hot_cols, st,
-        &vec_param_env, Some(&scalar_param_env), "%cv_idx", "%xv_i32", "%y_i32", &w_i32, &h_i32, true,
+        &mut out,
+        "          ",
+        "mid",
+        Some(lanes),
+        &cap_dim,
+        "",
+        hot_cols,
+        st,
+        &vec_param_env,
+        Some(&scalar_param_env),
+        tap_lut_plan.as_ref(),
+        "%cv_idx",
+        "%xv_i32",
+        "%y_i32",
+        &w_i32,
+        &h_i32,
+        true,
     )?;
     let _ = writeln!(out, "        }}");
 
@@ -1128,7 +1660,8 @@ pub fn emit_cpu_stencil2d_plan(
         hot_cols,
         st,
         &scalar_param_env,
-        None,
+        Some(&scalar_param_env),
+        tap_lut_plan.as_ref(),
         "%cr_idx",
         "%xr_i32",
         "%y_i32",
@@ -1173,7 +1706,11 @@ pub fn emit_gpu_spirv_stencil2d_plan(
 
     let mut out = String::new();
     crate::codegen::emit_gpu_spirv_func_header(&mut out, entry_sym, &col_dim, &out_dim, meta_len, wg_size, hot_cols, dynamic_capacity);
-    let _ = writeln!(out, "      %bx = gpu.block_id x");
+    let _ = writeln!(out, "      %bx_x = gpu.block_id x");
+    let _ = writeln!(out, "      %bx_y = gpu.block_id y");
+    let _ = writeln!(out, "      %gx_x = gpu.grid_dim x");
+    let _ = writeln!(out, "      %bx_y_off = arith.muli %bx_y, %gx_x : index");
+    let _ = writeln!(out, "      %bx = arith.addi %bx_y_off, %bx_x : index");
     let _ = writeln!(out, "      %bd = gpu.block_dim x");
     let _ = writeln!(out, "      %tx = gpu.thread_id x");
     let _ = writeln!(out, "      %wb = arith.muli %bx, %bd : index");
@@ -1248,6 +1785,7 @@ pub fn emit_gpu_spirv_stencil2d_plan(
         hot_cols,
         st,
         &scalar_param_env,
+        Some(&scalar_param_env),
         None,
         "%idx",
         "%x_i32",
@@ -1422,6 +1960,31 @@ pub fn emit_webgpu_wgsl_stencil2d_kernel(
         "{p_ind}  let ny: i32 = erminea_border(yc, h_dim, {border_code}u);"
     );
     let _ = writeln!(w, "{p_ind}  for (var dx: i32 = -rx; dx <= rx; dx = dx + 1i) {{");
+    let mut step_env = env.clone();
+    step_env.insert("dx".to_string(), "dx".to_string());
+    step_env.insert("dy".to_string(), "dy".to_string());
+    let pre_emit_limit = if st.tap_active_cond.is_some() {
+        st.pre_cond_let_count
+    } else {
+        0
+    };
+    let mut pre_em = WgslEmitter::new(xy_ind);
+    pre_em.seq = 900;
+    if pre_emit_limit > 0 {
+        for li in 0..pre_emit_limit.min(st.step_lets.len()) {
+            if st.tap_uniform_lets.get(li).copied().unwrap_or(false) {
+                let (ln, _, le) = &st.step_lets[li];
+                let (lv, _) = pre_em.emit_expr(le, &step_env)?;
+                step_env.insert(ln.clone(), lv);
+            }
+        }
+    }
+    if let Some(ref cond_expr) = st.tap_active_cond {
+        let (cond_v, cond_ty) = pre_em.emit_expr(cond_expr, &step_env)?;
+        let cond_b = coerce_wgsl_val(&cond_v, cond_ty, IrType::Bool);
+        w.push_str(&pre_em.buf);
+        let _ = writeln!(w, "{xy_ind}if (!({cond_b})) {{ continue; }}");
+    }
     let _ = writeln!(w, "{xy_ind}let xc: i32 = x_c + dx;");
     let _ = writeln!(
         w,
@@ -1435,9 +1998,6 @@ pub fn emit_webgpu_wgsl_stencil2d_kernel(
         );
     }
 
-    let mut step_env = env.clone();
-    step_env.insert("dx".to_string(), "dx".to_string());
-    step_env.insert("dy".to_string(), "dy".to_string());
     for (nb_col, nb_ty) in &st.nb_cols {
         let zero_s = match nb_ty {
             IrType::F32 => "0.0f",
@@ -1465,7 +2025,10 @@ pub fn emit_webgpu_wgsl_stencil2d_kernel(
 
     let mut step_em = WgslEmitter::new(xy_ind);
     step_em.seq = 1_000;
-    for (ln, _, le) in &st.step_lets {
+    for (li, (ln, _, le)) in st.step_lets.iter().enumerate() {
+        if li < pre_emit_limit && st.tap_uniform_lets.get(li).copied().unwrap_or(false) {
+            continue;
+        }
         let (lv, _) = step_em.emit_expr(le, &step_env)?;
         step_env.insert(ln.clone(), lv);
     }
@@ -1522,4 +2085,97 @@ pub fn emit_webgpu_wgsl_stencil2d_kernel(
     let _ = writeln!(w, "  }}");
     let _ = writeln!(w, "}}");
     Ok(w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::HotColPlan;
+    use erminea_spec::parse_spec_sexp;
+
+    #[test]
+    fn stencil2d_hoists_lut_skips_inactive_taps_and_emits_2d_spirv() {
+        let src = r#"
+        (spec s2d_opt
+          (table Img (key id u32) (capacity 64)
+            (grid w h)
+            (param w i32 8 (range 1 1024))
+            (param h i32 8 (range 1 1024))
+            (param rad_g i32 4 (range 1 16))
+            (param inv_g f32 0.05 (range 0.0001 1.0))
+            (param rad_b i32 3 (range 1 7))
+            (col px u32)
+            (col a f32 (range 0.0 255.0))
+            (col out_c f32 (range 0.0 255.0)))
+          (kernel blur_h (table Img)
+            (equivalence (max_abs_err 5.0e-2) (forbid_nan_inf true))
+            (stencil_2d
+              (axis x) (radius 16 rad_g) (border reflect101)
+              (acc (ws f32 0.0) (s0 f32 0.0))
+              (step
+                (let w (exp_neg (* (to_f32 (* dx dx)) inv_g)))
+                (next (ws (+ ws w)) (s0 (+ s0 (* (nb a) w)))))
+              (commit (update out_c (/ s0 (max ws 1.0e-6))))))
+          (kernel bilat (table Img)
+            (equivalence (max_abs_err 5.0e-2) (forbid_nan_inf true))
+            (stencil_2d
+              (axis xy) (radius 7 rad_b) (border reflect101)
+              (state (cr0 f32 (to_f32 (to_i32 (& px (to_u32 255))))))
+              (acc (ws f32 0.0) (s0 f32 0.0))
+              (step
+                (let p (nb px))
+                (let nr (to_f32 (to_i32 (& p (to_u32 255)))))
+                (let d2 (+ (* dx dx) (* dy dy)))
+                (let cd (abs (- nr cr0)))
+                (let w (if (<= d2 (* rad_b rad_b))
+                           (exp_neg (+ (* (to_f32 d2) 0.01) (* (* cd cd) 0.001)))
+                           0.0))
+                (next (ws (+ ws w)) (s0 (+ s0 (* nr w)))))
+              (commit (update out_c (/ s0 (max ws 1.0e-6))))))
+          (kernel morph_d (table Img)
+            (equivalence (exact_bits))
+            (stencil_2d
+              (axis xy) (radius 3 3) (border clamp)
+              (acc (mx f32 0.0))
+              (step
+                (next (mx (if (<= (+ (* dx dx) (* dy dy)) 10) (max mx (nb a)) mx))))
+              (commit (update out_c mx)))))
+        "#;
+        let spec = parse_spec_sexp(src).expect("parse s2d_opt");
+        let tbl = &spec.tables[0];
+        let cols: Vec<HotColPlan> = tbl
+            .columns
+            .iter()
+            .map(|c| HotColPlan {
+                name: c.name.clone(),
+                ir_ty: IrType::from_scalar(c.ty).unwrap(),
+                ty: c.ty,
+                mutated: c.name == "out_c",
+            })
+            .collect();
+
+        let blur_l = lower_stencil2d_for_mlir(&tbl, &spec.kernels[0].stencils[0], false, SinApproxMode::ExactRefDeg9).unwrap();
+        assert_eq!(blur_l.tap_uniform_lets, vec![true]);
+        assert!(blur_l.tap_active_cond.is_none());
+        let blur_cpu = emit_cpu_stencil2d_plan("blur_h", 64, 8, 1, true, &cols, &tbl.params, &blur_l).unwrap();
+        assert!(blur_cpu.contains("memref.alloca() : memref<33xf32>"), "expected 1D tap LUT in blur_h CPU MLIR");
+        assert!(blur_cpu.contains("%p_len_yr = memref.dim %params, %c0 : memref<?xi32>"), "expected optional row range");
+
+        let bilat_l = lower_stencil2d_for_mlir(&tbl, &spec.kernels[1].stencils[0], false, SinApproxMode::ExactRefDeg9).unwrap();
+        assert!(bilat_l.tap_active_cond.is_some(), "bilateral_rgb disc condition must be detected");
+        assert_eq!(bilat_l.pre_cond_let_count, 4);
+        let bilat_cpu = emit_cpu_stencil2d_plan("bilat", 64, 8, 1, true, &cols, &tbl.params, &bilat_l).unwrap();
+        assert!(bilat_cpu.contains("%tap_lut_cond = memref.alloca() : memref<225xi32>"));
+        assert!(bilat_cpu.contains("%mid_tap_ok = memref.cmpi ne") || bilat_cpu.contains("%mid_tap_ok = arith.cmpi ne"));
+        let bilat_gpu = emit_gpu_spirv_stencil2d_plan("bilat", 64, 128, 1, 1, true, &cols, &tbl.params, &bilat_l).unwrap();
+        assert!(bilat_gpu.contains("%bx_y = gpu.block_id y"));
+        assert!(bilat_gpu.contains("scf.if %gp_tc_"), "expected scalar tap_active_cond scf.if in GPU SPIR-V MLIR:\n{bilat_gpu}");
+        let bilat_wgsl = emit_webgpu_wgsl_stencil2d_kernel(&spec, &spec.kernels[1], tbl, &cols, 128, 1, &bilat_l).unwrap();
+        assert!(bilat_wgsl.contains(") { continue; }"));
+
+        let morph_l = lower_stencil2d_for_mlir(&tbl, &spec.kernels[2].stencils[0], false, SinApproxMode::ExactRefDeg9).unwrap();
+        assert!(morph_l.tap_active_cond.is_some(), "morph ellipse condition must be detected");
+        let morph_wgsl = emit_webgpu_wgsl_stencil2d_kernel(&spec, &spec.kernels[2], tbl, &cols, 128, 1, &morph_l).unwrap();
+        assert!(morph_wgsl.contains(") { continue; }"));
+    }
 }

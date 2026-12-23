@@ -49,7 +49,11 @@ pub(super) fn emit_gpu_vgpr_tiled_sram_reduce_plan(
         );
     }
 
-    let _ = writeln!(out, "      %bx = gpu.block_id x");
+    let _ = writeln!(out, "      %bx_x = gpu.block_id x");
+    let _ = writeln!(out, "      %bx_y = gpu.block_id y");
+    let _ = writeln!(out, "      %gx_x = gpu.grid_dim x");
+    let _ = writeln!(out, "      %bx_y_off = arith.muli %bx_y, %gx_x : index");
+    let _ = writeln!(out, "      %bx = arith.addi %bx_y_off, %bx_x : index");
     let _ = writeln!(out, "      %bd = gpu.block_dim x");
     let _ = writeln!(out, "      %tx = gpu.thread_id x");
     let _ = writeln!(out, "      %wb = arith.muli %bx, %bd : index");
@@ -61,7 +65,8 @@ pub(super) fn emit_gpu_vgpr_tiled_sram_reduce_plan(
     let _ = writeln!(out, "      %c_wg = arith.constant {wg_size} : index");
     let _ = writeln!(out, "      %c_wg_stride = arith.constant {wg_stride} : index");
     if dynamic_capacity {
-        let _ = writeln!(out, "      %c_num_wgs = gpu.grid_dim x");
+        let _ = writeln!(out, "      %gx_y = gpu.grid_dim y");
+        let _ = writeln!(out, "      %c_num_wgs = arith.muli %gx_x, %gx_y : index");
         let _ = writeln!(out, "      %cap_i32 = memref.load %meta[%c0] : memref<{meta_len}xi32, #spirv.storage_class<StorageBuffer>>");
         let _ = writeln!(out, "      %c_cap = arith.index_cast %cap_i32 : i32 to index");
     } else {
@@ -1253,7 +1258,11 @@ pub(super) fn emit_gpu_spirv_plan(
     let mut out = String::new();
     emit_gpu_spirv_func_header(&mut out, entry_sym, &col_dim, &out_dim, meta_len, wg_size, hot_cols, dynamic_capacity);
 
-    let _ = writeln!(out, "      %bx = gpu.block_id x");
+    let _ = writeln!(out, "      %bx_x = gpu.block_id x");
+    let _ = writeln!(out, "      %bx_y = gpu.block_id y");
+    let _ = writeln!(out, "      %gx_x = gpu.grid_dim x");
+    let _ = writeln!(out, "      %bx_y_off = arith.muli %bx_y, %gx_x : index");
+    let _ = writeln!(out, "      %bx = arith.addi %bx_y_off, %bx_x : index");
     let _ = writeln!(out, "      %bd = gpu.block_dim x");
     let _ = writeln!(out, "      %tx = gpu.thread_id x");
     let _ = writeln!(out, "      %wb = arith.muli %bx, %bd : index");
