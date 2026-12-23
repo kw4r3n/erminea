@@ -341,6 +341,18 @@ fn tool_definitions() -> Vec<JsonValue> {
             },
         }),
         json_val!({
+            "name": "erminea_emit_ctrl_c",
+            "description": "Structurally check a `.ctrl.ermn` host control-plane spec (not SMT-proved) and emit a freestanding C11 single header.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ctrl_path": { "type": "string" },
+                    "out_path": { "type": "string" },
+                },
+                "required": ["ctrl_path", "out_path"],
+            },
+        }),
+        json_val!({
             "name": "erminea_autotune_host",
             "description": "Synthesize and benchmark candidate host layouts and loop schedules (synthetic C11 or live app via header_out + bench_cmd + metric).",
             "inputSchema": {
@@ -462,6 +474,7 @@ fn call_tool(name: &str, args: &JsonValue) -> (JsonValue, bool) {
         "erminea_prove_actions" => tool_prove_actions(args),
         "erminea_probe" => tool_probe(args),
         "erminea_emit_host_c" => tool_emit_host_c(args),
+        "erminea_emit_ctrl_c" => tool_emit_ctrl_c(args),
         "erminea_autotune_host" => tool_autotune_host(args),
         "erminea_canon_sexp" => tool_canon_sexp(args),
         "erminea_fmt" => tool_fmt(args),
@@ -552,6 +565,44 @@ fn tool_probe(args: &JsonValue) -> (JsonValue, bool) {
         }
         Err(e) => err_payload(e),
     }
+}
+
+fn tool_emit_ctrl_c(args: &JsonValue) -> (JsonValue, bool) {
+    let ctrl_path = match require_str(args, "ctrl_path") {
+        Ok(s) => s,
+        Err(e) => return err_payload(e),
+    };
+    let out_path = match require_str(args, "out_path") {
+        Ok(s) => s,
+        Err(e) => return err_payload(e),
+    };
+    if let Err(e) = crate::reject_source_output_path(out_path) {
+        return err_payload(e);
+    }
+    let (checked, hdr) = match erminea_ctrl::compile_ctrl_path_to_c11(Path::new(ctrl_path)) {
+        Ok(pair) => pair,
+        Err(e) => return err_payload(e),
+    };
+    if let Err(e) = write_lockfile(out_path, &hdr) {
+        return err_payload(e);
+    }
+    (
+        json_val!({
+            "ok": true,
+            "kind": "ctrl",
+            "verification": "structural_static",
+            "smt_verified": false,
+            "out_path": out_path,
+            "bytes": hdr.len(),
+            "states": checked.summary.states,
+            "leaves": checked.summary.leaves,
+            "preempts": checked.summary.preempts,
+            "regions": checked.summary.regions,
+            "holds": checked.summary.holds,
+            "transitions": checked.summary.transitions,
+        }),
+        false,
+    )
 }
 
 fn tool_emit_host_c(args: &JsonValue) -> (JsonValue, bool) {
