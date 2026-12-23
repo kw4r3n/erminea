@@ -23,12 +23,13 @@ make autotune   # 2-stage physical layout + loop schedule autotuning
 | Command | Purpose |
 | :--- | :--- |
 | `erminea init <dir> [--name <mod>] [--force] [--json]` | Scaffold a standalone `.ermn` + C11 project (`spec/`, `src/main.c`, `Makefile`) |
-| `erminea probe <spec.ermn\|spec.sexp> [--json]` | Auto-detect `host_spec` vs `spec` and probe for vacuous `requires`, under-constrained `ensures`, and determinism |
+| `erminea check [paths...] [--no-probe] [--fmt-check] [--forbid-assumed] [--json]` | Batch-discover and verify `*.spec.ermn`/`*.spec.sexp` files in parallel (proofs + schedule check + `probe` + optional `fmt --check`) |
+| `erminea probe <spec.ermn\|spec.sexp> [--json]` | Auto-detect `host_spec` vs `spec` and probe for vacuous `requires`, under-constrained `ensures` (including `(out ...)` multi-output procs), and determinism |
 | `erminea fmt [--check] [--stdout] [--json] <files...>` | Lossless comment-, blank-line-, and `{ ... }`-preserving formatter gated by canonical AST equivalence |
 | `erminea prove-host <spec.ermn> [sched.ermn] [--json]` | Prove all host table invariants, bounded loops, slice accesses, wire codecs, and `(out ...)` definite assignments via Bitwuzla |
 | `erminea emit-host-c <spec.ermn> [sched.ermn] <out.h> [--json]` | Prove and emit a zero-dependency, freestanding-compatible C11 single header (`sched.ermn` optional; canonical host target) |
 | `erminea emit-host-wasm <spec.ermn> [sched.ermn] <out.wasm> [--json]` | Prove and compile a `single_owner` host spec to standalone Wasm SIMD128 plus `<out_stem>_wasm.mjs` ES Module loader |
-| `erminea autotune-host <spec.ermn> [options]` | Run 2-stage layout (`aos` / `soa` / `groups`) + loop (`proc_schedule`) empirical autotuning (multi-trial median + IQR) |
+| `erminea autotune-host <spec.ermn> [--out <sched>] [--trials N] [--no-loop-tune] [--header-out <out.h> [--build-cmd <cmd>] --bench-cmd <cmd> --metric <k1,...>] [--json]` | Run 2-stage layout (`aos` / `soa` / `groups`) + loop (`proc_schedule`) empirical autotuning (multi-trial median + IQR, synthetic C11 or live app) |
 | `erminea canon-sexp <file.ermn> [--json]` | Lower `{ ... }` safe infix blocks to canonical S-expressions (1:1 syntax check) |
 | `erminea prove-actions <spec.ermn> [--lock-assumed ... \| --forbid-assumed]` | Verify state-machine action transitions & invariants |
 | `erminea emit-bundle <spec.sexp>` / `autotune` | Compile and autotune data-parallel SIMD CPU / Vulkan SPIR-V / Wasm / WebGPU kernels (emits `.h`, `.py`, `.rs`, `.wasm`, `.wgsl`, `.mjs`) |
@@ -39,15 +40,19 @@ Most spec-checking and codegen commands accept `--json` for structured machine-r
 
 ### MCP Server Tools (`erminea mcp`)
 
-`erminea mcp` implements `initialize`, `ping`, `tools/list`, `tools/call`, and ignores JSON-RPC notifications (requests without `id`). It exposes seven tools:
+`erminea mcp` implements `initialize`, `ping`, `tools/list`, `tools/call`, and ignores JSON-RPC notifications (requests without `id`). It exposes nine tools:
 
 - `erminea_doctor` (`{}`)
 - `erminea_prove_host` (`{ "spec_path": string, "sched_path"?: string }`)
 - `erminea_prove_actions` (`{ "spec_path": string, "forbid_assumed"?: boolean, "lock_assumed"?: string[] }`)
 - `erminea_probe` (`{ "spec_path": string }`)
 - `erminea_emit_host_c` (`{ "spec_path": string, "sched_path"?: string, "out_path": string }`)
-- `erminea_autotune_host` (`{ "spec_path": string, "trials"?: integer, "out_path"?: string }`)
+- `erminea_autotune_host` (`{ "spec_path": string, "trials"?: integer, "no_loop_tune"?: boolean, "out_path"?: string, "header_out"?: string, "build_cmd"?: string, "bench_cmd"?: string, "metric"?: string | string[] }`)
 - `erminea_canon_sexp` (`{ "path": string }`)
+- `erminea_fmt` (`{ "paths": string[], "check"?: boolean }`)
+- `erminea_check` (`{ "paths"?: string[], "no_probe"?: boolean, "fmt_check"?: boolean, "forbid_assumed"?: boolean }`)
+
+> **MCP trust boundary note:** `erminea_autotune_host` passes `build_cmd` and `bench_cmd` directly to `/bin/sh -c` so live-application tuning works without extra setup. `erminea mcp` therefore assumes a trusted local MCP client; an explicit `--allow-exec` gate for untrusted clients is currently deferred.
 
 ## 3. Surface Syntax & `{ ... }` Safe Infix Blocks
 
@@ -102,7 +107,7 @@ erminea canon-sexp spec/my_module.spec.ermn
 
 - **Modular includes `(include "path/to/file.ermn")`**: Supported across `spec`, `host_spec` (top level and inside `(single_owner ...)` / `(protocol ...)` blocks), `schedule`, and `host_schedule` files (resolved relative to the including file with cycle detection).
 - **Scalar types**: `u8`, `u16`, `i16`, `u32`, `u64`, `i32`, `f32` in `host_spec`; data-parallel `spec` kernel columns support 32-bit-stored `f32`, `i32`, `u32`, `i16`, `u16`, `u8`, and `bool` (not `u64`), with `unpack_u8(word, lane)` and `pack_u8x4(r, g, b, a)` byte-lane intrinsics.
-- **Domain types `(enum ...)` and `(bitflags ...)`**: Declared once and usable on both `spec` columns and `host_spec` fields (`(field kind u8 (enum State))`, `(field flags u8 (bitflags Flags))`). `(enum Name V0 V1 ...)` assigns `0..N-1` constants `Name_V0`, ...; `(bitflags Name F0 F1 ...)` assigns power-of-two masks up to 64 flags.
+- **Domain types `(enum ...)`, `(bitflags ...)`, and closed `(range lo hi)`**: Declared domains (`(field kind u8 (enum State))`, `(field flags u8 (bitflags Flags))`) and closed scalar intervals (`(field cell_x i32 (range 0 1073741823))`, requiring `lo <= 0 <= hi` so zero-initialized tables remain sound) are proved on every `(set_col ...)`, checked via C11 `assert` on host setters, and assumed on column reads to eliminate defensive clamping. Top-level `(const ...)` bounds are resolved in a prior pass regardless of declaration order, integer constants used as `f32` range bounds must be exactly representable in `f32`, and `(range ...)` must fit any co-declared `(enum)`, `(bitflags)`, or `(fk)` bounds (`(protocol ...)` steps cannot write `(range ...)` fields because raw pointer views cannot enforce them).
 - **Named constants `(const <NAME> <scalar_ty> <val_expr>)`**: Declared at `host_spec` or `single_owner` scope (e.g., `(const ACT_SPLIT_RIGHT u8 2)`, `(const ASCII_ESC u8 '\x1B')`), resolved symbolically in Bitwuzla and exported as `#define <SPEC>_<NAME>` in C11.
 - **`(protocol ...)` + `(single_owner ...)` coexistence**: A single `host_spec` may declare both lock-free atomic `(protocol ...)` state machines and zero-atomic `(single_owner ...)` fast-path tables (including `(kernel_bridge ...)` bindings).
 - **Stateless pure-procedure `host_spec` modules**: Pure byte-slice / wire-codec libraries that do not own table columns may omit `(table ...)` and `(target ...)` (or write `(target none)`). Generated C11 `static inline` functions take no dummy table pointer (`#define <SPEC>_STATELESS 1`), and `sched.ermn` may either omit `(layout ...)` (keeping only `(proc_schedule ...)` loop directives) or be omitted entirely on `erminea emit-host-c <spec.ermn> <out.h>`.
@@ -150,6 +155,7 @@ Procedures inside `(single_owner ...)` compile to two `static inline` C11 functi
   - `(cond ({ c1 } <stmts...>) ({ c2 } <stmts...>) [(else <stmts...>)])` (desugars to flat `if / else if / else` chains in C11)
   - `(match <expr> (<pat> <stmts...>)+ [(else <stmts...>)])` (integer/enum dispatch with duplicate-pattern rejection and `line:col` diagnostics)
   - `(for <iv> <start_expr> <end_expr> [(max_iters K)] [(invariant { ... })] <stmts...>)`
+  - `(break)` and `(continue)` inside `(for ...)` loops (verified across both unrolled `(max_iters K)` and inductive `(invariant { ... })` loops)
   - `(return <expr>)` or `(return)` in `void` procedures
   - Compositional DAG calls (callees verified once, instantiated via `requires`/`ensures` contracts at call sites):
     - `(call <callee> arg1 arg2 ...)` (for `void` procedures)
@@ -209,14 +215,15 @@ Erminea intentionally excludes **heap-allocated strings/collections**, **general
 Keep memory allocation in a 15-line C11 helper while proving all cursor arithmetic, escaping, and NUL-termination inside a stateless `.ermn` procedure:
 
 ```c
-/* Companion C11 wrapper using single-header `erminea_u32_slice_len` / `erminea_u32_mut_cap` + `<spec>_req_<proc>` (`#define MY_CODEC_STATELESS 1`) */
+/* Companion C11 wrapper using single-header `erminea_u8_slice` / `erminea_u32_slice_len` / `erminea_u32_mut_cap` + `<spec>_req_<proc>` (`#define MY_CODEC_STATELESS 1`) */
 static bool my_codec_format_growable(const void *raw, size_t raw_len, char **buf, size_t *cap) {
     uint32_t n32 = 0u, cap32 = 0u;
+    const uint8_t *raw_u8 = erminea_u8_slice(raw, raw_len);
     if (!erminea_u32_slice_len(raw, raw_len, &n32) ||
         !erminea_u32_mut_cap(*buf, *cap, &cap32) ||
-        !my_codec_req_encode_bounded((const uint8_t *)raw, n32, (const uint8_t *)(*buf), cap32)) return false;
+        !my_codec_req_encode_bounded(raw_u8, n32, (const uint8_t *)(*buf), cap32)) return false;
     uint32_t out_len = 0u, needed = 0u;
-    uint8_t status = my_codec_proc_encode_bounded((const uint8_t *)raw, n32, (uint8_t *)(*buf), cap32, &out_len, &needed);
+    uint8_t status = my_codec_proc_encode_bounded(raw_u8, n32, (uint8_t *)(*buf), cap32, &out_len, &needed);
     if (status == MY_CODEC_STATUS_NEED_GROW) {
         char *grown = (char *)realloc(*buf, (size_t)needed);
         if (!grown) return false;

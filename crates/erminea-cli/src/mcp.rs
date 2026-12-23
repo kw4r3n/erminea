@@ -4,11 +4,11 @@
 //! JSON-RPC 2.0, auto-detected per incoming message. Uses only `erminea_spec::json`.
 
 use crate::{
-    doctor_report_json, host_proof_report_to_json, load_and_prove_host_for_emit, probe_spec_path,
-    write_lockfile,
+    check_paths_report, doctor_report_json, fmt_files_report, host_proof_report_to_json,
+    load_and_prove_host_for_emit, probe_spec_path, write_lockfile,
 };
 use erminea_ir::host_proto_c;
-use erminea_judge::host_autotune::autotune_host_synthetic;
+use erminea_judge::host_autotune::{autotune_host_with_options, HostAutotuneOptions};
 use erminea_judge::{prove_host_protocol_smt, prove_spec_actions_smt_with_lock};
 use erminea_spec::host_proto::{
     load_host_schedule_from_path, load_host_spec_from_path, validate_host_spec_and_schedule,
@@ -342,13 +342,26 @@ fn tool_definitions() -> Vec<JsonValue> {
         }),
         json_val!({
             "name": "erminea_autotune_host",
-            "description": "Synthesize and synthetically benchmark candidate host layouts (and loop schedules), optionally writing the winner.",
+            "description": "Synthesize and benchmark candidate host layouts and loop schedules (synthetic C11 or live app via header_out + bench_cmd + metric).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "spec_path": { "type": "string" },
                     "trials": { "type": "integer" },
+                    "no_loop_tune": { "type": "boolean" },
                     "out_path": { "type": "string" },
+                    "header_out": { "type": "string" },
+                    "build_cmd": { "type": "string" },
+                    "bench_cmd": { "type": "string" },
+                    "metric": {
+                        "oneOf": [
+                            json_val!({ "type": "string" }),
+                            json_val!({
+                                "type": "array",
+                                "items": { "type": "string" },
+                            }),
+                        ],
+                    },
                 },
                 "required": ["spec_path"],
             },
@@ -362,6 +375,37 @@ fn tool_definitions() -> Vec<JsonValue> {
                     "path": { "type": "string" },
                 },
                 "required": ["path"],
+            },
+        }),
+        json_val!({
+            "name": "erminea_fmt",
+            "description": "Losslessly format .ermn/.sexp files (or check formatting when `check` is true) with canonical AST equivalence verification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                    },
+                    "check": { "type": "boolean" },
+                },
+                "required": ["paths"],
+            },
+        }),
+        json_val!({
+            "name": "erminea_check",
+            "description": "Batch-discover and verify `*.spec.ermn`/`*.spec.sexp` files in parallel (Bitwuzla proofs + companion schedule check + optional probe & fmt_check).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                    },
+                    "no_probe": { "type": "boolean" },
+                    "fmt_check": { "type": "boolean" },
+                    "forbid_assumed": { "type": "boolean" },
+                },
             },
         }),
     ]
@@ -420,6 +464,8 @@ fn call_tool(name: &str, args: &JsonValue) -> (JsonValue, bool) {
         "erminea_emit_host_c" => tool_emit_host_c(args),
         "erminea_autotune_host" => tool_autotune_host(args),
         "erminea_canon_sexp" => tool_canon_sexp(args),
+        "erminea_fmt" => tool_fmt(args),
+        "erminea_check" => tool_check(args),
         other => err_payload(format!("unknown tool `{other}`")),
     }
 }
@@ -461,24 +507,13 @@ fn tool_prove_actions(args: &JsonValue) -> (JsonValue, bool) {
         Ok(s) => s,
         Err(e) => return err_payload(e),
     };
-    let forbid_assumed = match args.get("forbid_assumed") {
-        None | Some(JsonValue::Null) => false,
-        Some(JsonValue::Bool(b)) => *b,
-        Some(_) => return err_payload("`forbid_assumed` must be a boolean".to_string()),
+    let forbid_assumed = match optional_bool(args, "forbid_assumed", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
     };
-    let lock_assumed: Option<Vec<String>> = match args.get("lock_assumed") {
-        None | Some(JsonValue::Null) => None,
-        Some(JsonValue::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let Some(s) = item.as_str() else {
-                    return err_payload("`lock_assumed` entries must be strings".to_string());
-                };
-                out.push(s.to_string());
-            }
-            Some(out)
-        }
-        Some(_) => return err_payload("`lock_assumed` must be an array of strings".to_string()),
+    let lock_assumed = match optional_str_array(args, "lock_assumed") {
+        Ok(v) => v,
+        Err(e) => return err_payload(e),
     };
     if forbid_assumed && lock_assumed.is_some() {
         return err_payload("cannot combine `forbid_assumed` and `lock_assumed`".to_string());
@@ -554,6 +589,31 @@ fn tool_emit_host_c(args: &JsonValue) -> (JsonValue, bool) {
     )
 }
 
+fn optional_bool(args: &JsonValue, key: &str, default: bool) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(JsonValue::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("`{key}` must be a boolean")),
+    }
+}
+
+fn optional_str_array(args: &JsonValue, key: &str) -> Result<Option<Vec<String>>, String> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(format!("`{key}` entries must be strings"));
+                };
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(format!("`{key}` must be an array of strings")),
+    }
+}
+
 fn tool_autotune_host(args: &JsonValue) -> (JsonValue, bool) {
     let spec_path = match require_str(args, "spec_path") {
         Ok(s) => s,
@@ -563,9 +623,48 @@ fn tool_autotune_host(args: &JsonValue) -> (JsonValue, bool) {
         Ok(n) => n,
         Err(e) => return err_payload(e),
     };
+    let no_loop_tune = match optional_bool(args, "no_loop_tune", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
     let out_path = match optional_str(args, "out_path") {
         Ok(v) => v,
         Err(e) => return err_payload(e),
+    };
+    let header_out = match optional_str(args, "header_out") {
+        Ok(v) => v,
+        Err(e) => return err_payload(e),
+    };
+    let build_cmd = match optional_str(args, "build_cmd") {
+        Ok(v) => v,
+        Err(e) => return err_payload(e),
+    };
+    let bench_cmd = match optional_str(args, "bench_cmd") {
+        Ok(v) => v,
+        Err(e) => return err_payload(e),
+    };
+    let metric_keys: Vec<String> = match args.get("metric") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(JsonValue::Str(m)) => m
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        Some(JsonValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return err_payload("`metric` entries must be strings".to_string());
+                };
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            out
+        }
+        Some(_) => return err_payload("`metric` must be a string or array of strings".to_string()),
     };
 
     let spec = match load_host_spec_from_path(Path::new(spec_path)) {
@@ -583,44 +682,59 @@ fn tool_autotune_host(args: &JsonValue) -> (JsonValue, bool) {
         return (host_proof_report_to_json(&spec.name, None, &rep), true);
     }
 
-    let (winner, results) = match autotune_host_synthetic(&spec, trials) {
-        Ok(pair) => pair,
-        Err(e) => return err_payload(format!("autotune failed: {e}")),
+    let opts = HostAutotuneOptions {
+        trials,
+        loop_tune: !no_loop_tune,
+        out_sched_path: out_path,
+        header_out_path: header_out,
+        build_cmd,
+        bench_cmd,
+        metric_keys: &metric_keys,
     };
-
-    if let Some(p) = out_path {
-        if let Err(e) = write_lockfile(p, &winner.schedule.to_sexp_string()) {
-            return err_payload(e);
-        }
+    match autotune_host_with_options(&spec, &opts) {
+        Ok(payload) => (payload, false),
+        Err(e) => err_payload(format!("autotune failed: {e}")),
     }
+}
 
-    let ranked_json: Vec<JsonValue> = results
-        .iter()
-        .map(|r| {
-            json_val!({
-                "schedule": r.schedule.name,
-                "layout": crate::host_layout_label(&spec, &r.schedule),
-                "median_score": r.median_score,
-                "unit": r.unit,
-                "checksum": r.checksum,
-            })
-        })
-        .collect();
+fn tool_fmt(args: &JsonValue) -> (JsonValue, bool) {
+    let paths = match optional_str_array(args, "paths") {
+        Ok(Some(v)) if !v.is_empty() => v,
+        Ok(_) => return err_payload("`paths` requires at least one file path".to_string()),
+        Err(e) => return err_payload(e),
+    };
+    let check = match optional_bool(args, "check", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
+    let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    match fmt_files_report(&path_refs, check) {
+        Ok((all_ok, rep)) => (rep, !all_ok),
+        Err(e) => err_payload(e),
+    }
+}
 
-    (
-        json_val!({
-            "ok": true,
-            "spec": spec.name,
-            "trials": trials,
-            "winner": winner.schedule.name,
-            "winner_layout": crate::host_layout_label(&spec, &winner.schedule),
-            "winner_median_score": winner.median_score,
-            "winner_unit": winner.unit,
-            "out_path": out_path,
-            "candidates": ranked_json,
-        }),
-        false,
-    )
+fn tool_check(args: &JsonValue) -> (JsonValue, bool) {
+    let paths = match optional_str_array(args, "paths") {
+        Ok(opt) => opt.unwrap_or_default(),
+        Err(e) => return err_payload(e),
+    };
+    let no_probe = match optional_bool(args, "no_probe", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
+    let fmt_check = match optional_bool(args, "fmt_check", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
+    let forbid_assumed = match optional_bool(args, "forbid_assumed", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
+    match check_paths_report(&paths, !no_probe, fmt_check, forbid_assumed) {
+        Ok((ok, rep)) => (rep, !ok),
+        Err(e) => err_payload(e),
+    }
 }
 
 fn tool_canon_sexp(args: &JsonValue) -> (JsonValue, bool) {

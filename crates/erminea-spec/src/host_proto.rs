@@ -115,6 +115,19 @@ pub struct HostFieldDef {
     pub class: String,
     pub fk_target: Option<String>,
     pub domain: Option<ColDomain>,
+    pub int_range: Option<(i128, i128)>,
+    pub f32_range_bits: Option<(u32, u32)>,
+}
+
+impl HostFieldDef {
+    pub fn f32_range(&self) -> Option<(f32, f32)> {
+        self.f32_range_bits
+            .map(|(lo, hi)| (f32::from_bits(lo), f32::from_bits(hi)))
+    }
+
+    pub fn has_range(&self) -> bool {
+        self.int_range.is_some() || self.f32_range_bits.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -632,6 +645,15 @@ fn load_host_spec_from_root(
         }
     }
 
+    for (origin, _, form) in &spliced {
+        let wrap = |err: String| wrap_origin(origin, root_label, err);
+        let list = form.as_list().map_err(wrap)?;
+        if list.first().and_then(|n| n.as_atom().ok()) == Some("const") {
+            let cdef = parse_host_const(list, None, &consts).map_err(wrap)?;
+            consts.push(cdef);
+        }
+    }
+
     let mut tables: Vec<HostTableDef> = Vec::new();
     let mut foreign_tables = Vec::new();
     let mut contexts = Vec::new();
@@ -645,13 +667,9 @@ fn load_host_spec_from_root(
         let head_node = list.first().ok_or_else(|| wrap(form.err("empty form")))?;
         let head = head_node.as_atom().map_err(wrap)?;
         match head {
-            "enum" | "bitflags" => {}
-            "table" => tables.push(parse_host_table(list, &domains).map_err(wrap)?),
+            "enum" | "bitflags" | "const" => {}
+            "table" => tables.push(parse_host_table(list, &domains, &consts).map_err(wrap)?),
             "foreign_table" => foreign_tables.push(parse_foreign_table(list).map_err(wrap)?),
-            "const" => {
-                let cdef = parse_host_const(list, tables.first(), &consts).map_err(wrap)?;
-                consts.push(cdef);
-            }
             "context" => contexts.push(parse_host_context(list).map_err(wrap)?),
             "protocol" => {
                 if protocol.is_some() {
@@ -929,7 +947,44 @@ pub fn load_host_schedule_from_path(path: &Path) -> Result<HostScheduleDef, Stri
     load_host_schedule_from_root(&root, &label, canon.parent(), &mut stack)
 }
 
-fn parse_host_table(list: &[Sexp], domains: &[ColDomain]) -> Result<HostTableDef, String> {
+fn eval_host_f32_bound(s: &Sexp, consts: &[HostConstDef], ctx: &str) -> Result<f32, String> {
+    let fv = if let Ok(atom) = s.as_atom() {
+        if let Some(c) = consts.iter().find(|c| c.name == atom) {
+            match c.val {
+                HostConstVal::Float(f) => f,
+                HostConstVal::Int(i) => {
+                    let f = i as f32;
+                    if (f as i128) != i {
+                        return Err(s.err(format!(
+                            "integer const `{atom}` ({i}) is not exactly representable as `f32` in {ctx}"
+                        )));
+                    }
+                    f
+                }
+            }
+        } else {
+            atom.parse::<f32>()
+                .map_err(|e| s.err(format!("invalid `f32` bound `{atom}` in {ctx}: {e}")))?
+        }
+    } else {
+        let l = s.as_list()?;
+        if l.len() == 2 && l[0].as_atom()? == "neg" {
+            -eval_host_f32_bound(&l[1], consts, ctx)?
+        } else {
+            return Err(s.err(format!("unsupported `f32` range bound in {ctx}")));
+        }
+    };
+    if !fv.is_finite() {
+        return Err(s.err(format!("non-finite `f32` range bound in {ctx}")));
+    }
+    Ok(fv)
+}
+
+fn parse_host_table(
+    list: &[Sexp],
+    domains: &[ColDomain],
+    consts: &[HostConstDef],
+) -> Result<HostTableDef, String> {
     if list.len() < 4 {
         return Err(list[0].err("invalid `(table ...)`"));
     }
@@ -985,6 +1040,8 @@ fn parse_host_table(list: &[Sexp], domains: &[ColDomain]) -> Result<HostTableDef
         let mut class: Option<String> = None;
         let mut fk_target = None;
         let mut domain: Option<ColDomain> = None;
+        let mut int_range: Option<(i128, i128)> = None;
+        let mut f32_range_bits: Option<(u32, u32)> = None;
         for attr in &fl[3..] {
             let al = attr.as_list()?;
             let atag = al.first().ok_or_else(|| attr.err("empty attr"))?.as_atom()?;
@@ -1076,7 +1133,67 @@ fn parse_host_table(list: &[Sexp], domains: &[ColDomain]) -> Result<HostTableDef
                     }
                     domain = Some(found.clone());
                 }
+                "range" => {
+                    if al.len() != 3 {
+                        return Err(attr.err(format!(
+                            "`(range <lo> <hi>)` expects 2 bounds on field `{fname}`"
+                        )));
+                    }
+                    if int_range.is_some() || f32_range_bits.is_some() {
+                        return Err(attr.err(format!(
+                            "duplicate `(range ...)` attribute on field `{fname}`"
+                        )));
+                    }
+                    let HostFieldTy::Scalar(scalar_ty) = ty else {
+                        return Err(attr.err(format!(
+                            "`(range ...)` on field `{fname}` requires a scalar field"
+                        )));
+                    };
+                    if scalar_ty == HostScalarTy::F32 {
+                        let lo = eval_host_f32_bound(&al[1], consts, &format!("field `{fname}`"))?;
+                        let hi = eval_host_f32_bound(&al[2], consts, &format!("field `{fname}`"))?;
+                        if lo > hi {
+                            return Err(attr.err(format!(
+                                "invalid float range [{lo}, {hi}] on field `{fname}` (lo > hi)"
+                            )));
+                        }
+                        if !(lo <= 0.0 && 0.0 <= hi) {
+                            return Err(attr.err(format!(
+                                "host field `{fname}` `(range {lo} {hi})` must include `0.0` (`lo <= 0.0 <= hi`) for zero-initialized table safety"
+                            )));
+                        }
+                        f32_range_bits = Some((lo.to_bits(), hi.to_bits()));
+                    } else {
+                        let lo = crate::host_proc::eval_const_int_sexp(&al[1], consts, &fname)
+                            .map_err(|e| attr.err(e))?;
+                        let hi = crate::host_proc::eval_const_int_sexp(&al[2], consts, &fname)
+                            .map_err(|e| attr.err(e))?;
+                        crate::host_proc::check_const_int_range(lo, scalar_ty, &fname)
+                            .map_err(|e| attr.err(e))?;
+                        crate::host_proc::check_const_int_range(hi, scalar_ty, &fname)
+                            .map_err(|e| attr.err(e))?;
+                        if lo > hi {
+                            return Err(attr.err(format!(
+                                "invalid integer range [{lo}, {hi}] on field `{fname}` (lo > hi)"
+                            )));
+                        }
+                        if !(lo <= 0 && 0 <= hi) {
+                            return Err(attr.err(format!(
+                                "host field `{fname}` `(range {lo} {hi})` must include `0` (`lo <= 0 <= hi`) for zero-initialized table safety"
+                            )));
+                        }
+                        int_range = Some((lo, hi));
+                    }
+                }
                 other => return Err(attr.err(format!("unknown field attribute `{other}`"))),
+            }
+        }
+        if let (Some((lo, hi)), Some(ref dom)) = (int_range, &domain) {
+            let (dlo, dhi) = dom.int_bounds();
+            if lo < dlo as i128 || hi > dhi as i128 {
+                return Err(fl[0].err(format!(
+                    "field `{fname}` `(range {lo} {hi})` conflicts with domain bounds [{dlo}, {dhi}]"
+                )));
             }
         }
         fields.push(HostFieldDef {
@@ -1086,6 +1203,8 @@ fn parse_host_table(list: &[Sexp], domains: &[ColDomain]) -> Result<HostTableDef
             class: class.unwrap_or_else(|| "hot".to_string()),
             fk_target,
             domain,
+            int_range,
+            f32_range_bits,
         });
     }
 
@@ -1767,6 +1886,17 @@ pub fn validate_host_spec_and_schedule(
                         f.name
                     ));
                 }
+                if let Some((lo, hi)) = f.int_range {
+                    let ft_cap = spec.find_foreign_table(ft_nm).unwrap().cap as i128;
+                    if lo < 0 || hi >= ft_cap {
+                        return Err(format!(
+                            "field `{}` on table `{}` `(range {lo} {hi})` exceeds `(fk {ft_nm})` capacity 0..{}",
+                            f.name,
+                            tbl.name,
+                            ft_cap.saturating_sub(1)
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1983,6 +2113,16 @@ pub fn validate_host_spec_and_schedule(
         for r in step.reads.iter().chain(step.writes.iter()) {
             if proto_tbl.find_field(r).is_none() {
                 return Err(format!("step `{}` references unknown field `{r}`", step.name));
+            }
+        }
+        for w in &step.writes {
+            if let Some(fd) = proto_tbl.find_field(w) {
+                if fd.has_range() {
+                    return Err(format!(
+                        "protocol step `{}` cannot write `(range ...)` field `{w}` on table `{}` (raw pointer view cannot enforce range)",
+                        step.name, proto_tbl.name
+                    ));
+                }
             }
         }
 

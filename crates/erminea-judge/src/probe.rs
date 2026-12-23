@@ -85,7 +85,10 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
     let mut advisory_count = 0usize;
 
     if let Some(so) = &spec.single_owner {
-        for proc_def in &so.procs {
+        let per_proc = crate::par_map_ordered(&so.procs, |proc_def| -> Result<(Vec<ProbeItemReport>, usize, usize), String> {
+            let mut local_items = Vec::new();
+            let mut local_vac = 0usize;
+            let mut local_adv = 0usize;
             let pvc = build_proc_probe_vc(spec, proc_def);
             let proc_name = format!("proc::{}", proc_def.name);
 
@@ -107,41 +110,41 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
                     detail: "requires precondition is unsatisfiable (contradictory)".to_string(),
                 },
             )? {
-                Ok(item) => items.push(item),
+                Ok(item) => local_items.push(item),
                 Err(item) => {
-                    vacuous_count += 1;
-                    items.push(item);
-                    continue;
+                    local_vac += 1;
+                    local_items.push(item);
+                    return Ok((local_items, local_vac, local_adv));
                 }
             }
 
             if let Some(det_q) = &pvc.ens_det_query {
                 match run_smtlib2_query(det_q) {
                     SmtProofOutcome::UnsatProved { .. } => {
-                        items.push(ProbeItemReport {
+                        local_items.push(ProbeItemReport {
                             name: proc_name.clone(),
                             kind: "proc_postcondition".to_string(),
                             status: "deterministic".to_string(),
                             witness: None,
-                            detail: "ensures uniquely determines scalar result under requires".to_string(),
+                            detail: "ensures uniquely determines procedure output(s) under requires".to_string(),
                         });
                     }
                     SmtProofOutcome::SatCounterexample { model, .. } => {
-                        advisory_count += 1;
-                        items.push(ProbeItemReport {
+                        local_adv += 1;
+                        local_items.push(ProbeItemReport {
                             name: proc_name.clone(),
                             kind: "proc_postcondition".to_string(),
                             status: "under_constrained".to_string(),
                             witness: witness_opt(&model),
-                            detail: "two distinct return values both satisfy requires && ensures".to_string(),
+                            detail: "two distinct output tuples both satisfy requires && ensures".to_string(),
                         });
                     }
                     SmtProofOutcome::SolverUnavailable => {
                         return Err("SMT solver (bitwuzla/z3) unavailable".to_string());
                     }
                     SmtProofOutcome::SolverError { solver, detail } => {
-                        advisory_count += 1;
-                        items.push(ProbeItemReport {
+                        local_adv += 1;
+                        local_items.push(ProbeItemReport {
                             name: proc_name.clone(),
                             kind: "proc_postcondition".to_string(),
                             status: "probe_error".to_string(),
@@ -153,24 +156,27 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
             } else {
                 let detail = match pvc.ens_status_hint {
                     "missing_ensures" => {
-                        advisory_count += 1;
+                        local_adv += 1;
                         "proc has no (ensures ...) postcondition".to_string()
                     }
                     "skipped_side_effecting" => {
-                        "determinism check skipped for mutating / out-param proc".to_string()
+                        "determinism check skipped for table/slice-mutating proc".to_string()
                     }
                     "skipped_no_result_ref" => {
                         "determinism check skipped because ensures does not reference result".to_string()
+                    }
+                    "skipped_no_output_ref" => {
+                        "determinism check skipped because ensures does not reference result or (out ...) parameters".to_string()
                     }
                     "skipped_calls_helper" => {
                         "determinism check skipped because ensures invokes a helper proc".to_string()
                     }
                     "skipped_void_proc" => {
-                        "determinism check skipped for void-returning proc".to_string()
+                        "determinism check skipped for void-returning proc with no (out ...) parameters".to_string()
                     }
                     other => other.to_string(),
                 };
-                items.push(ProbeItemReport {
+                local_items.push(ProbeItemReport {
                     name: proc_name.clone(),
                     kind: "proc_postcondition".to_string(),
                     status: pvc.ens_status_hint.to_string(),
@@ -187,8 +193,8 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
                 match check_smtlib2_satisfiable(rq) {
                     SmtProofOutcome::UnsatProved { .. } => {
                         dead_returns += 1;
-                        advisory_count += 1;
-                        items.push(ProbeItemReport {
+                        local_adv += 1;
+                        local_items.push(ProbeItemReport {
                             name: format!("{proc_name}::{rlabel}"),
                             kind: "proc_return_path".to_string(),
                             status: "unreachable_return".to_string(),
@@ -201,8 +207,8 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
                     }
                     SmtProofOutcome::SolverError { solver, detail } => {
                         error_returns += 1;
-                        advisory_count += 1;
-                        items.push(ProbeItemReport {
+                        local_adv += 1;
+                        local_items.push(ProbeItemReport {
                             name: format!("{proc_name}::{rlabel}"),
                             kind: "proc_return_path".to_string(),
                             status: "probe_error".to_string(),
@@ -214,7 +220,7 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
                 }
             }
             if total_returns > 0 && dead_returns == 0 && error_returns == 0 {
-                items.push(ProbeItemReport {
+                local_items.push(ProbeItemReport {
                     name: proc_name,
                     kind: "proc_return_path".to_string(),
                     status: "all_reachable".to_string(),
@@ -222,6 +228,13 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
                     detail: format!("all {total_returns} return path(s) are reachable under requires"),
                 });
             }
+            Ok((local_items, local_vac, local_adv))
+        });
+        for res in per_proc {
+            let (p_items, p_vac, p_adv) = res?;
+            items.extend(p_items);
+            vacuous_count += p_vac;
+            advisory_count += p_adv;
         }
     }
 

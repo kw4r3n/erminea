@@ -1089,8 +1089,10 @@ pub fn prove_spec_actions_smt_with_lock(
         }
     }
 
-    for act in &spec.discrete_actions {
-        let res = prove_single_action(spec, act, locked_assumed);
+    let act_results = crate::par_map_ordered(&spec.discrete_actions, |act| {
+        prove_single_action(spec, act, locked_assumed)
+    });
+    for res in act_results {
         if !res.passed {
             all_proved = false;
         }

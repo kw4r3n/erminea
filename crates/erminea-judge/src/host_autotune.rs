@@ -17,8 +17,8 @@ use erminea_spec::ast::ColDomain;
 use erminea_spec::host_proc::{ProcParamTy, ProcRetTy};
 use erminea_spec::host_proto::{
     load_host_spec_from_path, synthesize_candidate_host_schedules,
-    synthesize_proc_loop_schedule_variants, validate_host_spec_and_schedule, HostFieldTy,
-    HostScalarTy, HostScheduleDef, HostSingleOwnerDef, HostSpecModule,
+    synthesize_proc_loop_schedule_variants, validate_host_spec_and_schedule, HostFieldDef,
+    HostFieldTy, HostScalarTy, HostScheduleDef, HostSingleOwnerDef, HostSpecModule,
 };
 use erminea_spec::json::{to_json_pretty, JsonValue};
 use erminea_spec::json_val;
@@ -79,6 +79,271 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn write_file_with_parent(path_str: &str, content: &str, what: &str) -> Result<(), String> {
+    if let Some(parent) = Path::new(path_str).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating dir `{parent:?}`: {e}"))?;
+        }
+    }
+    fs::write(path_str, content).map_err(|e| format!("failed {what} `{path_str}`: {e}"))
+}
+
+fn host_layout_label<'a>(spec: &HostSpecModule, sched: &'a HostScheduleDef) -> &'a str {
+    if spec.protocol.is_none()
+        && spec
+            .single_owner
+            .as_ref()
+            .is_some_and(|so| !so.has_target_table())
+    {
+        "stateless"
+    } else {
+        sched.mode.label()
+    }
+}
+
+struct HostAutotuneOutcome {
+    tuned_table: String,
+    trials: usize,
+    aos_baseline: f64,
+    stage1_ranked: Vec<HostCandidateMeasurement>,
+    stage2_pool: Vec<HostCandidateMeasurement>,
+    winner: HostCandidateMeasurement,
+    all_results: Vec<HostCandidateMeasurement>,
+    win_speedup: f64,
+}
+
+fn validate_autotune_options(opts: &HostAutotuneOptions<'_>) -> Result<(), String> {
+    if !(1..=31).contains(&opts.trials) {
+        return Err(format!("`trials` ({}) must be in [1, 31]", opts.trials));
+    }
+    if let Some(out_p) = opts.out_sched_path {
+        reject_spec_overwrite(out_p)?;
+    }
+    if let Some(hdr_p) = opts.header_out_path {
+        reject_source_overwrite(hdr_p)?;
+    }
+    if opts.bench_cmd.is_some() && (opts.header_out_path.is_none() || opts.metric_keys.is_empty()) {
+        return Err("`--bench-cmd` requires both `--header-out` and `--metric`".to_string());
+    }
+    if opts.build_cmd.is_some() && opts.bench_cmd.is_none() {
+        return Err("`--build-cmd` requires `--bench-cmd`, `--header-out`, and `--metric`".to_string());
+    }
+    if !opts.metric_keys.is_empty() && opts.bench_cmd.is_none() {
+        return Err("`--metric` requires `--bench-cmd` and `--header-out`".to_string());
+    }
+    Ok(())
+}
+
+fn check_autotune_checksums(
+    ref_chk: Option<u64>,
+    ref_name: &str,
+    cands: &[HostCandidateMeasurement],
+    stage: &str,
+) -> Result<(), String> {
+    if let Some(expected_chk) = ref_chk {
+        for r in cands {
+            if let Some(c) = r.checksum {
+                if c != expected_chk {
+                    return Err(format!(
+                        "{stage}checksum mismatch between `{ref_name}` (0x{expected_chk:x}) and `{}` (0x{c:x})",
+                        r.schedule.name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn execute_host_autotune(
+    spec: &HostSpecModule,
+    opts: &HostAutotuneOptions<'_>,
+) -> Result<HostAutotuneOutcome, String> {
+    validate_autotune_options(opts)?;
+    let candidates = synthesize_candidate_host_schedules(spec);
+    if candidates.is_empty() {
+        return Err(format!(
+            "no valid candidate schedules synthesized for `{}`",
+            spec.name
+        ));
+    }
+    let tuned_table = candidates
+        .first()
+        .map(|c| c.table_name.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(spec.table.name.as_str())
+        .to_string();
+    let trials = opts.trials;
+    let run_stage = |cands: &[HostScheduleDef]| -> Result<Vec<HostCandidateMeasurement>, String> {
+        if let (Some(hdr_out), Some(cmd)) = (opts.header_out_path, opts.bench_cmd) {
+            benchmark_candidates_external(
+                spec,
+                cands,
+                hdr_out,
+                opts.build_cmd,
+                cmd,
+                opts.metric_keys,
+                trials,
+            )
+        } else {
+            benchmark_candidates_synthetic(spec, cands, trials)
+        }
+    };
+
+    let results = run_stage(&candidates)?;
+    let ref_chk = results.first().and_then(|r| r.checksum);
+    check_autotune_checksums(ref_chk, &results[0].schedule.name, &results, "")?;
+    let aos_baseline = results
+        .iter()
+        .find(|r| r.schedule.mode.label() == "aos")
+        .map(|r| r.median_score)
+        .unwrap_or_else(|| results[0].median_score);
+
+    let mut stage1_ranked = results;
+    stage1_ranked.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
+    let stage1_winner = stage1_ranked[0].clone();
+    let mut winner = stage1_winner.clone();
+    let mut all_results = stage1_ranked.clone();
+    let mut stage2_pool = Vec::new();
+
+    if opts.loop_tune {
+        let loop_variants = synthesize_proc_loop_schedule_variants(spec, &stage1_winner.schedule);
+        if !loop_variants.is_empty() {
+            let s2_results = run_stage(&loop_variants)?;
+            check_autotune_checksums(ref_chk, &stage1_winner.schedule.name, &s2_results, "stage-2 ")?;
+            all_results.extend(s2_results.iter().cloned());
+            stage2_pool.reserve(1 + s2_results.len());
+            stage2_pool.push(stage1_winner);
+            stage2_pool.extend(s2_results);
+            stage2_pool.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
+            winner = stage2_pool[0].clone();
+        }
+    }
+
+    if let Some(out_p) = opts.out_sched_path {
+        write_file_with_parent(out_p, &winner.schedule.to_sexp_string(), "writing")?;
+    }
+    if let Some(hdr_p) = opts.header_out_path {
+        let win_hdr = emit_host_protocol_c11_header(spec, &winner.schedule);
+        write_file_with_parent(hdr_p, &win_hdr, "emitting header")?;
+        if let Some(bcmd) = opts.build_cmd {
+            let bout = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(bcmd)
+                .output()
+                .map_err(|e| format!("failed spawning final `--build-cmd`: {e}"))?;
+            if !bout.status.success() {
+                return Err(format!(
+                    "final `--build-cmd` failed for winning schedule `{}`:\n{}",
+                    winner.schedule.name,
+                    String::from_utf8_lossy(&bout.stderr)
+                ));
+            }
+        }
+    }
+
+    let win_speedup = if winner.median_score > 0.0 {
+        aos_baseline / winner.median_score
+    } else {
+        1.0
+    };
+    Ok(HostAutotuneOutcome {
+        tuned_table,
+        trials,
+        aos_baseline,
+        stage1_ranked,
+        stage2_pool,
+        winner,
+        all_results,
+        win_speedup,
+    })
+}
+
+fn autotune_outcome_to_json(
+    spec: &HostSpecModule,
+    opts: &HostAutotuneOptions<'_>,
+    outcome: &HostAutotuneOutcome,
+) -> JsonValue {
+    let format_stage = |ranked: &[HostCandidateMeasurement], is_stage2: bool| -> Vec<JsonValue> {
+        ranked
+            .iter()
+            .enumerate()
+            .map(|(rank, r)| {
+                let speedup = if r.median_score > 0.0 {
+                    outcome.aos_baseline / r.median_score
+                } else {
+                    1.0
+                };
+                if is_stage2 {
+                    json_val!({
+                        "rank": (rank + 1),
+                        "name": r.schedule.name.as_str(),
+                        "procs": r.schedule.proc_summary_desc(),
+                        "median_score": r.median_score,
+                        "iqr_score": r.iqr_score,
+                        "unit": r.unit.as_str(),
+                        "speedup_vs_aos": speedup,
+                    })
+                } else {
+                    json_val!({
+                        "rank": (rank + 1),
+                        "name": r.schedule.name.as_str(),
+                        "layout": host_layout_label(spec, &r.schedule),
+                        "mode": r.schedule.mode.summary_desc(),
+                        "median_score": r.median_score,
+                        "iqr_score": r.iqr_score,
+                        "unit": r.unit.as_str(),
+                        "speedup_vs_aos": speedup,
+                    })
+                }
+            })
+            .collect()
+    };
+    let stage1_json = format_stage(&outcome.stage1_ranked, false);
+    let stage2_json = format_stage(&outcome.stage2_pool, true);
+    let candidates_json: Vec<JsonValue> = outcome
+        .all_results
+        .iter()
+        .map(|r| {
+            json_val!({
+                "schedule": r.schedule.name.as_str(),
+                "layout": host_layout_label(spec, &r.schedule),
+                "procs": r.schedule.proc_summary_desc(),
+                "median_score": r.median_score,
+                "iqr_score": r.iqr_score,
+                "unit": r.unit.as_str(),
+                "checksum": r.checksum,
+            })
+        })
+        .collect();
+    let winner_layout = host_layout_label(spec, &outcome.winner.schedule);
+    json_val!({
+        "ok": true,
+        "spec": spec.name.as_str(),
+        "table": outcome.tuned_table.as_str(),
+        "trials": outcome.trials,
+        "aos_baseline_score": outcome.aos_baseline,
+        "stage1_candidates": stage1_json,
+        "stage2_candidates": stage2_json,
+        "winner": outcome.winner.schedule.name.as_str(),
+        "winner_schedule": outcome.winner.schedule.name.as_str(),
+        "winner_layout": winner_layout,
+        "winner_mode": outcome.winner.schedule.mode.summary_desc(),
+        "winner_score": outcome.winner.median_score,
+        "winner_median_score": outcome.winner.median_score,
+        "winner_iqr_score": outcome.winner.iqr_score,
+        "unit": outcome.winner.unit.as_str(),
+        "winner_unit": outcome.winner.unit.as_str(),
+        "speedup_vs_aos": outcome.win_speedup,
+        "out_path": opts.out_sched_path,
+        "saved_schedule_path": opts.out_sched_path,
+        "header_out": opts.header_out_path,
+        "emitted_header_path": opts.header_out_path,
+        "candidates": candidates_json,
+    })
 }
 
 pub fn run_autotune_host_cmd(args: &[String]) -> i32 {
@@ -197,23 +462,17 @@ pub fn run_autotune_host_cmd(args: &[String]) -> i32 {
         return 1;
     };
 
-    if let Some(out_p) = out_sched_path {
-        if let Err(e) = reject_spec_overwrite(out_p) {
-            emit_autotune_host_error(json_mode, &e);
-            return 1;
-        }
-    }
-    if let Some(hdr_p) = header_out_path {
-        if let Err(e) = reject_source_overwrite(hdr_p) {
-            emit_autotune_host_error(json_mode, &e);
-            return 1;
-        }
-    }
-    if bench_cmd.is_some() && (header_out_path.is_none() || metric_keys.is_empty()) {
-        emit_autotune_host_error(
-            json_mode,
-            "`--bench-cmd` requires both `--header-out <out.h>` and `--metric <key>`",
-        );
+    let opts = HostAutotuneOptions {
+        trials,
+        loop_tune,
+        out_sched_path,
+        header_out_path,
+        build_cmd,
+        bench_cmd,
+        metric_keys: &metric_keys,
+    };
+    if let Err(e) = validate_autotune_options(&opts) {
+        emit_autotune_host_error(json_mode, &e);
         return 1;
     }
 
@@ -250,241 +509,70 @@ pub fn run_autotune_host_cmd(args: &[String]) -> i32 {
         return 1;
     }
 
-    let candidates = synthesize_candidate_host_schedules(&spec);
-    if candidates.is_empty() {
-        emit_autotune_host_error(
-            json_mode,
-            &format!(
-                "no valid candidate schedules synthesized for `{}`",
-                spec.name
-            ),
-        );
-        return 1;
-    }
-
-    let tuned_table = candidates
-        .first()
-        .map(|c| c.table_name.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(spec.table.name.as_str());
-    if !json_mode {
-        println!(
-            "[AUTOTUNE-HOST STAGE 1] spec=`{}` table=`{}` | Bitwuzla proved ({:.2} ms) | {} candidate layouts x {} trials",
-            spec.name,
-            tuned_table,
-            rep.total_solver_ms,
-            candidates.len(),
-            trials
-        );
-    }
-
-    let run_stage = |cands: &[HostScheduleDef]| -> Result<Vec<HostCandidateMeasurement>, String> {
-        if let (Some(hdr_out), Some(cmd)) = (header_out_path, bench_cmd) {
-            benchmark_candidates_external(&spec, cands, hdr_out, build_cmd, cmd, &metric_keys, trials)
-        } else {
-            benchmark_candidates_synthetic(&spec, cands, trials)
-        }
-    };
-    let check_checksum = |ref_chk: Option<u64>, ref_name: &str, cands: &[HostCandidateMeasurement], stage: &str| -> Result<(), String> {
-        if let Some(expected_chk) = ref_chk {
-            for r in cands {
-                if let Some(c) = r.checksum {
-                    if c != expected_chk {
-                        return Err(format!(
-                            "[ABORT] {stage}checksum mismatch between `{ref_name}` (0x{expected_chk:x}) and `{}` (0x{c:x})",
-                            r.schedule.name
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
-    };
-    let report_stage = |ranked: &[HostCandidateMeasurement], aos_base: f64, is_stage2: bool, winner_badge: &str| -> Vec<JsonValue> {
-        let mut out = Vec::with_capacity(ranked.len());
-        for (rank, r) in ranked.iter().enumerate() {
-            let speedup = if r.median_score > 0.0 { aos_base / r.median_score } else { 1.0 };
-            let badge = if rank == 0 { winner_badge } else { "      " };
-            let desc = if is_stage2 { r.schedule.proc_summary_desc() } else { r.schedule.mode.summary_desc() };
-            if !json_mode {
-                println!(
-                    "  [{badge}] #{:<2} {:<36} {:>9.2} ±{:<6.2} {:<4} ({:>5.2}x vs aos) | {desc}",
-                    rank + 1, r.schedule.name, r.median_score, r.iqr_score, r.unit, speedup
-                );
-            }
-            if is_stage2 {
-                out.push(json_val!({
-                    "rank": (rank + 1),
-                    "name": r.schedule.name.as_str(),
-                    "procs": desc,
-                    "median_score": r.median_score,
-                    "iqr_score": r.iqr_score,
-                    "unit": r.unit.as_str(),
-                    "speedup_vs_aos": speedup,
-                }));
-            } else {
-                out.push(json_val!({
-                    "rank": (rank + 1),
-                    "name": r.schedule.name.as_str(),
-                    "mode": desc,
-                    "median_score": r.median_score,
-                    "iqr_score": r.iqr_score,
-                    "unit": r.unit.as_str(),
-                    "speedup_vs_aos": speedup,
-                }));
-            }
-        }
-        out
-    };
-
-    let results = match run_stage(&candidates) {
-        Ok(r) => r,
+    let outcome = match execute_host_autotune(&spec, &opts) {
+        Ok(o) => o,
         Err(e) => {
             emit_autotune_host_error(json_mode, &format!("[AUTOTUNE-HOST ERROR] {e}"));
             return 1;
         }
     };
-    let ref_chk = results.first().and_then(|r| r.checksum);
-    if let Err(e) = check_checksum(ref_chk, &results[0].schedule.name, &results, "") {
-        emit_autotune_host_error(json_mode, &e);
-        return 1;
-    }
-
-    let aos_baseline = results
-        .iter()
-        .find(|r| r.schedule.mode.label() == "aos")
-        .map(|r| r.median_score)
-        .unwrap_or_else(|| results[0].median_score);
-
-    let mut ranked = results.clone();
-    ranked.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
-    let stage1_json = report_stage(&ranked, aos_baseline, false, "LAYOUT");
-
-    let stage1_winner = ranked[0].clone();
-    let mut overall_winner = stage1_winner.clone();
-    let mut stage2_json: Vec<JsonValue> = Vec::new();
-
-    if loop_tune {
-        let loop_variants =
-            synthesize_proc_loop_schedule_variants(&spec, &stage1_winner.schedule);
-        if !loop_variants.is_empty() {
-            if !json_mode {
-                println!(
-                    "[AUTOTUNE-HOST STAGE 2] base_layout=`{}` | {} proc loop schedules x {} trials",
-                    stage1_winner.schedule.name,
-                    loop_variants.len(),
-                    trials
-                );
-            }
-            let s2_results = match run_stage(&loop_variants) {
-                Ok(r) => r,
-                Err(e) => {
-                    emit_autotune_host_error(
-                        json_mode,
-                        &format!("[AUTOTUNE-HOST STAGE 2 ERROR] {e}"),
-                    );
-                    return 1;
-                }
-            };
-            if let Err(e) = check_checksum(ref_chk, &stage1_winner.schedule.name, &s2_results, "Stage-2 ") {
-                emit_autotune_host_error(json_mode, &e);
-                return 1;
-            }
-            let mut s2_pool = Vec::with_capacity(1 + s2_results.len());
-            s2_pool.push(stage1_winner);
-            s2_pool.extend(s2_results);
-            s2_pool.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
-            stage2_json = report_stage(&s2_pool, aos_baseline, true, "WINNER");
-            overall_winner = s2_pool[0].clone();
-        }
-    }
-
-    if let Some(out_p) = out_sched_path {
-        if let Some(parent) = Path::new(out_p).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-        if let Err(e) = fs::write(out_p, overall_winner.schedule.to_sexp_string()) {
-            emit_autotune_host_error(
-                json_mode,
-                &format!("failed to write winning schedule `{out_p}`: {e}"),
-            );
-            return 1;
-        }
-        if !json_mode {
-            println!(
-                "[SAVED SCHEDULE] {} -> {}",
-                overall_winner.schedule.name, out_p
-            );
-        }
-    }
-    if let Some(hdr_p) = header_out_path {
-        let win_hdr = emit_host_protocol_c11_header(&spec, &overall_winner.schedule);
-        if let Err(e) = fs::write(hdr_p, win_hdr) {
-            emit_autotune_host_error(
-                json_mode,
-                &format!("failed to emit winning C11 header `{hdr_p}`: {e}"),
-            );
-            return 1;
-        }
-        if let Some(bcmd) = build_cmd {
-            let bout = match Command::new("/bin/sh").arg("-c").arg(bcmd).output() {
-                Ok(o) => o,
-                Err(e) => {
-                    emit_autotune_host_error(
-                        json_mode,
-                        &format!("failed spawning final `--build-cmd`: {e}"),
-                    );
-                    return 1;
-                }
-            };
-            if !bout.status.success() {
-                emit_autotune_host_error(
-                    json_mode,
-                    &format!(
-                        "final `--build-cmd` failed for winning schedule `{}`:\n{}",
-                        overall_winner.schedule.name,
-                        String::from_utf8_lossy(&bout.stderr)
-                    ),
-                );
-                return 1;
-            }
-        }
-        if !json_mode {
-            println!(
-                "[EMITTED HEADER] {} -> {}",
-                overall_winner.schedule.name, hdr_p
-            );
-        }
-    }
 
     if json_mode {
-        let win_speedup = if overall_winner.median_score > 0.0 {
-            aos_baseline / overall_winner.median_score
-        } else {
-            1.0
-        };
-        let payload = json_val!({
-            "ok": true,
-            "spec": spec.name.as_str(),
-            "table": tuned_table,
-            "trials": trials,
-            "aos_baseline_score": aos_baseline,
-            "stage1_candidates": stage1_json,
-            "stage2_candidates": stage2_json,
-            "winner_schedule": overall_winner.schedule.name.as_str(),
-            "winner_mode": overall_winner.schedule.mode.summary_desc(),
-            "winner_score": overall_winner.median_score,
-            "winner_iqr_score": overall_winner.iqr_score,
-            "unit": overall_winner.unit.as_str(),
-            "speedup_vs_aos": win_speedup,
-            "saved_schedule_path": out_sched_path,
-            "emitted_header_path": header_out_path,
-        });
-        println!("{}", to_json_pretty(&payload));
+        println!(
+            "{}",
+            to_json_pretty(&autotune_outcome_to_json(&spec, &opts, &outcome))
+        );
+        return 0;
     }
 
+    let print_stage = |ranked: &[HostCandidateMeasurement], is_stage2: bool, badge_top: &str| {
+        for (rank, r) in ranked.iter().enumerate() {
+            let speedup = if r.median_score > 0.0 {
+                outcome.aos_baseline / r.median_score
+            } else {
+                1.0
+            };
+            let badge = if rank == 0 { badge_top } else { "      " };
+            let desc = if is_stage2 {
+                r.schedule.proc_summary_desc()
+            } else {
+                r.schedule.mode.summary_desc()
+            };
+            println!(
+                "  [{badge}] #{:<2} {:<36} {:>9.2} ±{:<6.2} {:<4} ({:>5.2}x vs aos) | {desc}",
+                rank + 1,
+                r.schedule.name,
+                r.median_score,
+                r.iqr_score,
+                r.unit,
+                speedup
+            );
+        }
+    };
+    println!(
+        "[AUTOTUNE-HOST STAGE 1] spec=`{}` table=`{}` | Bitwuzla proved ({:.2} ms) | {} candidate layouts x {} trials",
+        spec.name,
+        outcome.tuned_table,
+        rep.total_solver_ms,
+        outcome.stage1_ranked.len(),
+        outcome.trials
+    );
+    print_stage(&outcome.stage1_ranked, false, "LAYOUT");
+    if !outcome.stage2_pool.is_empty() {
+        println!(
+            "[AUTOTUNE-HOST STAGE 2] base_layout=`{}` | {} proc loop schedules x {} trials",
+            outcome.stage1_ranked[0].schedule.name,
+            outcome.stage2_pool.len().saturating_sub(1),
+            outcome.trials
+        );
+        print_stage(&outcome.stage2_pool, true, "WINNER");
+    }
+    if let Some(out_p) = opts.out_sched_path {
+        println!("[SAVED SCHEDULE] {} -> {}", outcome.winner.schedule.name, out_p);
+    }
+    if let Some(hdr_p) = opts.header_out_path {
+        println!("[EMITTED HEADER] {} -> {}", outcome.winner.schedule.name, hdr_p);
+    }
     0
 }
 
@@ -499,77 +587,81 @@ fn benchmark_candidates_external(
 ) -> Result<Vec<HostCandidateMeasurement>, String> {
     reject_source_overwrite(header_out)?;
     let trials = trials.max(1);
-    let mut out = Vec::with_capacity(candidates.len());
-    let unit_str = metric_keys.join("+");
+    let prev_header = fs::read(header_out).ok();
+    let run = (|| -> Result<Vec<HostCandidateMeasurement>, String> {
+        let mut out = Vec::with_capacity(candidates.len());
+        let unit_str = metric_keys.join("+");
 
-    for cand in candidates {
-        validate_host_spec_and_schedule(spec, Some(cand))?;
-        let hdr = emit_host_protocol_c11_header(spec, cand);
-        if let Some(parent) = Path::new(header_out).parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed creating dir `{parent:?}`: {e}"))?;
-            }
-        }
-        fs::write(header_out, &hdr)
-            .map_err(|e| format!("failed writing `{header_out}`: {e}"))?;
+        for cand in candidates {
+            validate_host_spec_and_schedule(spec, Some(cand))?;
+            let hdr = emit_host_protocol_c11_header(spec, cand);
+            write_file_with_parent(header_out, &hdr, "writing")?;
 
-        if let Some(bcmd) = build_cmd {
-            let bout = Command::new("/bin/sh")
-                .arg("-c")
-                .arg(bcmd)
-                .output()
-                .map_err(|e| format!("failed spawning `--build-cmd`: {e}"))?;
-            if !bout.status.success() {
-                return Err(format!(
-                    "`--build-cmd` failed for schedule `{}`:\n{}",
-                    cand.name,
-                    String::from_utf8_lossy(&bout.stderr)
-                ));
+            if let Some(bcmd) = build_cmd {
+                let bout = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(bcmd)
+                    .output()
+                    .map_err(|e| format!("failed spawning `--build-cmd`: {e}"))?;
+                if !bout.status.success() {
+                    return Err(format!(
+                        "`--build-cmd` failed for schedule `{}`:\n{}",
+                        cand.name,
+                        String::from_utf8_lossy(&bout.stderr)
+                    ));
+                }
             }
-        }
 
-        let mut samples = Vec::with_capacity(trials);
-        let mut last_chk = None;
-        for _ in 0..trials {
-            let output = Command::new("/bin/sh")
-                .arg("-c")
-                .arg(bench_cmd)
-                .output()
-                .map_err(|e| format!("failed spawning `--bench-cmd`: {e}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "`--bench-cmd` failed for schedule `{}`:\n{}",
-                    cand.name,
-                    String::from_utf8_lossy(&output.stderr)
-                ));
+            let mut samples = Vec::with_capacity(trials);
+            let mut last_chk = None;
+            for _ in 0..trials {
+                let output = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(bench_cmd)
+                    .output()
+                    .map_err(|e| format!("failed spawning `--bench-cmd`: {e}"))?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "`--bench-cmd` failed for schedule `{}`:\n{}",
+                        cand.name,
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let mut sum = 0.0f64;
+                for mk in metric_keys {
+                    let val = parse_metric_line(&stdout, mk).ok_or_else(|| {
+                        format!(
+                            "metric `{mk}=<num>` not found in `--bench-cmd` output for `{}`",
+                            cand.name
+                        )
+                    })?;
+                    sum += val;
+                }
+                if let Some(chk_v) = parse_metric_line(&stdout, "erminea_bench_sink") {
+                    last_chk = Some(chk_v as u64);
+                }
+                samples.push(sum);
             }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let mut sum = 0.0f64;
-            for mk in metric_keys {
-                let val = parse_metric_line(&stdout, mk).ok_or_else(|| {
-                    format!(
-                        "metric `{mk}=<num>` not found in `--bench-cmd` output for `{}`",
-                        cand.name
-                    )
-                })?;
-                sum += val;
-            }
-            if let Some(chk_v) = parse_metric_line(&stdout, "erminea_bench_sink") {
-                last_chk = Some(chk_v as u64);
-            }
-            samples.push(sum);
+            let (med, iqr) = crate::median_and_iqr_f64(&mut samples);
+            out.push(HostCandidateMeasurement {
+                schedule: cand.clone(),
+                median_score: med,
+                iqr_score: iqr,
+                unit: unit_str.clone(),
+                checksum: last_chk,
+            });
         }
-        let (med, iqr) = crate::median_and_iqr_f64(&mut samples);
-        out.push(HostCandidateMeasurement {
-            schedule: cand.clone(),
-            median_score: med,
-            iqr_score: iqr,
-            unit: unit_str.clone(),
-            checksum: last_chk,
-        });
+        Ok(out)
+    })();
+    if run.is_err() {
+        if let Some(bytes) = prev_header {
+            let _ = fs::write(header_out, bytes);
+        } else {
+            let _ = fs::remove_file(header_out);
+        }
     }
-    Ok(out)
+    run
 }
 
 fn parse_metric_line(stdout: &str, key: &str) -> Option<f64> {
@@ -579,7 +671,9 @@ fn parse_metric_line(stdout: &str, key: &str) -> Option<f64> {
         if let Some(rest) = trimmed.strip_prefix(&prefix) {
             let tok = rest.split_whitespace().next().unwrap_or(rest);
             if let Ok(v) = tok.parse::<f64>() {
-                return Some(v);
+                if v.is_finite() {
+                    return Some(v);
+                }
             }
         }
     }
@@ -699,16 +793,67 @@ fn generate_synthetic_bench_c(spec: &HostSpecModule) -> Result<String, String> {
     generate_protocol_synthetic_c(spec)
 }
 
-fn c_domain_wrap(raw_expr: &str, domain: Option<&ColDomain>) -> String {
-    match domain {
-        Some(ColDomain::Enum { variants, .. }) if !variants.is_empty() => {
-            format!("(({raw_expr}) % {}u)", variants.len())
+fn c_field_val_expr(
+    spec: &HostSpecModule,
+    s: HostScalarTy,
+    raw_expr: &str,
+    field: &HostFieldDef,
+) -> String {
+    if s == HostScalarTy::F32 {
+        if let Some((_, hi)) = field.f32_range() {
+            let hi_cap = hi.clamp(0.0, 1.0);
+            if hi_cap <= 0.0 {
+                return "0.0f".to_string();
+            }
+            let scale = hi_cap / 4096.0;
+            if scale <= 0.0 || 4095.0_f32 * scale > hi_cap {
+                return "0.0f".to_string();
+            }
+            return format!("((float)(({raw_expr}) & 0xFFFu) * {scale:?}f)");
         }
-        Some(ColDomain::Bitflags { all_mask, .. }) => {
-            format!("(({raw_expr}) & 0x{all_mask:x}u)")
-        }
-        _ => raw_expr.to_string(),
+        return c_cast_from_u32(s, raw_expr);
     }
+    let mut max_hi: Option<u64> = None;
+    let mut tighten = |bound: u64| {
+        max_hi = Some(max_hi.map_or(bound, |cur| cur.min(bound)));
+    };
+    if let Some(ft_nm) = &field.fk_target {
+        let ft_cap = spec.find_foreign_table(ft_nm).unwrap().cap as u64;
+        if ft_cap == 0 {
+            return c_cast_from_u32(s, "0u");
+        }
+        tighten(ft_cap - 1);
+    }
+    let mut bitflags_mask: Option<u64> = None;
+    if let Some(dom) = &field.domain {
+        match dom {
+            ColDomain::Enum { variants, .. } if !variants.is_empty() => {
+                tighten((variants.len() - 1) as u64);
+            }
+            ColDomain::Bitflags { all_mask, .. } => {
+                bitflags_mask = Some(*all_mask);
+                tighten(*all_mask);
+            }
+            _ => {}
+        }
+    }
+    if let Some((_, hi)) = field.int_range {
+        tighten(hi.clamp(0, 65535) as u64);
+    }
+    let mut base_expr = raw_expr.to_string();
+    if let Some(h) = max_hi {
+        if h == 0 {
+            return c_cast_from_u32(s, "0u");
+        }
+        if h < u64::from(u32::MAX) {
+            let span = h + 1;
+            base_expr = format!("(({base_expr}) % {span}u)");
+        }
+    }
+    if let Some(mask) = bitflags_mask {
+        base_expr = format!("(({base_expr}) & 0x{mask:x}u)");
+    }
+    c_cast_from_u32(s, &base_expr)
 }
 
 fn generate_single_owner_synthetic_c(
@@ -789,12 +934,7 @@ fn generate_single_owner_synthetic_c(
         for (fi, f) in so_tbl.fields.iter().enumerate() {
             if let HostFieldTy::Scalar(s) = f.ty {
                 let raw_e = format!("i * {}u + {}u", fi * 13 + 7, fi + 3);
-                let val = if let Some(ft_nm) = &f.fk_target {
-                    let ft_cap = spec.find_foreign_table(ft_nm).unwrap().cap;
-                    format!("(({raw_e}) % {ft_cap}u)")
-                } else {
-                    c_cast_from_u32(s, &c_domain_wrap(&raw_e, f.domain.as_ref()))
-                };
+                let val = c_field_val_expr(spec, s, &raw_e, f);
                 let _ = writeln!(c, "        {tname}_set_{}(&g_tbl, i, {val});", f.name);
             }
         }
@@ -838,12 +978,7 @@ fn generate_single_owner_synthetic_c(
                 let HostFieldTy::Scalar(s) = fd.ty else {
                     unreachable!()
                 };
-                let val = if let Some(ft_nm) = &fd.fk_target {
-                    let ft_cap = spec.find_foreign_table(ft_nm).unwrap().cap;
-                    format!("((uint32_t)acc % {ft_cap}u)")
-                } else {
-                    c_cast_from_u32(s, &c_domain_wrap("(uint32_t)acc", fd.domain.as_ref()))
-                };
+                let val = c_field_val_expr(spec, s, "(uint32_t)acc", fd);
                 let _ = writeln!(
                     c,
                     "                if ((q & 3u) == 0u) {prefix}_{}_set_{w}(&pv, idx, {val});",
@@ -873,18 +1008,8 @@ fn generate_single_owner_synthetic_c(
                 let HostFieldTy::Scalar(s) = fd.ty else {
                     unreachable!()
                 };
-                let val = if let Some(ft_nm) = &fd.fk_target {
-                    let ft_cap = spec.find_foreign_table(ft_nm).unwrap().cap;
-                    format!("((uint32_t)(acc + idx + {}u) % {ft_cap}u)", wi + 1)
-                } else {
-                    c_cast_from_u32(
-                        s,
-                        &c_domain_wrap(
-                            &format!("(uint32_t)(acc + idx + {}u)", wi + 1),
-                            fd.domain.as_ref(),
-                        ),
-                    )
-                };
+                let val =
+                    c_field_val_expr(spec, s, &format!("(uint32_t)(acc + idx + {}u)", wi + 1), fd);
                 let _ = writeln!(
                     c,
                     "                {prefix}_{}_set_{w}(&pv, idx, {val});",
@@ -1017,50 +1142,22 @@ fn generate_single_owner_synthetic_c(
     Ok(c)
 }
 
-pub fn autotune_host_synthetic(
+pub struct HostAutotuneOptions<'a> {
+    pub trials: usize,
+    pub loop_tune: bool,
+    pub out_sched_path: Option<&'a str>,
+    pub header_out_path: Option<&'a str>,
+    pub build_cmd: Option<&'a str>,
+    pub bench_cmd: Option<&'a str>,
+    pub metric_keys: &'a [String],
+}
+
+pub fn autotune_host_with_options(
     spec: &HostSpecModule,
-    trials: usize,
-) -> Result<(HostCandidateMeasurement, Vec<HostCandidateMeasurement>), String> {
-    let cands = synthesize_candidate_host_schedules(spec);
-    let mut results = benchmark_candidates_synthetic(spec, &cands, trials)?;
-    let ref_chk = results.first().and_then(|r| r.checksum);
-    let check_chk = |ref_name: &str, items: &[HostCandidateMeasurement], prefix: &str| -> Result<(), String> {
-        if let Some(expected) = ref_chk {
-            for r in items {
-                if let Some(c) = r.checksum {
-                    if c != expected {
-                        return Err(format!(
-                            "{prefix}checksum mismatch between `{ref_name}` (0x{expected:x}) and `{}` (0x{c:x})",
-                            r.schedule.name
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
-    };
-    if let Some(first) = results.first() {
-        check_chk(&first.schedule.name, &results, "")?;
-    }
-    results.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
-    let mut winner = results
-        .first()
-        .cloned()
-        .ok_or_else(|| "autotune synthesized no candidate schedules".to_string())?;
-    let stage2_variants = synthesize_proc_loop_schedule_variants(spec, &winner.schedule);
-    if !stage2_variants.is_empty() {
-        let mut s2 = benchmark_candidates_synthetic(spec, &stage2_variants, trials)?;
-        check_chk(&winner.schedule.name, &s2, "stage-2 ")?;
-        s2.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
-        if let Some(best_s2) = s2.first() {
-            if best_s2.median_score < winner.median_score {
-                winner = best_s2.clone();
-            }
-        }
-        results.extend(s2);
-        results.sort_by(|a, b| a.median_score.total_cmp(&b.median_score));
-    }
-    Ok((winner, results))
+    opts: &HostAutotuneOptions<'_>,
+) -> Result<JsonValue, String> {
+    let outcome = execute_host_autotune(spec, opts)?;
+    Ok(autotune_outcome_to_json(spec, opts, &outcome))
 }
 
 fn generate_protocol_synthetic_c(spec: &HostSpecModule) -> Result<String, String> {

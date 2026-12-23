@@ -39,9 +39,17 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static SMT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static PAR_MAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct ParMapResetGuard;
+impl Drop for ParMapResetGuard {
+    fn drop(&mut self) {
+        PAR_MAP_ACTIVE.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HardwareCeiling {
@@ -61,22 +69,37 @@ pub fn cpu_cache_aware_ceiling(working_set_bytes: u64) -> HardwareCeiling {
     } else {
         ("System_DRAM", 48.0)
     };
+    let peak_gflops = env::var("ERMINEA_CPU_PEAK_GFLOPS")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(145.0);
     HardwareCeiling {
         target_name: format!("cpu_1core_avx2_fma ({tier})"),
-        peak_gflops: 145.0,
+        peak_gflops,
         peak_bandwidth_gbps: bw_gbps,
     }
 }
 
 /// Selects a GPU Roofline ceiling calibrated to the detected Vulkan device and memory residency.
 pub fn gpu_device_ceiling(device_name: &str, host_coherent_staging: bool) -> HardwareCeiling {
-    let (peak_gflops, vram_bw) = if device_name.contains("3080 Ti") {
+    let (default_gflops, default_bw) = if device_name.contains("3080 Ti") {
         (34_100.0, 912.0)
     } else if device_name.contains("4090") {
         (82_580.0, 1_008.0)
     } else {
         (12_000.0, 440.0)
     };
+    let peak_gflops = env::var("ERMINEA_GPU_PEAK_GFLOPS")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default_gflops);
+    let vram_bw = env::var("ERMINEA_GPU_PEAK_BW_GBPS")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default_bw);
     let effective_bw = if host_coherent_staging {
         26.0_f64.min(vram_bw)
     } else {
@@ -446,6 +469,62 @@ fn run_smtlib2_impl(smt2_query: &str, cache_sat: bool) -> SmtProofOutcome {
         cache_sat,
         smt2_query,
     )
+}
+
+pub fn par_map_ordered<T, R, F>(items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let max_jobs = env::var("ERMINEA_JOBS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(16)
+        });
+    let workers = max_jobs.min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    if PAR_MAP_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return items.iter().map(f).collect();
+    }
+    let _active_guard = ParMapResetGuard;
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let slots: std::sync::Mutex<Vec<Option<R>>> =
+        std::sync::Mutex::new((0..items.len()).map(|_| None).collect());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    let val = f(&items[idx]);
+                    let mut guard = slots.lock().unwrap_or_else(|e| e.into_inner());
+                    guard[idx] = Some(val);
+                }
+            });
+        }
+    });
+    slots
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(|opt| opt.expect("every parallel work slot must complete"))
+        .collect()
 }
 
 pub(crate) struct TempFileGuard(pub PathBuf);

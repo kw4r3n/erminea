@@ -228,9 +228,11 @@ fn prove_single_owner_smt(
     so: &HostSingleOwnerDef,
 ) -> Result<HostProofReport, String> {
     if !so.has_target_table() {
-        let mut obligations = Vec::with_capacity(so.procs.len());
-        for proc_def in &so.procs {
-            obligations.push(prove_host_proc_smt(spec, proc_def)?);
+        let proc_results =
+            crate::par_map_ordered(&so.procs, |proc_def| prove_host_proc_smt(spec, proc_def));
+        let mut obligations = Vec::with_capacity(proc_results.len());
+        for res in proc_results {
+            obligations.push(res?);
         }
         let all_proved = !obligations.is_empty() && obligations.iter().all(|o| o.proved);
         let total_solver_ms = obligations.iter().map(|o| o.solver_ms).sum();
@@ -283,8 +285,10 @@ fn prove_single_owner_smt(
         },
     }];
 
-    for proc_def in &so.procs {
-        obligations.push(prove_host_proc_smt(spec, proc_def)?);
+    let proc_results =
+        crate::par_map_ordered(&so.procs, |proc_def| prove_host_proc_smt(spec, proc_def));
+    for res in proc_results {
+        obligations.push(res?);
     }
 
     let all_proved = obligations.iter().all(|o| o.proved);

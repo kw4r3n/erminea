@@ -1,5 +1,5 @@
 use super::{init_proc_vc, VcBuilder};
-use erminea_spec::host_proc::{HostProcDef, ProcCallArg, ProcExpr, ProcRetTy};
+use erminea_spec::host_proc::{HostProcDef, ProcCallArg, ProcExpr, ProcParamTy, ProcRetTy};
 use erminea_spec::host_proto::{HostScalarTy, HostSpecModule};
 
 fn proc_expr_any(expr: &ProcExpr, pred: &dyn Fn(&ProcExpr) -> bool) -> bool {
@@ -74,13 +74,33 @@ pub(crate) fn build_proc_probe_vc(spec: &HostSpecModule, proc_def: &HostProcDef)
         vc.decls, st.pc
     );
 
-    let (ens_det_query, ens_status_hint) = match (&proc_def.ensures, proc_def.ret_ty) {
-        (None, _) => (None, "missing_ensures"),
-        (Some(ens), ProcRetTy::Scalar(rty)) => {
-            if !proc_def.is_pure_readonly() {
-                (None, "skipped_side_effecting")
-            } else if !proc_expr_any(ens, &|e| matches!(e, ProcExpr::Var(n, _) if n == "result")) {
-                (None, "skipped_no_result_ref")
+    let out_params: Vec<(&str, HostScalarTy)> = proc_def
+        .params
+        .iter()
+        .filter_map(|p| match p.ty {
+            ProcParamTy::OutScalar(t) => Some((p.name.as_str(), t)),
+            _ => None,
+        })
+        .collect();
+    let has_any_output = proc_def.ret_ty != ProcRetTy::Void || !out_params.is_empty();
+    let (ens_det_query, ens_status_hint) = match &proc_def.ensures {
+        None => (None, "missing_ensures"),
+        Some(_) if !has_any_output => (None, "skipped_void_proc"),
+        Some(_) if !proc_def.is_pure_multi_output() => (None, "skipped_side_effecting"),
+        Some(ens) => {
+            let refs_output = proc_expr_any(ens, &|e| {
+                matches!(e, ProcExpr::Var(n, _) if n == "result")
+                    || matches!(e, ProcExpr::OutRead(_, _))
+            });
+            if !refs_output {
+                (
+                    None,
+                    if out_params.is_empty() {
+                        "skipped_no_result_ref"
+                    } else {
+                        "skipped_no_output_ref"
+                    },
+                )
             } else if proc_expr_any(ens, &|e| matches!(e, ProcExpr::PureProcCall { .. })) {
                 (None, "skipped_calls_helper")
             } else {
@@ -95,24 +115,48 @@ pub(crate) fn build_proc_probe_vc(spec: &HostSpecModule, proc_def: &HostProcDef)
                     arr_bases: vc.arr_bases.clone(),
                     trusted_fk_bases: vc.trusted_fk_bases.clone(),
                     trusted_domain_bases: vc.trusted_domain_bases.clone(),
+                    trusted_range_bases: vc.trusted_range_bases.clone(),
+                    loop_stack: Vec::new(),
                 };
-                let r1 = det_vc.declare_sym_scalar("probe_ret1", rty);
-                let r2 = det_vc.declare_sym_scalar("probe_ret2", rty);
                 let mut s1 = st.clone();
-                s1.vars.insert("result".to_string(), (r1.clone(), rty));
                 let mut s2 = st.clone();
-                s2.vars.insert("result".to_string(), (r2.clone(), rty));
+                let mut det_vals = model_vars.clone();
+                let mut diff_terms = Vec::new();
+                let push_neq = |terms: &mut Vec<String>, a: &str, b: &str, ty: HostScalarTy| {
+                    if ty == HostScalarTy::F32 {
+                        terms.push(format!("(not (fp.eq {a} {b}))"));
+                    } else {
+                        terms.push(format!("(not (= {a} {b}))"));
+                    }
+                };
+                if let ProcRetTy::Scalar(rty) = proc_def.ret_ty {
+                    let r1 = det_vc.declare_sym_scalar("probe_ret1", rty);
+                    let r2 = det_vc.declare_sym_scalar("probe_ret2", rty);
+                    push_neq(&mut diff_terms, &r1, &r2, rty);
+                    s1.vars.insert("result".to_string(), (r1.clone(), rty));
+                    s2.vars.insert("result".to_string(), (r2.clone(), rty));
+                    det_vals.push(r1);
+                    det_vals.push(r2);
+                }
+                for &(oname, oty) in &out_params {
+                    let o1 = det_vc.declare_sym_scalar(&format!("probe_out1_{oname}"), oty);
+                    let o2 = det_vc.declare_sym_scalar(&format!("probe_out2_{oname}"), oty);
+                    push_neq(&mut diff_terms, &o1, &o2, oty);
+                    s1.outs
+                        .insert(oname.to_string(), (o1.clone(), oty, "true".to_string()));
+                    s2.outs
+                        .insert(oname.to_string(), (o2.clone(), oty, "true".to_string()));
+                    det_vals.push(o1);
+                    det_vals.push(o2);
+                }
                 let e1 = det_vc.eval_expr(ens, &s1, &st.pc);
                 let e2 = det_vc.eval_expr(ens, &s2, &st.pc);
-                let neq = if rty == HostScalarTy::F32 {
-                    format!("(not (fp.eq {r1} {r2}))")
+                let neq = if diff_terms.len() == 1 {
+                    diff_terms.remove(0)
                 } else {
-                    format!("(not (= {r1} {r2}))")
+                    format!("(or {})", diff_terms.join(" "))
                 };
                 let det_logic = if det_vc.uses_fp { "QF_ABVFP" } else { "QF_ABV" };
-                let mut det_vals = model_vars.clone();
-                det_vals.push(r1);
-                det_vals.push(r2);
                 let q = format!(
                     "(set-option :produce-models true)\n(set-logic {det_logic})\n{}(assert {})\n(assert {e1})\n(assert {e2})\n(assert {neq})\n(check-sat)\n(get-value ({}))\n",
                     det_vc.decls,
@@ -122,7 +166,6 @@ pub(crate) fn build_proc_probe_vc(spec: &HostSpecModule, proc_def: &HostProcDef)
                 (Some(q), "check_determinism")
             }
         }
-        (Some(_), ProcRetTy::Void) => (None, "skipped_void_proc"),
     };
 
     vc.probe_return_paths = Some(Vec::new());

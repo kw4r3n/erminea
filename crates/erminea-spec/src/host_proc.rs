@@ -27,7 +27,7 @@ pub struct HostConstDef {
     pub val: HostConstVal,
 }
 
-fn check_const_int_range(iv: i128, ty: HostScalarTy, cname: &str) -> Result<(), String> {
+pub(crate) fn check_const_int_range(iv: i128, ty: HostScalarTy, cname: &str) -> Result<(), String> {
     let (lo, hi): (i128, i128) = match ty {
         HostScalarTy::U8 => (0, u8::MAX as i128),
         HostScalarTy::U16 => (0, u16::MAX as i128),
@@ -46,7 +46,7 @@ fn check_const_int_range(iv: i128, ty: HostScalarTy, cname: &str) -> Result<(), 
     Ok(())
 }
 
-fn eval_const_int_sexp(s: &Sexp, prior_consts: &[HostConstDef], cname: &str) -> Result<i128, String> {
+pub(crate) fn eval_const_int_sexp(s: &Sexp, prior_consts: &[HostConstDef], cname: &str) -> Result<i128, String> {
     if let Ok(atom) = s.as_atom() {
         if let Some(c) = prior_consts.iter().find(|c| c.name == atom) {
             return match c.val {
@@ -661,6 +661,8 @@ pub enum ProcStmt {
         invariants: Vec<ProcExpr>,
         body: Vec<ProcStmt>,
     },
+    Break,
+    Continue,
     Return(Option<ProcExpr>),
 }
 
@@ -692,6 +694,15 @@ impl HostProcDef {
             })
     }
 
+    pub fn is_pure_multi_output(&self) -> bool {
+        self.writes.is_empty()
+            && self.fk_writes.is_empty()
+            && !self
+                .params
+                .iter()
+                .any(|p| matches!(p.ty, ProcParamTy::MutSlice { .. }))
+    }
+
     pub fn loop_profile(&self) -> (bool, bool, bool) {
         fn scan(
             stmts: &[ProcStmt],
@@ -717,7 +728,8 @@ impl HostProcDef {
                         scan(then_body, has_for, has_early_ret_in_for, has_carried_or_scatter, in_for);
                         scan(else_body, has_for, has_early_ret_in_for, has_carried_or_scatter, in_for);
                     }
-                    ProcStmt::Return(_)
+                    ProcStmt::Break
+                    | ProcStmt::Return(_)
                     | ProcStmt::Call {
                         assign: Some(CallAssignKind::ReturnScalar(_)),
                         ..
@@ -806,6 +818,7 @@ struct TypeScope<'a> {
     outs: BTreeMap<String, HostScalarTy>,
     vars: BTreeMap<String, (HostScalarTy, bool)>,
     ret_ty: ProcRetTy,
+    loop_depth: usize,
 }
 
 impl<'a> TypeScope<'a> {
@@ -1027,7 +1040,7 @@ pub fn parse_host_proc(
             }
             "let" | "var" | "set_var" | "set_out" | "set_col" | "set_fk" | "set_slice"
             | "copy_slice" | "fill_slice" | "call" | "when" | "if_stmt" | "cond" | "match"
-            | "for" | "return" => {
+            | "for" | "break" | "continue" | "return" => {
                 raw_stmts.push(l);
             }
             other if ByteCodecOp::parse_writer(other).is_some() => {
@@ -1077,6 +1090,7 @@ pub fn parse_host_proc(
         outs: BTreeMap::new(),
         vars: BTreeMap::new(),
         ret_ty,
+        loop_depth: 0,
     };
     if !table.name.is_empty() {
         scope
@@ -1975,6 +1989,7 @@ fn parse_stmt_block(
                     return Err(format!("`for` bounds in `{proc_name}` must be `u32`"));
                 }
                 let mut loop_scope = scope.clone();
+                loop_scope.loop_depth += 1;
                 loop_scope
                     .vars
                     .insert(ivar.clone(), (HostScalarTy::U32, false));
@@ -2018,6 +2033,28 @@ fn parse_stmt_block(
                     invariants,
                     body,
                 });
+            }
+            "break" => {
+                if l.len() != 1 {
+                    return Err(format!("`(break)` takes no arguments in `{proc_name}`"));
+                }
+                if scope.loop_depth == 0 {
+                    return Err(format!(
+                        "`(break)` cannot be used outside of a `(for ...)` loop in `{proc_name}`"
+                    ));
+                }
+                out.push(ProcStmt::Break);
+            }
+            "continue" => {
+                if l.len() != 1 {
+                    return Err(format!("`(continue)` takes no arguments in `{proc_name}`"));
+                }
+                if scope.loop_depth == 0 {
+                    return Err(format!(
+                        "`(continue)` cannot be used outside of a `(for ...)` loop in `{proc_name}`"
+                    ));
+                }
+                out.push(ProcStmt::Continue);
             }
             "return" => match scope.ret_ty {
                 ProcRetTy::Void => {

@@ -1,7 +1,10 @@
 pub use erminea_ir::{action_codegen, host_proc_c, host_proto_c};
 mod bundle;
+pub mod check;
 pub mod init_proj;
 pub mod mcp;
+pub(crate) use check::check_paths_report;
+pub use check::run_check_cmd;
 pub use mcp::handle_mcp_stream;
 
 use erminea_ir::{
@@ -46,6 +49,7 @@ fn print_usage() {
          \n\
          Usage (Spec-Driven Compiler, Verifier & Autotuner):\n\
          \x20 erminea init           <dir> [--name <mod>] [--force] [--json]   Scaffold a new .ermn + C11 project\n\
+         \x20 erminea check          [paths...] [--no-probe] [--fmt-check] [--forbid-assumed] [--json]\n\
          \x20 erminea probe          <spec.ermn|spec.sexp> [--json]            Detect vacuity, under-constraints & determinism\n\
          \x20 erminea fmt            [--check] [--stdout] [--json] <files...>  Lossless formatter with canonical AST check\n\
          \x20 erminea canon-sexp     <file.ermn> [--json]                      Lower `{{ ... }}` blocks to canonical S-expressions\n\
@@ -53,7 +57,7 @@ fn print_usage() {
          \x20 erminea prove-host     <host.spec.ermn> [host.sched.ermn] [--json]\n\
          \x20 erminea emit-host-c    <host.spec.ermn> [host.sched.ermn] <out.h> [--json]\n\
          \x20 erminea emit-host-wasm <host.spec.ermn> [host.sched.ermn] <out.wasm> [--json]\n\
-         \x20 erminea autotune-host  <host.spec.ermn> [--out best.sched.ermn] [--trials N]\n\
+         \x20 erminea autotune-host  <host.spec.ermn> [--out best.sched.ermn] [--trials N] [--no-loop-tune] [--header-out out.h [--build-cmd \"<cmd>\"] --bench-cmd \"<cmd>\" --metric k1[,k2,...]] [--json]\n\
          \x20 erminea emit-bundle    <spec.sexp> [--out-dir <dir>] [--sweep-capacities N1,N2,...]\n\
          \x20 erminea autotune       <spec.sexp> [--target all|cpu|gpu] [--capacity N] [--sweep-capacities N1,N2,...]\n\
          \x20                                    [--out best.sched.sexp] [--out-cpu c.sexp] [--out-gpu g.sexp]\n\
@@ -1123,6 +1127,43 @@ pub fn run_probe_cmd(args: &[String]) -> i32 {
     }
 }
 
+pub(crate) fn fmt_files_report(
+    paths: &[&str],
+    check: bool,
+) -> Result<(bool, erminea_spec::json::JsonValue), String> {
+    let mut all_ok = true;
+    let mut changed_files = Vec::new();
+    let mut file_reports = Vec::new();
+    for &path in paths {
+        let src = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read `{path}`: {e}"))?;
+        let formatted = fmt_ermn_source(&src).map_err(|e| format!("in `{path}`: {e}"))?;
+        let changed = formatted != src;
+        if check {
+            if changed {
+                all_ok = false;
+                changed_files.push(path.to_string());
+            }
+        } else if changed {
+            fs::write(path, &formatted).map_err(|e| format!("failed to write `{path}`: {e}"))?;
+            changed_files.push(path.to_string());
+        }
+        file_reports.push(erminea_spec::json_val!({
+            "path": path,
+            "changed": changed,
+        }));
+    }
+    Ok((
+        all_ok,
+        erminea_spec::json_val!({
+            "ok": all_ok,
+            "check": check,
+            "changed_files": changed_files,
+            "files": file_reports,
+        }),
+    ))
+}
+
 pub fn run_fmt_cmd(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!("Usage: erminea fmt [--check] [--stdout] [--json] <file1> [file2 ...]");
@@ -1160,10 +1201,8 @@ pub fn run_fmt_cmd(args: &[String]) -> i32 {
         return 1;
     }
 
-    let mut all_ok = true;
-    let mut changed_files = Vec::new();
-    let mut file_reports = Vec::new();
-    for path in &files {
+    if to_stdout {
+        let path = files[0];
         let src = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
@@ -1179,56 +1218,55 @@ pub fn run_fmt_cmd(args: &[String]) -> i32 {
             }
         };
         let changed = formatted != src;
-        if check {
-            if changed {
-                all_ok = false;
-                changed_files.push((*path).to_string());
-                if !json_out {
-                    eprintln!("[FMT CHECK] needs formatting: {path}");
-                }
-            }
-        } else if to_stdout {
-            if json_out {
-                file_reports.push(erminea_spec::json_val!({
-                    "path": *path,
-                    "changed": changed,
-                    "formatted": formatted,
-                }));
-            } else {
-                print!("{formatted}");
-            }
-            continue;
-        } else if changed {
-            if let Err(e) = fs::write(path, &formatted) {
-                emit_cli_error(json_out, &format!("failed to write `{path}`: {e}"));
-                return 1;
-            }
-            changed_files.push((*path).to_string());
+        if json_out {
+            println!(
+                "{}",
+                erminea_spec::json::to_json_pretty(&erminea_spec::json_val!({
+                    "ok": true,
+                    "check": false,
+                    "changed_files": Vec::<String>::new(),
+                    "files": [erminea_spec::json_val!({
+                        "path": path,
+                        "changed": changed,
+                        "formatted": formatted,
+                    })],
+                }))
+            );
+        } else {
+            print!("{formatted}");
         }
-        file_reports.push(erminea_spec::json_val!({
-            "path": *path,
-            "changed": changed,
-        }));
+        return 0;
     }
 
-    if json_out {
-        println!(
-            "{}",
-            erminea_spec::json::to_json_pretty(&erminea_spec::json_val!({
-                "ok": all_ok,
-                "check": check,
-                "changed_files": changed_files,
-                "files": file_reports,
-            }))
-        );
-    } else if !to_stdout && !check {
-        println!(
-            "[FMT] formatted {} file(s) ({} changed)",
-            files.len(),
-            changed_files.len()
-        );
+    match fmt_files_report(&files, check) {
+        Ok((all_ok, report)) => {
+            if json_out {
+                println!("{}", erminea_spec::json::to_json_pretty(&report));
+            } else if check {
+                if let Some(ch) = report
+                    .get("changed_files")
+                    .and_then(erminea_spec::json::JsonValue::as_array)
+                {
+                    for f in ch {
+                        if let Some(s) = f.as_str() {
+                            eprintln!("[FMT CHECK] needs formatting: {s}");
+                        }
+                    }
+                }
+            } else {
+                let changed_n = report
+                    .get("changed_files")
+                    .and_then(erminea_spec::json::JsonValue::as_array)
+                    .map_or(0, <[erminea_spec::json::JsonValue]>::len);
+                println!("[FMT] formatted {} file(s) ({changed_n} changed)", files.len());
+            }
+            if all_ok { 0 } else { 1 }
+        }
+        Err(e) => {
+            emit_cli_error(json_out, &e);
+            1
+        }
     }
-    if all_ok { 0 } else { 1 }
 }
 
 type ParsedSpecSchedFlags = (String, String, Option<u32>, Option<Vec<String>>);
@@ -1943,6 +1981,7 @@ pub fn main_entry() {
     let args: Vec<String> = env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         Some("init") => init_proj::run_init_cmd(&args[1..]),
+        Some("check") => run_check_cmd(&args[1..]),
         Some("probe") => run_probe_cmd(&args[1..]),
         Some("fmt") => run_fmt_cmd(&args[1..]),
         Some("mcp") => mcp::run_mcp_cmd(&args[1..]),

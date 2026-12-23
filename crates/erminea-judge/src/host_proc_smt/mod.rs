@@ -24,7 +24,9 @@ use erminea_spec::host_proc::{
     CallAssignKind, HostProcDef, ProcBinOp, ProcCallArg, ProcExpr, ProcLogicOp, ProcParamTy,
     ProcRetTy, ProcStmt, ProcValTy,
 };
-use erminea_spec::host_proto::{HostFieldTy, HostScalarTy, HostSpecModule, HostTableDef};
+use erminea_spec::host_proto::{
+    HostFieldDef, HostFieldTy, HostScalarTy, HostSpecModule, HostTableDef,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -56,6 +58,36 @@ fn smt_int_lit(iv: i128, ty: HostScalarTy) -> String {
             let bits = (iv as f32).to_bits();
             format!("((_ to_fp 8 24) #x{bits:08x})")
         }
+    }
+}
+
+fn smt_field_range_pred(val_s: &str, ty: HostScalarTy, fd: &HostFieldDef) -> Option<String> {
+    if ty == HostScalarTy::F32 {
+        let (lo, hi) = fd.f32_range()?;
+        let lo_s = smt_f32_lit(lo);
+        let hi_s = smt_f32_lit(hi);
+        return Some(format!(
+            "(and (not (fp.isNaN {val_s})) (fp.geq {val_s} {lo_s}) (fp.leq {val_s} {hi_s}))"
+        ));
+    }
+    let (lo, hi) = fd.int_range?;
+    let (ty_min, ty_max): (i128, i128) = match ty {
+        HostScalarTy::U8 => (0, u8::MAX as i128),
+        HostScalarTy::U16 => (0, u16::MAX as i128),
+        HostScalarTy::I16 => (i16::MIN as i128, i16::MAX as i128),
+        HostScalarTy::U32 => (0, u32::MAX as i128),
+        HostScalarTy::I32 => (i32::MIN as i128, i32::MAX as i128),
+        HostScalarTy::U64 => (0, u64::MAX as i128),
+        HostScalarTy::F32 => unreachable!(),
+    };
+    let ge_op = if ty.is_signed_int() { "bvsge" } else { "bvuge" };
+    let le_op = if ty.is_signed_int() { "bvsle" } else { "bvule" };
+    let lo_c = (lo > ty_min).then(|| format!("({ge_op} {val_s} {})", smt_int_lit(lo, ty)));
+    let hi_c = (hi < ty_max).then(|| format!("({le_op} {val_s} {})", smt_int_lit(hi, ty)));
+    match (lo_c, hi_c) {
+        (Some(a), Some(b)) => Some(format!("(and {a} {b})")),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
     }
 }
 
@@ -101,6 +133,12 @@ pub(super) struct SymState {
     slices: BTreeMap<String, (String, HostScalarTy)>,
 }
 
+pub(super) struct LoopFrame {
+    keep_vars: BTreeSet<String>,
+    breaks: Vec<SymState>,
+    continues: Vec<SymState>,
+}
+
 pub(super) struct VcBuilder<'a> {
     pub(super) spec: &'a HostSpecModule,
     pub(super) proc_def: &'a HostProcDef,
@@ -109,9 +147,11 @@ pub(super) struct VcBuilder<'a> {
     pub(super) uses_fp: bool,
     obligations: Vec<(String, String)>,
     pub(super) probe_return_paths: Option<Vec<(String, String)>>,
-    arr_bases: BTreeMap<String, BTreeSet<String>>,
-    trusted_fk_bases: BTreeSet<String>,
-    trusted_domain_bases: BTreeSet<String>,
+    pub(super) arr_bases: BTreeMap<String, BTreeSet<String>>,
+    pub(super) trusted_fk_bases: BTreeSet<String>,
+    pub(super) trusted_domain_bases: BTreeSet<String>,
+    pub(super) trusted_range_bases: BTreeSet<String>,
+    pub(super) loop_stack: Vec<LoopFrame>,
 }
 
 impl<'a> VcBuilder<'a> {
@@ -338,6 +378,9 @@ impl<'a> VcBuilder<'a> {
                 if fd.domain.is_some() {
                     self.trusted_domain_bases.insert(ha.clone());
                 }
+                if fd.has_range() {
+                    self.trusted_range_bases.insert(ha.clone());
+                }
             }
             st.cols.insert(col.to_string(), (ha, ty));
         }
@@ -431,6 +474,20 @@ impl<'a> VcBuilder<'a> {
                                                 "(assert (=> {active_pc} {dp}))"
                                             );
                                         }
+                                    }
+                                }
+                            }
+                        }
+                        if self.trusted_range_bases.contains(&base) {
+                            if let Some(fd) = self.target_table().find_field(col) {
+                                if let Some(rp) = smt_field_range_pred(&base_sel, *ty, fd) {
+                                    if active_pc == "true" {
+                                        let _ = writeln!(self.decls, "(assert {rp})");
+                                    } else {
+                                        let _ = writeln!(
+                                            self.decls,
+                                            "(assert (=> {active_pc} {rp}))"
+                                        );
                                     }
                                 }
                             }
@@ -1040,6 +1097,13 @@ impl<'a> VcBuilder<'a> {
                             );
                         }
                     }
+                    if let Some(rp) = smt_field_range_pred(&val_s, *ty, fd) {
+                        self.record_violation(
+                            &cur_pc,
+                            format!("range_integrity_write:{col}"),
+                            &smt_not(&rp),
+                        );
+                    }
                 }
                 let (old_arr, _) = &st.cols[col];
                 let sort = format!("(Array (_ BitVec 32) {})", smt_sort(*ty));
@@ -1403,7 +1467,8 @@ impl<'a> VcBuilder<'a> {
                 }
 
                 if let Some(k) = max_iters.filter(|&k| k <= 32 && invariants.is_empty()) {
-                    let outer_vars: Vec<String> = st.vars.keys().cloned().collect();
+                    let outer_keep: BTreeSet<String> = st.vars.keys().cloned().collect();
+                    let mut all_breaks: Vec<SymState> = Vec::new();
                     for step in 0..k {
                         if st.pc == "false" {
                             break;
@@ -1422,13 +1487,28 @@ impl<'a> VcBuilder<'a> {
                         let mut t_st = st.clone();
                         t_st.pc = self.bind_def("pc_lp", "Bool", &smt_and(&step_pc, &in_loop));
                         t_st.vars.insert(ivar.clone(), (cur_i, HostScalarTy::U32));
+                        self.loop_stack.push(LoopFrame {
+                            keep_vars: outer_keep.clone(),
+                            breaks: Vec::new(),
+                            continues: Vec::new(),
+                        });
                         self.exec_block(body, &mut t_st);
-                        t_st.vars.retain(|vn, _| outer_vars.contains(vn));
+                        let frame = self.loop_stack.pop().expect("balanced loop_stack");
+                        t_st.vars.retain(|vn, _| outer_keep.contains(vn));
+                        for c_st in frame.continues {
+                            let cond_c = t_st.pc.clone();
+                            t_st = self.merge_states(&cond_c, &t_st, &c_st);
+                        }
+                        all_breaks.extend(frame.breaks);
 
                         let mut e_st = st.clone();
                         e_st.pc =
                             self.bind_def("pc_sk", "Bool", &smt_and(&step_pc, &smt_not(&in_loop)));
                         *st = self.merge_states(&in_loop, &t_st, &e_st);
+                    }
+                    for b_st in all_breaks {
+                        let cond_s = st.pc.clone();
+                        *st = self.merge_states(&cond_s, st, &b_st);
                     }
                     return;
                 }
@@ -1471,6 +1551,7 @@ impl<'a> VcBuilder<'a> {
                     &mut mut_slices,
                 );
 
+                let mut had_breaks = false;
                 {
                     let mut step_st = st.clone();
                     self.havoc_loop_targets(&mut step_st, "havoc", &mut_vars, &mut_outs, &mut_cols, &mut_fks, &mut_slices);
@@ -1480,6 +1561,7 @@ impl<'a> VcBuilder<'a> {
                     step_st
                         .vars
                         .insert(ivar.clone(), (ivar_sym.clone(), HostScalarTy::U32));
+                    let ind_keep: BTreeSet<String> = step_st.vars.keys().cloned().collect();
                     let in_rng = self.bind_def(
                         "ind_rng",
                         "Bool",
@@ -1493,7 +1575,18 @@ impl<'a> VcBuilder<'a> {
                     }
                     step_st.pc =
                         self.bind_def("pc_ind", "Bool", &smt_and(&inv_eval_pc, &inv_conj));
+                    self.loop_stack.push(LoopFrame {
+                        keep_vars: ind_keep.clone(),
+                        breaks: Vec::new(),
+                        continues: Vec::new(),
+                    });
                     self.exec_block(body, &mut step_st);
+                    let frame = self.loop_stack.pop().expect("balanced loop_stack");
+                    step_st.vars.retain(|vn, _| ind_keep.contains(vn));
+                    for c_st in frame.continues {
+                        let cond_c = step_st.pc.clone();
+                        step_st = self.merge_states(&cond_c, &step_st, &c_st);
+                    }
 
                     if step_st.pc != "false" {
                         let next_i = self.bind_def(
@@ -1514,19 +1607,74 @@ impl<'a> VcBuilder<'a> {
                             );
                         }
                     }
+
+                    if !frame.breaks.is_empty() {
+                        had_breaks = true;
+                        let mut brk_iter = frame.breaks.into_iter();
+                        let mut brk_st = brk_iter.next().unwrap();
+                        for b_st in brk_iter {
+                            let cond_b = brk_st.pc.clone();
+                            brk_st = self.merge_states(&cond_b, &brk_st, &b_st);
+                        }
+                        if brk_st.pc != "false" {
+                            let brk_pc = brk_st.pc.clone();
+                            for (ii, inv) in invariants.iter().enumerate() {
+                                let ok = self.eval_expr(inv, &brk_st, &brk_pc);
+                                self.record_violation(
+                                    &brk_pc,
+                                    format!("for_invariant_break#{ii}"),
+                                    &smt_not(&ok),
+                                );
+                            }
+                        }
+                    }
                 }
 
                 let outer_vars: Vec<String> = st.vars.keys().cloned().collect();
                 self.havoc_loop_targets(st, "post", &mut_vars, &mut_outs, &mut_cols, &mut_fks, &mut_slices);
-                st.vars
-                    .insert(ivar.clone(), (eff_end, HostScalarTy::U32));
-                let mut post_inv = "true".to_string();
+                let mut post_inv = if had_breaks {
+                    let exit_ivar =
+                        self.declare_sym_scalar(&format!("exit_{ivar}"), HostScalarTy::U32);
+                    let exit_rng = self.bind_def(
+                        "exit_rng",
+                        "Bool",
+                        &format!("(and (bvuge {exit_ivar} {s_s}) (bvule {exit_ivar} {eff_end}))"),
+                    );
+                    st.vars
+                        .insert(ivar.clone(), (exit_ivar, HostScalarTy::U32));
+                    exit_rng
+                } else {
+                    st.vars
+                        .insert(ivar.clone(), (eff_end, HostScalarTy::U32));
+                    "true".to_string()
+                };
                 for inv in invariants {
-                    let ok = self.eval_expr(inv, st, &cur_pc);
+                    let eval_pc = smt_and(&cur_pc, &post_inv);
+                    let ok = self.eval_expr(inv, st, &eval_pc);
                     post_inv = smt_and(&post_inv, &ok);
                 }
                 st.vars.retain(|vn, _| outer_vars.contains(vn));
                 st.pc = self.bind_def("pc_post_for", "Bool", &smt_and(&cur_pc, &post_inv));
+            }
+            ProcStmt::Break => {
+                if cur_pc != "false" {
+                    if let Some(frame) = self.loop_stack.last_mut() {
+                        let mut b_st = st.clone();
+                        b_st.vars.retain(|vn, _| frame.keep_vars.contains(vn));
+                        frame.breaks.push(b_st);
+                    }
+                }
+                st.pc = "false".to_string();
+            }
+            ProcStmt::Continue => {
+                if cur_pc != "false" {
+                    if let Some(frame) = self.loop_stack.last_mut() {
+                        let mut c_st = st.clone();
+                        c_st.vars.retain(|vn, _| frame.keep_vars.contains(vn));
+                        frame.continues.push(c_st);
+                    }
+                }
+                st.pc = "false".to_string();
             }
             ProcStmt::Return(ret_opt) => {
                 if let Some(ref mut rps) = self.probe_return_paths {
@@ -1659,7 +1807,11 @@ fn collect_modified_targets(
                 collect_modified_targets(spec, then_body, vars, outs, cols, fks, slices);
                 collect_modified_targets(spec, else_body, vars, outs, cols, fks, slices);
             }
-            ProcStmt::Let { .. } | ProcStmt::VarDecl { .. } | ProcStmt::Return(_) => {}
+            ProcStmt::Let { .. }
+            | ProcStmt::VarDecl { .. }
+            | ProcStmt::Break
+            | ProcStmt::Continue
+            | ProcStmt::Return(_) => {}
         }
     }
 }
@@ -1679,6 +1831,8 @@ pub(super) fn init_proc_vc<'a>(
         arr_bases: BTreeMap::new(),
         trusted_fk_bases: BTreeSet::new(),
         trusted_domain_bases: BTreeSet::new(),
+        trusted_range_bases: BTreeSet::new(),
+        loop_stack: Vec::new(),
     };
 
     let target_tbl = spec
@@ -1769,6 +1923,9 @@ pub(super) fn init_proc_vc<'a>(
         }
         if fd.domain.is_some() {
             vc.trusted_domain_bases.insert(arr.clone());
+        }
+        if fd.has_range() {
+            vc.trusted_range_bases.insert(arr.clone());
         }
         st.cols.insert(cname.clone(), (arr, cty));
     }

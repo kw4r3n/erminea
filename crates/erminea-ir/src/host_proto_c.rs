@@ -708,6 +708,49 @@ fn emit_c11_header_preamble(
     out.push_str("#include <string.h>\n\n");
 }
 
+fn emit_field_c_assert_guard(
+    spec: &HostSpecModule,
+    f: &HostFieldDef,
+    s: erminea_spec::host_proto::HostScalarTy,
+) -> String {
+    let mut guard = String::new();
+    if let Some(ft_nm) = &f.fk_target {
+        let ft_cap = spec.find_foreign_table(ft_nm).unwrap().cap;
+        let _ = write!(guard, "assert(val < {ft_cap}u); ");
+    }
+    if let Some(dom) = &f.domain {
+        match dom {
+            erminea_spec::ColDomain::Enum { variants, .. } => {
+                let _ = write!(guard, "assert((uint64_t)val < {}ull); ", variants.len());
+            }
+            erminea_spec::ColDomain::Bitflags { all_mask, .. } => {
+                let _ = write!(guard, "assert(((uint64_t)val & ~{all_mask}ull) == 0ull); ");
+            }
+        }
+    }
+    if let Some((lo, hi)) = f.int_range {
+        if s.is_signed_int() {
+            let lo_i = lo as i64;
+            let hi_i = hi as i64;
+            let _ = write!(
+                guard,
+                "assert((int64_t)val >= {lo_i}ll && (int64_t)val <= {hi_i}ll); "
+            );
+        } else {
+            let lo_u = lo as u64;
+            let hi_u = hi as u64;
+            let _ = write!(
+                guard,
+                "assert((uint64_t)val >= {lo_u}ull && (uint64_t)val <= {hi_u}ull); "
+            );
+        }
+    }
+    if let Some((lo, hi)) = f.f32_range() {
+        let _ = write!(guard, "assert(val >= {lo:?}f && val <= {hi:?}f); ");
+    }
+    guard
+}
+
 fn emit_single_owner_accessors_and_passes(
     out: &mut String,
     spec: &HostSpecModule,
@@ -722,21 +765,7 @@ fn emit_single_owner_accessors_and_passes(
     for f in &tbl.fields {
         if let HostFieldTy::Scalar(s) = f.ty {
             let acc = field_access_expr(mode, &f.name, "idx");
-            let mut guard = String::new();
-            if let Some(ft_nm) = &f.fk_target {
-                let ft_cap = spec.find_foreign_table(ft_nm).unwrap().cap;
-                let _ = write!(guard, "assert(val < {ft_cap}u); ");
-            }
-            if let Some(dom) = &f.domain {
-                match dom {
-                    erminea_spec::ColDomain::Enum { variants, .. } => {
-                        let _ = write!(guard, "assert((uint64_t)val < {}ull); ", variants.len());
-                    }
-                    erminea_spec::ColDomain::Bitflags { all_mask, .. } => {
-                        let _ = write!(guard, "assert(((uint64_t)val & ~{all_mask}ull) == 0ull); ");
-                    }
-                }
-            }
+            let guard = emit_field_c_assert_guard(spec, f, s);
             let _ = writeln!(
                 out,
                 "static inline {} {tname}_get_{}(const {tname} *t, uint32_t idx) {{ return {acc}; }}",
@@ -921,15 +950,10 @@ fn emit_single_owner_accessors_and_passes(
                         }
                     }
                 };
-                let fk_guard = if let Some(ft_nm) = &f.fk_target {
-                    let ft_cap = spec.find_foreign_table(ft_nm).unwrap().cap;
-                    format!("assert(val < {ft_cap}u); ")
-                } else {
-                    String::new()
-                };
+                let guard = emit_field_c_assert_guard(spec, f, s);
                 let _ = writeln!(
                     out,
-                    "static inline void {prefix}_{}_set_{fname}(const {view_ty} *v, uint32_t idx, {} val) {{ {fk_guard}{expr} = val; }}",
+                    "static inline void {prefix}_{}_set_{fname}(const {view_ty} *v, uint32_t idx, {} val) {{ {guard}{expr} = val; }}",
                     pass.name,
                     s.c_type()
                 );

@@ -1000,6 +1000,12 @@ fn emit_proc_stmts_c(
                 );
                 let _ = writeln!(out, "{pad}}}");
             }
+            ProcStmt::Break => {
+                let _ = writeln!(out, "{pad}break;");
+            }
+            ProcStmt::Continue => {
+                let _ = writeln!(out, "{pad}continue;");
+            }
             ProcStmt::Return(ret_opt) => match (ret_opt, proc_def.ret_ty) {
                 (Some(ret_e), ProcRetTy::Scalar(rty)) => {
                     let mut pre = String::new();
@@ -1151,8 +1157,11 @@ pub fn emit_host_procs_c11(
     out.push_str("static inline bool erminea_eq_ascii_ci(const uint8_t *s, uint32_t off, uint32_t n, const uint8_t *pat_low, uint32_t pat_len) { if (n != pat_len) return false; for (uint32_t i = 0u; i < pat_len; ++i) { uint8_t b = s[off + i]; if (b >= (uint8_t)'A' && b <= (uint8_t)'Z') b = (uint8_t)(b + 32u); if (b != pat_low[i]) return false; } return true; }\n");
     out.push_str("static inline bool erminea_starts_with(const uint8_t *s, uint32_t s_len, uint32_t off, const void *pat, uint32_t pat_len) { return (off <= s_len) && ((s_len - off) >= pat_len) && (pat_len == 0u || memcmp(s + off, pat, pat_len) == 0); }\n");
     out.push_str("static inline bool erminea_starts_with_ci(const uint8_t *s, uint32_t s_len, uint32_t off, const uint8_t *pat_low, uint32_t pat_len) { return (off <= s_len) && ((s_len - off) >= pat_len) && erminea_eq_ascii_ci(s, off, pat_len, pat_low, pat_len); }\n");
+    out.push_str("#ifndef ERMINEA_SLICE_HELPERS_DEFINED\n#define ERMINEA_SLICE_HELPERS_DEFINED\n");
+    out.push_str("static inline const uint8_t *erminea_u8_slice(const void *ptr, size_t len) { static const uint8_t empty = 0u; return (ptr != NULL && len > 0u) ? (const uint8_t *)ptr : &empty; }\n");
     out.push_str("static inline bool erminea_u32_slice_len(const void *ptr, size_t len, uint32_t *out_len) { if (out_len == NULL) return false; if (len > (size_t)0xFFFFFFFFu || (len > 0u && ptr == NULL)) { *out_len = 0u; return false; } *out_len = (uint32_t)len; return true; }\n");
     out.push_str("static inline bool erminea_u32_mut_cap(void *ptr, size_t cap, uint32_t *out_cap) { if (out_cap == NULL) return false; if (cap > (size_t)0xFFFFFFFFu || (cap > 0u && ptr == NULL)) { *out_cap = 0u; return false; } *out_cap = (uint32_t)cap; return true; }\n");
+    out.push_str("#endif /* ERMINEA_SLICE_HELPERS_DEFINED */\n");
     out.push_str("#endif /* ERMINEA_PROC_HELPERS_DEFINED */\n\n");
 
     let prefix = &spec.name;

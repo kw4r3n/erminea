@@ -465,7 +465,7 @@ fn mcp_roundtrip_newline_and_content_length_framing() {
     assert_eq!(lines.len(), 4, "notification must emit no reply; got:\n{stdout}");
     let r2 = parse_json(lines[1]).unwrap();
     let tools = r2.get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 9);
     let r4 = parse_json(lines[3]).unwrap();
     assert_eq!(
         r4.get("result").and_then(|r| r.get("isError")).and_then(JsonValue::as_bool),
@@ -1514,4 +1514,585 @@ int main(void) {
         &[],
         &[],
     );
+}
+
+
+#[test]
+fn range_break_continue_out_probe_check_and_mcp_extensions() {
+    let tmp = TempDir::new("erminea_step1to4");
+
+    // 1. Reject host_spec field range that excludes zero (violates memset-0 init soundness)
+    let bad_zero_range = tmp.path().join("bad_zero.spec.ermn");
+    fs::write(
+        &bad_zero_range,
+        r#"
+        (host_spec bad_zero
+          (table T (cap 8) (field w i32 (range 1 100)))
+          (context rt (forbid alloc))
+          (single_owner (target T)
+            (proc p (ctx rt) (read w) (params (i u32)) (returns i32)
+              (requires { i < table_cap })
+              (return { w[i] }))))
+        "#,
+    )
+    .unwrap();
+    let bad_z_out = Command::new(erminea_bin())
+        .args(["prove-host"])
+        .arg(&bad_zero_range)
+        .output()
+        .unwrap();
+    assert!(
+        !bad_z_out.status.success(),
+        "range excluding 0 must be rejected statically"
+    );
+
+    // 2. Reject out-of-range write on `(range 0 100)` column & broken invariant at `(break)`
+    let bad_write_and_break = tmp.path().join("bad_wb.spec.ermn");
+    fs::write(
+        &bad_write_and_break,
+        r#"
+        (host_spec bad_wb
+          (table T (cap 8) (field x i32 (range 0 100)))
+          (context rt (forbid alloc))
+          (single_owner (target T)
+            (proc oob_range (ctx rt) (write x) (params (i u32)) (returns void)
+              (requires { i < table_cap })
+              (set_col x i 101))
+            (proc unsound_break (ctx rt) (params (n u32)) (returns u32)
+              (requires { n <= 16 })
+              (ensures { result == n })
+              (var acc u32 0)
+              (for k 0 n
+                (invariant { acc == k })
+                (when { k == 2 }
+                  (break))
+                (set_var acc { acc + 1 }))
+              (return acc))))
+        "#,
+    )
+    .unwrap();
+    let bad_wb_out = Command::new(erminea_bin())
+        .args(["prove-host"])
+        .arg(&bad_write_and_break)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!bad_wb_out.status.success());
+    let bad_wb_stdout = String::from_utf8_lossy(&bad_wb_out.stdout);
+    assert!(
+        bad_wb_stdout.contains("range_integrity_write:x"),
+        "expected range_integrity_write:x failure, got: {bad_wb_stdout}"
+    );
+    assert!(
+        bad_wb_stdout.contains("ensures_postcondition"),
+        "expected unsound break postcondition failure, got: {bad_wb_stdout}"
+    );
+    let chk_bad = Command::new(erminea_bin())
+        .args(["check"])
+        .arg(&bad_write_and_break)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!chk_bad.status.success());
+    let chk_bad_s = String::from_utf8_lossy(&chk_bad.stdout);
+    assert!(
+        chk_bad_s.contains("failed_obligations")
+            && chk_bad_s.contains("oob_range")
+            && chk_bad_s.contains("unsound_break"),
+        "expected failed_obligations in check JSON, got: {chk_bad_s}"
+    );
+
+    // 2b. Reject conflicting `(range ...)` with `(enum)` / `(fk)` / `(protocol)` writes,
+    //     and `(break)`/`(continue)` outside `(for ...)`.
+    let static_rejects = [
+        (
+            "range_enum_conflict.spec.ermn",
+            r#"(host_spec r_enum
+              (enum E A B)
+              (table T (cap 8) (field k u8 (enum E) (range 0 5)))
+              (context rt (forbid alloc))
+              (single_owner (target T)
+                (proc p (ctx rt) (read k) (params (i u32)) (returns u8)
+                  (requires { i < table_cap }) (return { k[i] }))))"#,
+        ),
+        (
+            "range_fk_conflict.spec.ermn",
+            r#"(host_spec r_fk
+              (foreign_table Ft (cap 4) (field v u32))
+              (table T (cap 8) (field f u32 (fk Ft) (range 0 4)))
+              (context rt (forbid alloc))
+              (single_owner (target T)
+                (proc p (ctx rt) (read f) (params (i u32)) (returns u32)
+                  (requires { i < table_cap }) (return { f[i] }))))"#,
+        ),
+        (
+            "range_f32_inexact_const.spec.ermn",
+            r#"(host_spec r_f32_inexact
+              (const BIG_I u32 16777217)
+              (table T (cap 8) (field g f32 (range 0 BIG_I)))
+              (context rt (forbid alloc))
+              (single_owner (target T)
+                (proc p (ctx rt) (read g) (params (i u32)) (returns f32)
+                  (requires { i < table_cap }) (return { g[i] }))))"#,
+        ),
+        (
+            "range_proto_write.spec.ermn",
+            r#"(host_spec r_proto
+              (table T (cap 4) (field state u32) (field gen u32) (field x i32 (range 0 10)))
+              (context rt (forbid alloc))
+              (protocol P (target T) (state_field state) (gen_field gen) (proof_slots 2)
+                (states Empty Ready)
+                (step write_x (ctx rt) (from Empty) (to Ready) (write x))))"#,
+        ),
+        (
+            "break_outside_for.spec.ermn",
+            r#"(host_spec brk_out
+              (context rt (forbid alloc))
+              (single_owner (target none)
+                (proc p (ctx rt) (params (x u32)) (returns u32) (break) (return x))))"#,
+        ),
+        (
+            "continue_outside_for.spec.ermn",
+            r#"(host_spec cont_out
+              (context rt (forbid alloc))
+              (single_owner (target none)
+                (proc p (ctx rt) (params (x u32)) (returns u32) (continue) (return x))))"#,
+        ),
+    ];
+    for (fname, src) in static_rejects {
+        let p = tmp.path().join(fname);
+        fs::write(&p, src).unwrap();
+        let out = Command::new(erminea_bin())
+            .args(["prove-host"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected static rejection for `{fname}`, stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2c. SMT rejection for `(break)` violating loop invariant and leaving `(out ...)` uninitialized
+    let bad_break_inv_out = tmp.path().join("bad_brk_io.spec.ermn");
+    fs::write(
+        &bad_break_inv_out,
+        r#"
+        (host_spec bad_brk_io
+          (context rt (forbid alloc))
+          (single_owner (target none)
+            (proc brk_inv (ctx rt) (params (n u32)) (returns u32)
+              (requires { n <= 16 })
+              (var acc u32 0)
+              (for k 0 n
+                (invariant { acc == k })
+                (set_var acc { acc + 1 })
+                (when { k == 2 }
+                  (break)))
+              (return acc))
+            (proc brk_uninit (ctx rt) (params (n u32) (o (out u32))) (returns void)
+              (requires { n <= 8 })
+              (for k 0 n
+                (max_iters 8)
+                (when { k == 1 }
+                  (break))
+                (set_out o k)))))
+        "#,
+    )
+    .unwrap();
+    let bad_bio = Command::new(erminea_bin())
+        .args(["prove-host"])
+        .arg(&bad_break_inv_out)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!bad_bio.status.success());
+    let bad_bio_s = String::from_utf8_lossy(&bad_bio.stdout);
+    assert!(
+        bad_bio_s.contains("for_invariant_break"),
+        "expected for_invariant_break, got: {bad_bio_s}"
+    );
+    assert!(
+        bad_bio_s.contains("out_uninitialized_on_return:o"),
+        "expected out_uninitialized_on_return:o, got: {bad_bio_s}"
+    );
+
+    // 3. Valid `(range lo hi)` (int + f32), `(break)`/`(continue)` (unrolled, inductive, nested),
+    //    multi-output `(out ...)` determinism probe, C11 UBSan run, `erminea check` dir walk, and MCP extensions
+    let check_dir = tmp.path().join("check_dir");
+    fs::create_dir_all(&check_dir).unwrap();
+    let good_spec = check_dir.join("good_ext.spec.ermn");
+    fs::write(
+        &good_spec,
+        r#"
+;; Multi-feature verification spec
+(host_spec good_ext
+  (const MAX_COORD i32 1000000)
+  (table Grid (cap 16)
+    (field x i32 (range -1000 MAX_COORD))
+    (field w i32 (range 0 MAX_W))
+    (field gain f32 (range 0.0 0.4999)))
+  (const MAX_W i32 1000000)
+  (context rt (forbid alloc lock syscall))
+  (single_owner (target Grid)
+    (proc divmod_exact (ctx rt)
+      (params (a u32) (b u32) (out_q (out u32)) (out_r (out u32)))
+      (returns void)
+      (requires { b > 0 })
+      (ensures  { out_q == a / b && out_r == a % b })
+      (set_out out_q { a / b })
+      (set_out out_r { a % b }))
+
+    (proc out_under (ctx rt)
+      (params (a u32) (out_v (out u32)))
+      (returns u8)
+      (requires { a < 100 })
+      (ensures  { result == 1 && out_v >= a })
+      (set_out out_v { a + 1 })
+      (return 1))
+
+    (proc span_right_edge (ctx rt)
+      (read x w)
+      (params (idx u32))
+      (returns i32)
+      (requires { idx < table_cap })
+      (ensures  { result >= -1000 && result <= 2000000 })
+      ;; No clamp_i32 needed: x and w ranges prevent i32 signed overflow!
+      (return { x[idx] + w[idx] }))
+
+    (proc scan_until_delim_inductive (ctx rt)
+      (params (src (slice u8 len)) (len u32) (delim u8) (skip_ch u8) (out_count (out u32)))
+      (returns u32)
+      (requires { len <= 4096 })
+      (ensures  { result <= len && out_count <= result })
+      (var cur u32 0)
+      (var cnt u32 0)
+      (for step 0 len
+        (invariant { cur == step && cur <= len && cnt <= cur })
+        (let b u8 { src[step] })
+        (when { b == delim }
+          (break))
+        (when { b == skip_ch }
+          (set_var cur { step + 1 })
+          (continue))
+        (set_var cnt { cnt + 1 })
+        (set_var cur { step + 1 }))
+      (set_out out_count cnt)
+      (return cur))
+
+    (proc scan_unrolled_break (ctx rt)
+      (params (src (slice u8 len)) (len u32))
+      (returns u32)
+      (requires { len <= 8 })
+      (ensures  { result <= len })
+      (var pos u32 0)
+      (for i 0 len
+        (max_iters 8)
+        (when { src[i] == ':' }
+          (break))
+        (set_var pos { i + 1 }))
+      (return pos))
+
+    (proc scan_unrolled_continue (ctx rt)
+      (params (src (slice u8 len)) (len u32) (skip_ch u8))
+      (returns u32)
+      (requires { len <= 4 })
+      (ensures  { result <= len })
+      (var kept u32 0)
+      (for i 0 len
+        (max_iters 4)
+        (when { src[i] == skip_ch }
+          (continue))
+        (set_var kept { kept + 1 }))
+      (return kept))
+
+    (proc nested_for_ctrl (ctx rt)
+      (params (rows u32) (cols u32))
+      (returns u32)
+      (requires { rows <= 4 && cols <= 4 })
+      (ensures  { result <= 16 })
+      (var total u32 0)
+      (for r 0 rows
+        (max_iters 4)
+        (when { r == 2 }
+          (continue))
+        (for c 0 cols
+          (max_iters 4)
+          (when { c == 2 }
+            (break))
+          (set_var total { total + 1 })))
+      (return total))))
+"#,
+    )
+    .unwrap();
+
+    // Broken companion schedule must FAIL `erminea check`, not be silently skipped!
+    let comp_sched = check_dir.join("good_ext.sched.ermn");
+    fs::write(&comp_sched, "(host_schedule broken").unwrap();
+    let bad_sched_chk = Command::new(erminea_bin())
+        .args(["check"])
+        .arg(&check_dir)
+        .args(["--no-probe", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_sched_chk.status.success(),
+        "broken companion schedule must fail check, got: {}",
+        String::from_utf8_lossy(&bad_sched_chk.stdout)
+    );
+
+    // Fix companion schedule, format via MCP `erminea_fmt`, and run `erminea_check` on directory
+    fs::write(&comp_sched, "(host_schedule good_ext_soa (layout Grid (mode soa)))\n").unwrap();
+    let spec_s = good_spec.to_string_lossy().into_owned();
+    let sched_s = comp_sched.to_string_lossy().into_owned();
+    let dir_s = check_dir.to_string_lossy().into_owned();
+    let mcp_reqs = [
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"erminea_fmt","arguments":{{"paths":["{spec_s}","{sched_s}"]}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"erminea_check","arguments":{{"paths":["{dir_s}"],"fmt_check":true}}}}}}"#
+        ),
+    ];
+    let mut mcp_child = Command::new(erminea_bin())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = mcp_child.stdin.take().unwrap();
+        for r in &mcp_reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let mcp_out = mcp_child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let mcp_lines: Vec<&str> = std::str::from_utf8(&mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(mcp_lines.len(), 2);
+    let r_check = parse_json(mcp_lines[1]).unwrap();
+    assert_eq!(
+        r_check
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(false),
+        "MCP erminea_check failed: {}",
+        mcp_lines[1]
+    );
+
+    // Verify `probe` marks `divmod_exact` deterministic and `out_under` under_constrained
+    let pr_out = Command::new(erminea_bin())
+        .args(["probe"])
+        .arg(&good_spec)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(pr_out.status.success());
+    let pr_json = parse_json(&String::from_utf8_lossy(&pr_out.stdout)).unwrap();
+    let items = pr_json.get("items").and_then(JsonValue::as_array).unwrap();
+    let find_post_status = |pname: &str| -> String {
+        items
+            .iter()
+            .find(|it| {
+                it.get("name").and_then(JsonValue::as_str) == Some(pname)
+                    && it.get("kind").and_then(JsonValue::as_str) == Some("proc_postcondition")
+            })
+            .and_then(|it| it.get("status"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    assert_eq!(find_post_status("proc::divmod_exact"), "deterministic");
+    assert_eq!(find_post_status("proc::out_under"), "under_constrained");
+
+    // Verify synthetic autotune handles `f32 (range 0.0 0.4999)` across all 4096 residues (hits 0xFFF)
+    let f32_spec = tmp.path().join("f32_rng.spec.ermn");
+    fs::write(
+        &f32_spec,
+        r#"(host_spec f32_rng
+          (table G (cap 4096)
+            (field gain f32 (range 0.0 0.4999)))
+          (context rt (forbid alloc))
+          (single_owner (target G)
+            (pass touch (ctx rt) (read gain))))"#,
+    )
+    .unwrap();
+    let f32_tune = Command::new(erminea_bin())
+        .args(["autotune-host"])
+        .arg(&f32_spec)
+        .args(["--trials", "1", "--no-loop-tune", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        f32_tune.status.success(),
+        "f32 range autotune failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&f32_tune.stdout),
+        String::from_utf8_lossy(&f32_tune.stderr)
+    );
+
+    // Verify external autotune flags: reject `--build-cmd` without `--bench-cmd`,
+    // reject non-finite metric (restoring previous header), and accept valid external bench.
+    let ext_hdr = tmp.path().join("ext_tuned.h");
+    fs::write(&ext_hdr, "/* prev */\n").unwrap();
+    let bad_flags = Command::new(erminea_bin())
+        .args(["autotune-host"])
+        .arg(&good_spec)
+        .args(["--build-cmd", "true", "--trials", "1", "--json"])
+        .output()
+        .unwrap();
+    assert!(!bad_flags.status.success());
+
+    let nan_tune = Command::new(erminea_bin())
+        .args(["autotune-host"])
+        .arg(&good_spec)
+        .args(["--header-out"])
+        .arg(&ext_hdr)
+        .args([
+            "--build-cmd",
+            "true",
+            "--bench-cmd",
+            "echo lat_us=nan",
+            "--metric",
+            "lat_us",
+            "--trials",
+            "1",
+            "--no-loop-tune",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!nan_tune.status.success());
+    assert_eq!(fs::read_to_string(&ext_hdr).unwrap(), "/* prev */\n");
+
+    let ext_ok = Command::new(erminea_bin())
+        .args(["autotune-host"])
+        .arg(&good_spec)
+        .args(["--header-out"])
+        .arg(&ext_hdr)
+        .args([
+            "--build-cmd",
+            "true",
+            "--bench-cmd",
+            "echo lat_us=1.25",
+            "--metric",
+            "lat_us",
+            "--trials",
+            "1",
+            "--no-loop-tune",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ext_ok.status.success(),
+        "external autotune failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ext_ok.stdout),
+        String::from_utf8_lossy(&ext_ok.stderr)
+    );
+    let ext_json = parse_json(&String::from_utf8_lossy(&ext_ok.stdout)).unwrap();
+    assert_eq!(
+        ext_json.get("winner_score").and_then(JsonValue::as_f64),
+        Some(1.25)
+    );
+    assert!(ext_json.get("winner").and_then(JsonValue::as_str).is_some());
+
+    let ext_hdr_s = ext_hdr.to_string_lossy().into_owned();
+    let mcp_metric_req = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"erminea_autotune_host","arguments":{{"spec_path":"{spec_s}","header_out":"{ext_hdr_s}","build_cmd":"true","bench_cmd":"echo lat_us=1.5","metric":["lat_us"],"trials":1,"no_loop_tune":true}}}}}}"#
+    );
+    let mut mcp_metric_out = Vec::new();
+    erminea_cli::handle_mcp_stream(mcp_metric_req.as_bytes(), &mut mcp_metric_out)
+        .expect("mcp autotune metric array");
+    let mcp_metric_json = parse_json(std::str::from_utf8(&mcp_metric_out).unwrap()).unwrap();
+    assert_eq!(
+        mcp_metric_json
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(false),
+        "MCP erminea_autotune_host metric array failed: {}",
+        String::from_utf8_lossy(&mcp_metric_out)
+    );
+
+    // Emit C11 header and run under clang -fsanitize=address,undefined
+    let hdr_path = tmp.path().join("good_ext.h");
+    let emit_out = Command::new(erminea_bin())
+        .args(["emit-host-c"])
+        .arg(&good_spec)
+        .arg(&hdr_path)
+        .output()
+        .unwrap();
+    assert!(emit_out.status.success());
+    let hdr_text = fs::read_to_string(&hdr_path).unwrap();
+    assert!(
+        hdr_text.contains("ERMINEA_SLICE_HELPERS_DEFINED") && !hdr_text.contains("ERMINEA_GLUE_H"),
+        "expected ERMINEA_SLICE_HELPERS_DEFINED and no ERMINEA_GLUE_H in emitted header"
+    );
+
+    let c_driver = tmp.path().join("driver.c");
+    let bin_driver = tmp.path().join("driver_bin");
+    fs::write(
+        &c_driver,
+        r#"
+#include <assert.h>
+#include "good_ext.h"
+int main(void) {
+    Grid g;
+    good_ext_init(&g);
+    Grid_set_x(&g, 0u, -250);
+    Grid_set_w(&g, 0u, 750);
+    Grid_set_gain(&g, 0u, 0.4999f);
+    assert(good_ext_proc_span_right_edge(&g, 0u) == 500);
+    assert(Grid_get_gain(&g, 0u) <= 0.4999f);
+
+    uint32_t q = 0u, r = 0u;
+    good_ext_proc_divmod_exact(&g, 29u, 6u, &q, &r);
+    assert(q == 4u && r == 5u);
+
+    const uint8_t *empty_p = erminea_u8_slice(NULL, 0u);
+    assert(empty_p != NULL && empty_p[0] == 0u);
+
+    const uint8_t msg[] = "ab_cd:ef";
+    uint32_t cnt = 0u;
+    uint32_t stop = good_ext_proc_scan_until_delim_inductive(&g, msg, 8u, (uint8_t)':', (uint8_t)'_', &cnt);
+    assert(stop == 5u && cnt == 4u);
+    assert(good_ext_proc_scan_unrolled_break(&g, msg, 8u) == 5u);
+    assert(good_ext_proc_scan_unrolled_continue(&g, msg, 4u, (uint8_t)'_') == 3u);
+    /* rows=4 skips r==2 -> 3 rows; cols=4 breaks at c==2 -> 2 cols => 6 */
+    assert(good_ext_proc_nested_for_ctrl(&g, 4u, 4u) == 6u);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let cc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-I",
+        ])
+        .arg(tmp.path())
+        .arg(&c_driver)
+        .arg("-o")
+        .arg(&bin_driver)
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "clang ASan/UBSan failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin_driver).output().unwrap();
+    assert!(run.status.success());
 }
