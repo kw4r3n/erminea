@@ -37,7 +37,7 @@ extern "C" {
 #define ERMINEA_MAX_BINDINGS 28u
 #define ERMINEA_MAX_PARAMS   64u
 #define ERMINEA_MAX_REDUCES  8u
-#define ERMINEA_MAX_KERNELS  16u
+#define ERMINEA_MAX_KERNELS  32u
 
 typedef struct ErmineaMemRef1D {
     uint32_t *base_ptr;

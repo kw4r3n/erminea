@@ -195,7 +195,7 @@ function encodeScan3Pass(pass, ck, sbg, dynOff, scanNumWgs) {{
 }}
 
 export class {webgpu_class} {{
-  constructor(adapter, device, compiledKernels, adapterLabel, hasTimestamps) {{
+  constructor(adapter, device, compiledKernels, adapterLabel, hasTimestamps, isSoftwareAdapter = false) {{
     this.adapter = adapter;
     this.device = device;
     this.compiledKernels = compiledKernels;
@@ -205,6 +205,7 @@ export class {webgpu_class} {{
     this.finalizeLayout = compiledKernels[0].finalizeLayout;
     this.adapterLabel = adapterLabel;
     this.hasTimestamps = hasTimestamps;
+    this.isSoftwareAdapter = Boolean(isSoftwareAdapter);
     this._cache = null;
     this._pending = Promise.resolve();
     this.state = createInitialState();
@@ -255,6 +256,14 @@ export class {webgpu_class} {{
     const hasTimestamps = Boolean(device.features && device.features.has("timestamp-query"));
 
     const info = adapter.info ?? {{}};
+    const archLower = String(info.architecture ?? "").toLowerCase();
+    const descLower = String(info.description ?? "").toLowerCase();
+    const isSoftwareAdapter =
+      Boolean(adapter.isFallbackAdapter) ||
+      Boolean(info.isFallbackAdapter) ||
+      archLower.includes("swiftshader") ||
+      descLower.includes("swiftshader") ||
+      descLower.includes("llvmpipe");
     const adapterLabel = [info.vendor, info.architecture, info.description, info.device]
       .filter((s) => s && String(s).trim().length > 0)
       .join(" / ") || "WebGPU Adapter";
@@ -355,7 +364,8 @@ export class {webgpu_class} {{
       device,
       compiledKernels,
       adapterLabel,
-      hasTimestamps
+      hasTimestamps,
+      isSoftwareAdapter
     );
   }}
 

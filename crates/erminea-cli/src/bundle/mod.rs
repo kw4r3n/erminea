@@ -193,11 +193,11 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if spec.kernels.len() > 16 {
+    if spec.kernels.len() > 32 {
         crate::emit_cli_error(
             json_out,
             &format!(
-                "bundle limit exceeded: spec `{}` has {} kernels (max 16)",
+                "bundle limit exceeded: spec `{}` has {} kernels (max 32)",
                 spec.name,
                 spec.kernels.len()
             ),

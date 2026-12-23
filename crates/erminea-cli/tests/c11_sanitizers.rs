@@ -792,6 +792,8 @@ fn emit_bundle_multi_kernel_narrow_scan_pipeline_and_c11_ubsan() {
         "scanExtraBindings",
         "erminea_bundle_e2e_pipeline_two_step_pipe",
         "numReduces: 0",
+        "this.isSoftwareAdapter",
+        "swiftshader",
     ] {
         assert!(webgpu_mjs.contains(needle), "missing `{needle}` in _webgpu.mjs");
     }
@@ -853,6 +855,7 @@ int main(void) {
     erminea_rt_destroy(NULL);
     assert(erminea_select_backend(NULL, 64u, false, ERMINEA_BACKEND_AUTO) == ERMINEA_BACKEND_CPU);
     assert(bundle_e2e_init_static(&rt) == 0);
+    assert(ERMINEA_MAX_KERNELS == 32u);
     assert(rt.spec.num_kernels == 7u);
     assert(rt.spec.gpu_kernels[3].has_col_mutated_mask);
     assert((rt.spec.gpu_kernels[3].col_mutated_mask & 1u) == 0u);
