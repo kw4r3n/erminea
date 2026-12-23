@@ -109,6 +109,7 @@ pub struct CheckedCtrl {
     pub regions: Vec<CheckedRegion>,
     pub primary_policy_region: Option<usize>,
     pub unique_state_names: HashSet<String>,
+    pub unique_hold_tokens: HashSet<String>,
     pub summary: CtrlSummary,
 }
 
@@ -583,12 +584,25 @@ fn check_region_bfs(rdef: &RegionDef, region: &CheckedRegion) -> Result<(), Stri
             };
             let dst_leaf_idx = region.states[dst_sid].leaf_id.unwrap();
             edges[src_leaf_idx].push((tr.name.clone(), dst_leaf_idx));
-            for entered in region.path_down(lca_opt, dst_sid) {
-                for h in &region.states[entered].holds {
-                    let fb_id = region.name_to_id[&h.on_fail];
-                    let fb_leaf = region.states[fb_id].resolved_initial_leaf;
-                    let fb_leaf_idx = region.states[fb_leaf].leaf_id.unwrap();
-                    edges[src_leaf_idx].push((format!("{}:fail_{}", tr.name, h.tok), fb_leaf_idx));
+            let mut worklist = vec![(lca_opt, dst_sid)];
+            let mut seen_fb = HashSet::new();
+            seen_fb.insert((lca_opt, dst_sid));
+            while let Some((cur_lca, cur_dst)) = worklist.pop() {
+                for entered in region.path_down(cur_lca, cur_dst) {
+                    let est = &region.states[entered];
+                    for h in &est.holds {
+                        let fb_id = region.name_to_id[&h.on_fail];
+                        let fb_leaf = region.states[fb_id].resolved_initial_leaf;
+                        let fb_leaf_idx = region.states[fb_leaf].leaf_id.unwrap();
+                        edges[src_leaf_idx].push((format!("{}:fail_{}", tr.name, h.tok), fb_leaf_idx));
+                        let fb_lca = match est.parent {
+                            Some(p) => region.lca(p, fb_leaf),
+                            None => None,
+                        };
+                        if seen_fb.insert((fb_lca, fb_leaf)) {
+                            worklist.push((fb_lca, fb_leaf));
+                        }
+                    }
                 }
             }
         }
@@ -827,6 +841,19 @@ pub fn check_ctrl_spec(spec: CtrlSpec) -> Result<CheckedCtrl, String> {
         .filter_map(|(k, v)| (v == 1).then_some(k))
         .collect();
 
+    let mut hold_counts: HashMap<String, usize> = HashMap::new();
+    for reg in &checked_regions {
+        for st in &reg.states {
+            for h in &st.holds {
+                *hold_counts.entry(h.tok.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    let unique_hold_tokens: HashSet<String> = hold_counts
+        .into_iter()
+        .filter_map(|(k, v)| (v == 1).then_some(k))
+        .collect();
+
     let summary = CtrlSummary {
         states: checked_regions.iter().map(|r| r.states.len()).sum(),
         leaves: checked_regions.iter().map(|r| r.leaf_state_ids.len()).sum(),
@@ -845,6 +872,7 @@ pub fn check_ctrl_spec(spec: CtrlSpec) -> Result<CheckedCtrl, String> {
         regions: checked_regions,
         primary_policy_region,
         unique_state_names,
+        unique_hold_tokens,
         summary,
     })
 }

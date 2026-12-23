@@ -27,6 +27,41 @@ fn format_policy_lit(prefix: &str, ty: CtrlTy, val: &str, enums: &[EnumDef]) -> 
     }
 }
 
+fn range_cond(var: &str, lo: usize, hi: usize) -> String {
+    if lo == 0 {
+        format!("(unsigned){var} <= {hi}u")
+    } else {
+        format!("((unsigned){var} - {lo}u) <= ({hi}u - {lo}u)")
+    }
+}
+
+fn emit_preempt_guard(
+    out: &mut String,
+    prefix: &str,
+    pu: &str,
+    ridx: usize,
+    rs: &str,
+    p_start: usize,
+    p_count: usize,
+    tr_id_expr: &str,
+) {
+    if p_count == 0 {
+        return;
+    }
+    let _ = writeln!(out, "    _{prefix}_sync_preempts(c, env);");
+    let cond = (p_start..p_start + p_count)
+        .map(|slot| format!("c->_priv_preempt[{slot}]"))
+        .collect::<Vec<_>>()
+        .join(" || ");
+    let _ = writeln!(out, "    if ({cond}) {{");
+    let _ = writeln!(
+        out,
+        "        _{prefix}_trace_push(c, {ridx}u, {pu}_ERR_PREEMPTED, (uint8_t)c->{rs}, (uint8_t)c->{rs}, {tr_id_expr});"
+    );
+    out.push_str("        c->_priv_busy = false;\n");
+    let _ = writeln!(out, "        return {pu}_ERR_PREEMPTED;\n    }}");
+}
+
 fn hold_field_name(region: &CheckedRegion, sid: usize, tok: &str) -> String {
     format!(
         "{}_{}_{}",
@@ -264,7 +299,7 @@ fn emit_enter_chain(
                 out,
                 "{inner}_{prefix}_trace_push(c, {region_idx}u, {pu}_ERR_ACQUIRE_FAILED, _tr_from, {pu}_{ru}_{fbu}, _tr_id);"
             );
-            let _ = writeln!(out, "{inner}_{prefix}_sync_watches(c, env);");
+            let _ = writeln!(out, "{inner}_{prefix}_sync_all(c, env);");
             let _ = writeln!(out, "{inner}c->_priv_busy = false;");
             let _ = writeln!(out, "{inner}return {pu}_ERR_ACQUIRE_FAILED;");
             let _ = writeln!(out, "{pad}}}");
@@ -308,7 +343,7 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
     // 1. Status enum.
     let _ = writeln!(
         out,
-        "typedef enum {{\n    {pu}_OK = 0u,\n    {pu}_ERR_INVALID_FROM = 1u,\n    {pu}_ERR_ACQUIRE_FAILED = 2u,\n    {pu}_ERR_REENTRANT = 3u\n}} {prefix}_status_t;\n"
+        "typedef enum {{\n    {pu}_OK = 0u,\n    {pu}_ERR_INVALID_FROM = 1u,\n    {pu}_ERR_ACQUIRE_FAILED = 2u,\n    {pu}_ERR_REENTRANT = 3u,\n    {pu}_ERR_PREEMPTED = 4u\n}} {prefix}_status_t;\n"
     );
 
     // 2. Non-extern enums.
@@ -599,7 +634,37 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
         }
     }
 
-    // 10. Private watch sync & forward decls for region reset helpers.
+    // Typed state-guarded held token getters.
+    for reg in &ctrl.regions {
+        let rs = to_snake(&reg.name);
+        for st in &reg.states {
+            if st.holds.is_empty() {
+                continue;
+            }
+            let ss = to_snake(&st.name);
+            let (lo, hi) = st.leaf_range;
+            let cond = range_cond(&format!("c->{rs}"), lo, hi);
+            for h in &st.holds {
+                let cty = h.ty.c_type(prefix, &ctrl.spec.enums);
+                let hf = hold_field_name(reg, st.id, &h.tok);
+                let ts = to_snake(&h.tok);
+                let full_fn = format!("{prefix}_held_{rs}_{ss}_{ts}");
+                let _ = writeln!(
+                    out,
+                    "static inline const {cty} *{full_fn}(const {ctrl_ty} *c) {{\n    return (c != NULL && c->_priv_init && {cond}) ? &c->_holds.{hf} : NULL;\n}}"
+                );
+                if ctrl.unique_hold_tokens.contains(&h.tok) {
+                    let _ = writeln!(
+                        out,
+                        "static inline const {cty} *{prefix}_held_{ts}(const {ctrl_ty} *c) {{\n    return {full_fn}(c);\n}}"
+                    );
+                }
+                out.push('\n');
+            }
+        }
+    }
+
+    // 10. Private watch sync & forward decls for region reset / preempt sync helpers.
     let _ = writeln!(
         out,
         "static inline void _{prefix}_sync_watches({ctrl_ty} *c, {env_ty} *env) {{"
@@ -627,7 +692,22 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
             "static inline void _{prefix}_reset_{rs}({ctrl_ty} *c, {env_ty} *env);"
         );
     }
-    out.push('\n');
+    let _ = writeln!(
+        out,
+        "static inline void _{prefix}_sync_preempts({ctrl_ty} *c, {env_ty} *env);"
+    );
+    let _ = writeln!(
+        out,
+        "static inline void _{prefix}_sync_all({ctrl_ty} *c, {env_ty} *env);\n"
+    );
+
+    let mut region_preempt_ranges = Vec::with_capacity(ctrl.regions.len());
+    let mut p_cursor = 0usize;
+    for reg in &ctrl.regions {
+        let cnt = reg.preempts.len();
+        region_preempt_ranges.push((p_cursor, cnt));
+        p_cursor += cnt;
+    }
 
     // 11. Private per-state exit helpers.
     for reg in &ctrl.regions {
@@ -679,19 +759,78 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
         );
         out.push_str("}\n\n");
 
+        let (p_start, p_count) = region_preempt_ranges[ridx];
         let _ = writeln!(
             out,
             "static inline {prefix}_status_t {prefix}_reset_{rs}({ctrl_ty} *c, {env_ty} *env) {{"
         );
         let _ = writeln!(out, "    if (c->_priv_busy) return {pu}_ERR_REENTRANT;");
         out.push_str("    c->_priv_busy = true;\n");
+        emit_preempt_guard(&mut out, prefix, &pu, ridx, &rs, p_start, p_count, "0xFEu");
         let _ = writeln!(out, "    _{prefix}_reset_{rs}(c, env);");
-        let _ = writeln!(out, "    _{prefix}_sync_watches(c, env);");
+        let _ = writeln!(out, "    _{prefix}_sync_all(c, env);");
         out.push_str("    c->_priv_busy = false;\n");
         let _ = writeln!(out, "    return {pu}_OK;\n}}\n");
     }
 
-    // 13. `_init`, `_reconcile`, `_shutdown`.
+    // 13. `_sync_preempts`, `_sync_all`, `_init`, `_reconcile`, `_shutdown`.
+    let _ = writeln!(
+        out,
+        "static inline void _{prefix}_sync_preempts({ctrl_ty} *c, {env_ty} *env) {{"
+    );
+    if total_preempts == 0 {
+        out.push_str("    (void)c; (void)env;\n}\n\n");
+    } else {
+        out.push_str("    if (env == NULL) return;\n");
+        let mut preempt_slot = 0usize;
+        for (ridx, reg) in ctrl.regions.iter().enumerate() {
+            let rs = to_snake(&reg.name);
+            let ru = rs.to_ascii_uppercase();
+            for pr in &reg.preempts {
+                let pru = to_snake(&pr.name).to_ascii_uppercase();
+                let _ = writeln!(out, "    {{");
+                let _ = writeln!(out, "        const bool _now = {}(env);", pr.when_fn);
+                let _ = writeln!(out, "        const bool _was = c->_priv_preempt[{preempt_slot}];");
+                out.push_str("        if (_now && !_was) {\n");
+                let _ = writeln!(out, "            const uint8_t _prev_s = (uint8_t)c->{rs};");
+                let _ = writeln!(out, "            _{prefix}_reset_{rs}(c, env);");
+                for &rr in &pr.reset_regions {
+                    let rrn = to_snake(&ctrl.regions[rr].name);
+                    let _ = writeln!(out, "            _{prefix}_reset_{rrn}(c, env);");
+                }
+                for sc in &pr.scopes {
+                    if let Some(en) = &sc.enter {
+                        emit_hook_stmt(&mut out, "            ", en, reg, 0, &HashMap::new(), &HashMap::new(), None);
+                    }
+                }
+                let _ = writeln!(out, "            c->_priv_preempt[{preempt_slot}] = true;");
+                let _ = writeln!(
+                    out,
+                    "            _{prefix}_trace_push(c, {ridx}u, {pu}_OK, _prev_s, {pu}_{ru}_{pru}, 0xFDu);"
+                );
+                out.push_str("        } else if (!_now && _was) {\n");
+                for sc in pr.scopes.iter().rev() {
+                    if let Some(ex) = &sc.exit {
+                        emit_hook_stmt(&mut out, "            ", ex, reg, 0, &HashMap::new(), &HashMap::new(), None);
+                    }
+                }
+                let _ = writeln!(out, "            c->_priv_preempt[{preempt_slot}] = false;");
+                let _ = writeln!(
+                    out,
+                    "            _{prefix}_trace_push(c, {ridx}u, {pu}_OK, {pu}_{ru}_{pru}, (uint8_t)c->{rs}, 0xFDu);"
+                );
+                out.push_str("        }\n    }\n");
+                preempt_slot += 1;
+            }
+        }
+        out.push_str("}\n\n");
+    }
+
+    let _ = writeln!(
+        out,
+        "static inline void _{prefix}_sync_all({ctrl_ty} *c, {env_ty} *env) {{\n    _{prefix}_sync_preempts(c, env);\n    _{prefix}_sync_watches(c, env);\n}}\n"
+    );
+
     let _ = writeln!(
         out,
         "static inline void {prefix}_init({ctrl_ty} *c, {env_ty} *env) {{"
@@ -728,48 +867,7 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
     out.push_str("    if (env == NULL) return ");
     let _ = writeln!(out, "{pu}_OK;");
     out.push_str("    c->_priv_busy = true;\n");
-    let mut preempt_slot = 0usize;
-    for (ridx, reg) in ctrl.regions.iter().enumerate() {
-        let rs = to_snake(&reg.name);
-        let ru = rs.to_ascii_uppercase();
-        for pr in &reg.preempts {
-            let pru = to_snake(&pr.name).to_ascii_uppercase();
-            let _ = writeln!(out, "    {{");
-            let _ = writeln!(out, "        const bool _now = {}(env);", pr.when_fn);
-            let _ = writeln!(out, "        const bool _was = c->_priv_preempt[{preempt_slot}];");
-            out.push_str("        if (_now && !_was) {\n");
-            let _ = writeln!(out, "            const uint8_t _prev_s = (uint8_t)c->{rs};");
-            let _ = writeln!(out, "            _{prefix}_reset_{rs}(c, env);");
-            for &rr in &pr.reset_regions {
-                let rrn = to_snake(&ctrl.regions[rr].name);
-                let _ = writeln!(out, "            _{prefix}_reset_{rrn}(c, env);");
-            }
-            for sc in &pr.scopes {
-                if let Some(en) = &sc.enter {
-                    emit_hook_stmt(&mut out, "            ", en, reg, 0, &HashMap::new(), &HashMap::new(), None);
-                }
-            }
-            let _ = writeln!(out, "            c->_priv_preempt[{preempt_slot}] = true;");
-            let _ = writeln!(
-                out,
-                "            _{prefix}_trace_push(c, {ridx}u, {pu}_OK, _prev_s, {pu}_{ru}_{pru}, 0xFDu);"
-            );
-            out.push_str("        } else if (!_now && _was) {\n");
-            for sc in pr.scopes.iter().rev() {
-                if let Some(ex) = &sc.exit {
-                    emit_hook_stmt(&mut out, "            ", ex, reg, 0, &HashMap::new(), &HashMap::new(), None);
-                }
-            }
-            let _ = writeln!(out, "            c->_priv_preempt[{preempt_slot}] = false;");
-            let _ = writeln!(
-                out,
-                "            _{prefix}_trace_push(c, {ridx}u, {pu}_OK, {pu}_{ru}_{pru}, (uint8_t)c->{rs}, 0xFDu);"
-            );
-            out.push_str("        }\n    }\n");
-            preempt_slot += 1;
-        }
-    }
-    let _ = writeln!(out, "    _{prefix}_sync_watches(c, env);");
+    let _ = writeln!(out, "    _{prefix}_sync_all(c, env);");
     out.push_str("    c->_priv_busy = false;\n");
     let _ = writeln!(out, "    return {pu}_OK;\n}}\n");
 
@@ -839,12 +937,15 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
                     to_snake(&tr.name),
                     sig.join(", ")
                 );
+                let (p_start, p_count) = region_preempt_ranges[ridx];
                 let _ = writeln!(out, "    if (c->_priv_busy) return {pu}_ERR_REENTRANT;");
+                out.push_str("    c->_priv_busy = true;\n");
+                emit_preempt_guard(&mut out, prefix, &pu, ridx, &rs, p_start, p_count, &format!("{tr_id}u"));
                 let _ = writeln!(
                     out,
-                    "    if (((unsigned)c->{rs} - {slo}u) > ({shi}u - {slo}u)) return {pu}_ERR_INVALID_FROM;"
+                    "    if (!({})) {{ c->_priv_busy = false; return {pu}_ERR_INVALID_FROM; }}",
+                    range_cond(&format!("c->{rs}"), slo, shi)
                 );
-                out.push_str("    c->_priv_busy = true;\n");
                 let _ = writeln!(out, "    const uint8_t _tr_from = (uint8_t)c->{rs};");
                 let _ = writeln!(out, "    const uint8_t _tr_id = {tr_id}u;");
                 out.push_str("    (void)_tr_from; (void)_tr_id;\n");
@@ -878,7 +979,7 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
                     out,
                     "    _{prefix}_trace_push(c, {ridx}u, {pu}_OK, _tr_from, {pu}_{ru}_{du}, _tr_id);"
                 );
-                let _ = writeln!(out, "    _{prefix}_sync_watches(c, env);");
+                let _ = writeln!(out, "    _{prefix}_sync_all(c, env);");
                 out.push_str("    c->_priv_busy = false;\n");
                 let _ = writeln!(out, "    return {pu}_OK;\n}}\n");
                 tr_id = tr_id.wrapping_add(1);
@@ -903,8 +1004,10 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
                     "static inline {prefix}_status_t {full_fn}({}) {{",
                     sig.join(", ")
                 );
+                let (p_start, p_count) = region_preempt_ranges[ridx];
                 let _ = writeln!(out, "    if (c->_priv_busy) return {pu}_ERR_REENTRANT;");
                 out.push_str("    c->_priv_busy = true;\n");
+                emit_preempt_guard(&mut out, prefix, &pu, ridx, &rs, p_start, p_count, &format!("{tr_id}u"));
                 let _ = writeln!(out, "    const uint8_t _tr_from = (uint8_t)c->{rs};");
                 let _ = writeln!(out, "    const uint8_t _tr_id = {tr_id}u;");
                 out.push_str("    (void)_tr_from; (void)_tr_id;\n");
@@ -960,7 +1063,7 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
                     out,
                     "    _{prefix}_trace_push(c, {ridx}u, {pu}_OK, _tr_from, {pu}_{ru}_{du}, _tr_id);"
                 );
-                let _ = writeln!(out, "    _{prefix}_sync_watches(c, env);");
+                let _ = writeln!(out, "    _{prefix}_sync_all(c, env);");
                 out.push_str("    c->_priv_busy = false;\n");
                 let _ = writeln!(out, "    return {pu}_OK;\n}}\n");
 

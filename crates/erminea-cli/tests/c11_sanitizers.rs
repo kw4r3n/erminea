@@ -2233,34 +2233,49 @@ int main(void) {
     RhiCfgWatchCtrl c;
     rhi_cfg_watch_init(&c, &env);
     assert(rhi_cfg_watch_main(&c, &env) == RHI_CFG_WATCH_MAIN_STOPPED);
+    assert(rhi_cfg_watch_held_fd(&c) == NULL && rhi_cfg_watch_held_wd_nom(&c) == NULL && rhi_cfg_watch_held_wd_real(&c) == NULL);
     assert(!rhi_cfg_watch_policy(&c, &env)->watching);
 
     /* Fail wd_nom -> unwinds fd cleanly back to Stopped */
     env.fail_nom = true;
     assert(rhi_cfg_watch_start(&c, &env) == RHI_CFG_WATCH_ERR_ACQUIRE_FAILED);
     assert(c.main == RHI_CFG_WATCH_MAIN_STOPPED && env.open_fds == 0 && env.open_wds == 0);
+    assert(rhi_cfg_watch_held_fd(&c) == NULL);
 
     /* Start ok -> SameDir */
     env.fail_nom = false;
     assert(rhi_cfg_watch_start(&c, &env) == RHI_CFG_WATCH_OK);
     assert(rhi_cfg_watch_main_in_watching(&c, &env) && env.open_fds == 1 && env.open_wds == 1);
+    assert(rhi_cfg_watch_held_fd(&c) != NULL && *rhi_cfg_watch_held_fd(&c) > 0);
+    assert(rhi_cfg_watch_held_wd_nom(&c) != NULL && *rhi_cfg_watch_held_wd_nom(&c) > 0);
+    assert(rhi_cfg_watch_held_wd_real(&c) == NULL);
 
     /* Enter SymlinkTarget -> reenter -> alias failure keeps parent fd & wd_nom alive! */
     assert(rhi_cfg_watch_watch_symlink(&c, &env) == RHI_CFG_WATCH_OK);
     assert(env.open_wds == 2);
+    assert(rhi_cfg_watch_held_wd_real(&c) != NULL && *rhi_cfg_watch_held_wd_real(&c) > 0);
     assert(rhi_cfg_watch_retarget(&c, &env) == RHI_CFG_WATCH_OK);
     assert(env.open_fds == 1 && env.open_wds == 2);
     env.alias_real_to_nom = true;
     assert(rhi_cfg_watch_retarget(&c, &env) == RHI_CFG_WATCH_ERR_ACQUIRE_FAILED);
     assert(c.main == RHI_CFG_WATCH_MAIN_SAME_DIR && env.open_fds == 1 && env.open_wds == 1);
+    assert(rhi_cfg_watch_held_wd_real(&c) == NULL);
 
-    /* Preempt rising/falling + watch_key change */
+    /* Preempt rising/falling + ERR_PREEMPTED lock + watch_key change */
     env.suspended = true;
     env.focus = 7u;
     assert(rhi_cfg_watch_reconcile(&c, &env) == RHI_CFG_WATCH_OK);
     assert(rhi_cfg_watch_main(&c, &env) == RHI_CFG_WATCH_MAIN_SUSPENDED);
     assert(!rhi_cfg_watch_policy(&c, &env)->watching);
     assert(env.open_fds == 0 && env.open_wds == 0 && env.focus_changes == 1);
+    assert(rhi_cfg_watch_held_fd(&c) == NULL);
+    assert(rhi_cfg_watch_start(&c, &env) == RHI_CFG_WATCH_ERR_PREEMPTED);
+    assert(rhi_cfg_watch_held_fd(&c) == NULL && env.open_fds == 0 && env.open_wds == 0);
+    env.suspended = false;
+    assert(rhi_cfg_watch_reconcile(&c, &env) == RHI_CFG_WATCH_OK);
+    assert(c.main == RHI_CFG_WATCH_MAIN_STOPPED);
+    env.suspended = true;
+    assert(rhi_cfg_watch_reconcile(&c, &env) == RHI_CFG_WATCH_OK);
 
     /* -Wswitch with zero default: */
     int seen = 0;
