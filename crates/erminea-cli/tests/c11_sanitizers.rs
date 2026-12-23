@@ -859,6 +859,12 @@ int main(void) {
     assert(rt.spec.num_kernels == 7u);
     assert(rt.spec.gpu_kernels[3].has_col_mutated_mask);
     assert((rt.spec.gpu_kernels[3].col_mutated_mask & 1u) == 0u);
+    assert(BUNDLE_E2E_KERNEL_IS_STENCIL2D[0] == 0u);
+    assert(!rt.gpu_is_software);
+    uint32_t wx = 0u, wy = 0u;
+    assert(erminea_calc_grid_2d(100000u, &wx, &wy));
+    assert(wx == 32768u && wy == 4u && wx * wy >= 100000u);
+    assert(bundle_e2e_gpu_run_pipeline(&rt, NULL, 0u, NULL, 0u, 0u, 0u, NULL, NULL, NULL) == 0);
 
     float red_out[512] = {0};
     assert(bundle_e2e_dispatch(&rt, &cols, N, false, ERMINEA_BACKEND_CPU, red_out, NULL) == 0);
@@ -905,6 +911,108 @@ int main(void) {
         &bin,
         &[&out_dir],
         &["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-lm", "-ldl"],
+        &[&obj],
+        &[("VK_ICD_FILENAMES", "/nonexistent")],
+    );
+}
+
+#[test]
+fn stencil2d_row_slice_matches_full_frame_strict_c11() {
+    let tmp = TempDir::new("erminea_st2d_rowslice");
+    let spec_path = tmp.path().join("st2d_slice.spec.sexp");
+    let out_dir = tmp.path().join("out");
+    fs::write(
+        &spec_path,
+        r#"
+(spec st2d_slice
+  (table Img (key id u32) (capacity 192)
+    (grid w h)
+    (param w i32 16 (range 1 256))
+    (param h i32 12 (range 1 256))
+    (param rad i32 2 (range 1 8))
+    (param inv_g f32 0.125 (range 0.001 1.0))
+    (col a f32 (range 0.0 255.0))
+    (col b f32 (range 0.0 255.0)))
+  (kernel blur_v (table Img)
+    (equivalence (max_abs_err 5.0e-2) (forbid_nan_inf true))
+    (stencil_2d
+      (axis y) (radius 8 rad) (border reflect101)
+      (acc (ws f32 0.0) (s0 f32 0.0))
+      (step
+        (let w (exp_neg (* (to_f32 (* dy dy)) inv_g)))
+        (next (ws (+ ws w)) (s0 (+ s0 (* (nb a) w)))))
+      (commit (update b (/ s0 (max ws 1.0e-6)))))))
+"#,
+    )
+    .unwrap();
+    let res = Command::new(erminea_bin())
+        .args(["emit-bundle", spec_path.to_str().unwrap(), "--out-dir", out_dir.to_str().unwrap(), "--json"])
+        .output()
+        .expect("emit-bundle st2d_slice");
+    assert!(
+        res.status.success(),
+        "emit-bundle failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&res.stdout),
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let c_src = tmp.path().join("st2d_slice_harness.c");
+    fs::write(
+        &c_src,
+        r#"
+#include "st2d_slice_bundle.h"
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+int main(void) {
+    assert(ST2D_SLICE_KERNEL_IS_STENCIL2D[0] == 1u);
+    const int W = 24, H = 18;
+    const size_t N = (size_t)(W * H);
+    float a[432], b_full[432], b_part[432], out_r[1] = {0};
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            a[y * W + x] = (float)((x * 7 + y * 13) % 256);
+            b_full[y * W + x] = -1.0f;
+            b_part[y * W + x] = -1.0f;
+        }
+    }
+    st2d_slice_params hp = { .w = W, .h = H, .rad = 3, .inv_g = 0.08f };
+    uint32_t pw4[4], pw6[6];
+    st2d_slice_pack_params(&hp, pw4);
+    memcpy(pw6, pw4, sizeof(pw4));
+
+    ErmineaMemRef1D m_full[4] = {
+        erminea_memref_1d(a, N), erminea_memref_1d(b_full, N),
+        erminea_memref_1d(out_r, 1u), erminea_memref_1d(pw4, 4u)
+    };
+    _mlir_ciface_st2d_slice_blur_v(&m_full[0], &m_full[1], &m_full[2], &m_full[3]);
+
+    int32_t slices[4][2] = { {0, 5}, {5, 10}, {10, 14}, {14, H} };
+    for (int s = 0; s < 4; ++s) {
+        memcpy(&pw6[4], &slices[s][0], 4u);
+        memcpy(&pw6[5], &slices[s][1], 4u);
+        ErmineaMemRef1D m_part[4] = {
+            erminea_memref_1d(a, N), erminea_memref_1d(b_part, N),
+            erminea_memref_1d(out_r, 1u), erminea_memref_1d(pw6, 6u)
+        };
+        _mlir_ciface_st2d_slice_blur_v(&m_part[0], &m_part[1], &m_part[2], &m_part[3]);
+    }
+    for (size_t i = 0; i < N; ++i) {
+        assert(fabsf(b_full[i] - b_part[i]) == 0.0f);
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let bin = tmp.path().join("st2d_slice_harness");
+    let obj = out_dir.join("st2d_slice_cpu.o");
+    compile_and_run_c(
+        &c_src,
+        &bin,
+        &[&out_dir],
+        &["-std=c11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-lm", "-ldl"],
         &[&obj],
         &[("VK_ICD_FILENAMES", "/nonexistent")],
     );

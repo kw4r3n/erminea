@@ -667,9 +667,20 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         h,
         "static const uint32_t {upper}_MAX_NUM_REDUCES = {max_num_reduces}u;"
     );
+    let kernel_is_st2d_csv = spec
+        .kernels
+        .iter()
+        .map(|ks| if ks.stencils.is_empty() { "0u" } else { "1u" })
+        .collect::<Vec<_>>()
+        .join(", ");
     let _ = writeln!(
         h,
         "static const uint32_t {upper}_KERNEL_NUM_REDUCES[{}] = {{ {kernel_nr_csv} }};\n",
+        cpu_plans.len()
+    );
+    let _ = writeln!(
+        h,
+        "static const uint32_t {upper}_KERNEL_IS_STENCIL2D[{}] = {{ {kernel_is_st2d_csv} }};\n",
         cpu_plans.len()
     );
     let _ = writeln!(
@@ -755,6 +766,24 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
     );
     let _ = writeln!(h, "    }}");
     let _ = writeln!(h, "    return 0;");
+    let _ = writeln!(h, "}}\n");
+
+    let _ = writeln!(
+        h,
+        "static inline int {stem}_gpu_run_pipeline(ErmineaRuntime *rt, const uint32_t *kernel_indices, uint32_t num_stages, void **hot_column_ptrs, size_t capacity, uint32_t upload_col_mask, uint32_t download_col_mask, const uint32_t *param_words, float *out_steps, ErmineaDispatchStats *stats) {{"
+    );
+    if has_params {
+        let _ = writeln!(
+            h,
+            "    if (rt) erminea_rt_set_params(rt, param_words ? param_words : {upper}_DEFAULT_PARAMS, {num_params}u);"
+        );
+    } else {
+        let _ = writeln!(h, "    (void)param_words;");
+    }
+    let _ = writeln!(
+        h,
+        "    return erminea_rt_run_gpu_pipeline(rt, kernel_indices, num_stages, hot_column_ptrs, capacity, upload_col_mask, download_col_mask, out_steps, stats);"
+    );
     let _ = writeln!(h, "}}\n");
 
     let _ = writeln!(
