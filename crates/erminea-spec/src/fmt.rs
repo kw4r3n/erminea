@@ -219,6 +219,13 @@ fn is_block_head(head: &str) -> bool {
             | "cond"
             | "match"
             | "for"
+            | "ctrl"
+            | "region"
+            | "state"
+            | "preempt"
+            | "scope"
+            | "hold"
+            | "transitions"
     )
 }
 

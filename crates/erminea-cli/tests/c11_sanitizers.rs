@@ -465,7 +465,7 @@ fn mcp_roundtrip_newline_and_content_length_framing() {
     assert_eq!(lines.len(), 4, "notification must emit no reply; got:\n{stdout}");
     let r2 = parse_json(lines[1]).unwrap();
     let tools = r2.get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
     let r4 = parse_json(lines[3]).unwrap();
     assert_eq!(
         r4.get("result").and_then(|r| r.get("isError")).and_then(JsonValue::as_bool),
@@ -2095,4 +2095,228 @@ int main(void) {
     );
     let run = Command::new(&bin_driver).output().unwrap();
     assert!(run.status.success());
+}
+
+#[test]
+fn ctrl_c11_holds_fallback_reenter_preempt_watch_key_and_trace_asan_ubsan() {
+    if !clang_available() {
+        eprintln!("[SKIP] clang not available");
+        return;
+    }
+    let tmp = TempDir::new("erminea_ctrl_c11");
+    let ctrl_path = tmp.path().join("rhi_cfg_watch.ctrl.ermn");
+    let hdr_path = tmp.path().join("rhi_cfg_watch_ctrl.h");
+    fs::write(
+        &ctrl_path,
+        r#"
+(ctrl rhi_cfg_watch
+  (env FakeWatchEnv)
+  (policy (watching bool))
+  (region main
+    (initial Stopped)
+    (preempt Suspended (when fw_is_suspended)
+      (policy (watching false)))
+    (state Stopped
+      (policy (watching false)))
+    (state Watching
+      (initial SameDir)
+      (policy (watching true))
+      (hold fd i32
+        (acquire fw_open_fd)
+        (release fw_close_fd)
+        (on_fail Stopped))
+      (hold wd_nom i32
+        (acquire fw_add_nom (fd))
+        (release fw_rm_wd (fd))
+        (on_fail Stopped))
+      (state SameDir)
+      (state SymlinkTarget
+        (hold wd_real i32
+          (acquire fw_add_real (fd wd_nom))
+          (release fw_rm_wd (fd))
+          (on_fail SameDir))))
+    (transitions
+      (trans start (from Stopped) (to Watching))
+      (trans watch_symlink (from SameDir) (to SymlinkTarget))
+      (trans retarget (from SymlinkTarget) (reenter))
+      (trans drop_symlink (from SymlinkTarget) (to SameDir))
+      (trans stop (from Watching) (to Stopped))))
+  (region pointer
+    (initial Idle)
+    (state Idle)
+    (state Drag
+      (scope (enter fw_cap_on) (exit fw_cap_off))
+      (initial Pending)
+      (state Pending)
+      (state Active)))
+  (watch_key focus_tok u32 (read fw_read_focus) (on_change fw_on_focus_change)))
+"#,
+    )
+    .unwrap();
+
+    let emit = Command::new(erminea_bin())
+        .args([
+            "emit-ctrl-c",
+            ctrl_path.to_str().unwrap(),
+            hdr_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run emit-ctrl-c");
+    assert!(
+        emit.status.success(),
+        "emit-ctrl-c failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&emit.stdout),
+        String::from_utf8_lossy(&emit.stderr)
+    );
+    let ej = parse_json(&String::from_utf8_lossy(&emit.stdout)).expect("parse emit-ctrl-c json");
+    assert_eq!(ej.get("smt_verified").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(ej.get("verification").and_then(JsonValue::as_str), Some("structural_static"));
+
+    let driver = tmp.path().join("driver.c");
+    let bin = tmp.path().join("driver");
+    fs::write(
+        &driver,
+        r#"
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#define RHI_CFG_WATCH_TRACE 1
+
+struct RhiCfgWatchCtrl;
+typedef struct {
+    const struct RhiCfgWatchCtrl *ctrl;
+    bool suspended;
+    bool fail_fd;
+    bool fail_nom;
+    bool alias_real_to_nom;
+    uint32_t focus;
+    int32_t open_fds;
+    int32_t open_wds;
+    int32_t cap_on;
+    int32_t cap_off;
+    int32_t focus_changes;
+    int32_t next_fd;
+    int32_t next_wd;
+} FakeWatchEnv;
+
+static inline bool fw_is_suspended(const FakeWatchEnv *e) { return e->suspended; }
+static inline uint32_t fw_read_focus(const FakeWatchEnv *e) { return e->focus; }
+static inline void fw_on_focus_change(FakeWatchEnv *e) { e->focus_changes++; }
+static inline void fw_cap_on(FakeWatchEnv *e) { e->cap_on++; }
+static inline void fw_cap_off(FakeWatchEnv *e) { e->cap_off++; }
+static inline bool fw_open_fd(FakeWatchEnv *e, int32_t *out) {
+    if (e->fail_fd) return false;
+    *out = ++e->next_fd; e->open_fds++; return true;
+}
+static inline void fw_close_fd(FakeWatchEnv *e, int32_t fd) {
+    assert(fd > 0); e->open_fds--;
+}
+static inline bool fw_add_nom(FakeWatchEnv *e, int32_t fd, int32_t *out) {
+    assert(fd > 0);
+    if (e->fail_nom) return false;
+    *out = ++e->next_wd; e->open_wds++; return true;
+}
+static inline bool fw_add_real(FakeWatchEnv *e, int32_t fd, int32_t wd_nom, int32_t *out) {
+    assert(fd > 0 && wd_nom > 0);
+    if (e->alias_real_to_nom) return false;
+    *out = ++e->next_wd; e->open_wds++; return true;
+}
+static inline void fw_rm_wd(FakeWatchEnv *e, int32_t fd, int32_t wd) {
+    assert(fd > 0 && wd > 0); e->open_wds--;
+}
+
+#include "rhi_cfg_watch_ctrl.h"
+
+int main(void) {
+    FakeWatchEnv env = {0};
+    RhiCfgWatchCtrl c;
+    rhi_cfg_watch_init(&c, &env);
+    assert(rhi_cfg_watch_main(&c, &env) == RHI_CFG_WATCH_MAIN_STOPPED);
+    assert(!rhi_cfg_watch_policy(&c, &env)->watching);
+
+    /* Fail wd_nom -> unwinds fd cleanly back to Stopped */
+    env.fail_nom = true;
+    assert(rhi_cfg_watch_start(&c, &env) == RHI_CFG_WATCH_ERR_ACQUIRE_FAILED);
+    assert(c.main == RHI_CFG_WATCH_MAIN_STOPPED && env.open_fds == 0 && env.open_wds == 0);
+
+    /* Start ok -> SameDir */
+    env.fail_nom = false;
+    assert(rhi_cfg_watch_start(&c, &env) == RHI_CFG_WATCH_OK);
+    assert(rhi_cfg_watch_main_in_watching(&c, &env) && env.open_fds == 1 && env.open_wds == 1);
+
+    /* Enter SymlinkTarget -> reenter -> alias failure keeps parent fd & wd_nom alive! */
+    assert(rhi_cfg_watch_watch_symlink(&c, &env) == RHI_CFG_WATCH_OK);
+    assert(env.open_wds == 2);
+    assert(rhi_cfg_watch_retarget(&c, &env) == RHI_CFG_WATCH_OK);
+    assert(env.open_fds == 1 && env.open_wds == 2);
+    env.alias_real_to_nom = true;
+    assert(rhi_cfg_watch_retarget(&c, &env) == RHI_CFG_WATCH_ERR_ACQUIRE_FAILED);
+    assert(c.main == RHI_CFG_WATCH_MAIN_SAME_DIR && env.open_fds == 1 && env.open_wds == 1);
+
+    /* Preempt rising/falling + watch_key change */
+    env.suspended = true;
+    env.focus = 7u;
+    assert(rhi_cfg_watch_reconcile(&c, &env) == RHI_CFG_WATCH_OK);
+    assert(rhi_cfg_watch_main(&c, &env) == RHI_CFG_WATCH_MAIN_SUSPENDED);
+    assert(!rhi_cfg_watch_policy(&c, &env)->watching);
+    assert(env.open_fds == 0 && env.open_wds == 0 && env.focus_changes == 1);
+
+    /* -Wswitch with zero default: */
+    int seen = 0;
+    switch (rhi_cfg_watch_main(&c, &env)) {
+    case RHI_CFG_WATCH_MAIN_STOPPED: seen = 1; break;
+    case RHI_CFG_WATCH_MAIN_SAME_DIR: seen = 2; break;
+    case RHI_CFG_WATCH_MAIN_SYMLINK_TARGET: seen = 3; break;
+    case RHI_CFG_WATCH_MAIN_SUSPENDED: seen = 4; break;
+    }
+    assert(seen == 4 && c._trace_seq > 0u);
+
+    /* Implicit goto on composite region must NOT bounce parent scope */
+    assert(rhi_cfg_watch_goto_pending(&c, &env) == RHI_CFG_WATCH_OK);
+    assert(env.cap_on == 1 && env.cap_off == 0);
+    assert(rhi_cfg_watch_goto_active(&c, &env) == RHI_CFG_WATCH_OK);
+    assert(env.cap_on == 1 && env.cap_off == 0);
+    assert(rhi_cfg_watch_goto_idle(&c, &env) == RHI_CFG_WATCH_OK);
+    assert(env.cap_on == 1 && env.cap_off == 1);
+
+    /* Idempotent shutdown */
+    assert(rhi_cfg_watch_shutdown(&c, &env) == RHI_CFG_WATCH_OK);
+    assert(rhi_cfg_watch_shutdown(&c, &env) == RHI_CFG_WATCH_OK);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let cc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wswitch",
+            "-Wpedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-I",
+        ])
+        .arg(tmp.path())
+        .arg(&driver)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("compile ctrl C11 driver");
+    assert!(
+        cc.status.success(),
+        "clang -Wpedantic -Wswitch ASan/UBSan failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin).output().expect("run ctrl C11 driver");
+    assert!(
+        run.status.success(),
+        "ctrl C11 driver failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 }

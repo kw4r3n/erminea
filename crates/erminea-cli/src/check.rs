@@ -23,6 +23,7 @@ fn is_skipped_walk_dir(name: &str) -> bool {
 fn collect_check_files_rec(
     p: &Path,
     spec_out: &mut Vec<PathBuf>,
+    ctrl_out: &mut Vec<PathBuf>,
     fmt_out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     if p.is_file() {
@@ -32,7 +33,9 @@ fn collect_check_files_rec(
             if is_ermn_or_sexp {
                 fmt_out.push(pb.clone());
             }
-            if !name.ends_with(".sched.ermn") && !name.ends_with(".sched.sexp") {
+            if name.ends_with(".ctrl.ermn") || name.ends_with(".ctrl.sexp") {
+                ctrl_out.push(pb);
+            } else if !name.ends_with(".sched.ermn") && !name.ends_with(".sched.sexp") {
                 spec_out.push(pb);
             }
         } else {
@@ -58,11 +61,13 @@ fn collect_check_files_rec(
         };
         if ft.is_dir() {
             if !is_skipped_walk_dir(name) {
-                collect_check_files_rec(&path, spec_out, fmt_out)?;
+                collect_check_files_rec(&path, spec_out, ctrl_out, fmt_out)?;
             }
         } else if ft.is_file() && (name.ends_with(".ermn") || name.ends_with(".sexp")) {
             fmt_out.push(path.clone());
-            if name.contains(".spec.") {
+            if name.contains(".ctrl.") {
+                ctrl_out.push(path);
+            } else if name.contains(".spec.") {
                 spec_out.push(path);
             }
         }
@@ -142,16 +147,19 @@ pub(crate) fn check_paths_report(
         raw_paths
     };
     let mut spec_files = Vec::new();
+    let mut ctrl_files = Vec::new();
     let mut fmt_files = Vec::new();
     for r in roots {
-        collect_check_files_rec(Path::new(r), &mut spec_files, &mut fmt_files)?;
+        collect_check_files_rec(Path::new(r), &mut spec_files, &mut ctrl_files, &mut fmt_files)?;
     }
     spec_files.sort();
     spec_files.dedup();
+    ctrl_files.sort();
+    ctrl_files.dedup();
     fmt_files.sort();
     fmt_files.dedup();
-    if spec_files.is_empty() {
-        return Err("no `*.spec.ermn` or `*.spec.sexp` files found in target path(s)".to_string());
+    if spec_files.is_empty() && ctrl_files.is_empty() {
+        return Err("no `*.spec.ermn`, `*.spec.sexp`, `*.ctrl.ermn`, or `*.ctrl.sexp` files found in target path(s)".to_string());
     }
 
     let results = par_map_ordered(&spec_files, |sp| {
@@ -166,6 +174,39 @@ pub(crate) fn check_paths_report(
             all_ok = false;
         }
         spec_reports.push(rep);
+    }
+
+    let mut ctrl_reports = Vec::with_capacity(ctrl_files.len());
+    for cp in &ctrl_files {
+        let cp_str = cp.to_string_lossy().into_owned();
+        match erminea_ctrl::compile_ctrl_path_to_c11(cp) {
+            Ok((checked, _)) => {
+                ctrl_reports.push(json_val!({
+                    "path": cp_str,
+                    "ok": true,
+                    "kind": "ctrl",
+                    "verification": "structural_static",
+                    "smt_verified": false,
+                    "states": checked.summary.states,
+                    "leaves": checked.summary.leaves,
+                    "preempts": checked.summary.preempts,
+                    "regions": checked.summary.regions,
+                    "holds": checked.summary.holds,
+                    "transitions": checked.summary.transitions,
+                }));
+            }
+            Err(e) => {
+                all_ok = false;
+                ctrl_reports.push(json_val!({
+                    "path": cp_str,
+                    "ok": false,
+                    "kind": "ctrl",
+                    "verification": "structural_static",
+                    "smt_verified": false,
+                    "error": e,
+                }));
+            }
+        }
     }
 
     let mut unformatted_files = Vec::new();
@@ -198,6 +239,7 @@ pub(crate) fn check_paths_report(
     let report = json_val!({
         "ok": all_ok,
         "checked_specs": spec_reports.len(),
+        "checked_controls": ctrl_reports.len(),
         "probe_enabled": run_probe,
         "fmt_check_enabled": fmt_check,
         "forbid_assumed": forbid_assumed,
@@ -205,6 +247,7 @@ pub(crate) fn check_paths_report(
         "unformatted_files": unformatted_files,
         "fmt_errors": fmt_errors,
         "specs": spec_reports,
+        "controls": ctrl_reports,
     });
     Ok((all_ok, report))
 }
@@ -538,6 +581,28 @@ pub fn run_check_cmd(args: &[String]) -> i32 {
                         }
                     }
                 }
+                if let Some(ctrls) = report.get("controls").and_then(JsonValue::as_array) {
+                    for item in ctrls {
+                        let item_ok = item
+                            .get("ok")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        let path_s = item.get("path").and_then(JsonValue::as_str).unwrap_or("?");
+                        if let Some(err) = item.get("error").and_then(JsonValue::as_str) {
+                            println!("  [CTRL FAIL] {path_s} — {err}");
+                        } else {
+                            let leaves = item.get("leaves").and_then(JsonValue::as_i64).unwrap_or(0);
+                            let holds = item.get("holds").and_then(JsonValue::as_i64).unwrap_or(0);
+                            println!(
+                                "  [{}] {:<45} (leaves={:<2}, holds={:<2}) | structural_static",
+                                if item_ok { "CTRL OK" } else { "CTRL FAIL" },
+                                path_s,
+                                leaves,
+                                holds
+                            );
+                        }
+                    }
+                }
                 if let Some(unf) = report
                     .get("unformatted_files")
                     .and_then(JsonValue::as_array)
@@ -556,10 +621,14 @@ pub fn run_check_cmd(args: &[String]) -> i32 {
                     }
                 }
                 println!(
-                    "[CHECK {}] {} spec(s) verified in {:.2} ms",
+                    "[CHECK {}] {} spec(s) proved, {} ctrl(s) structurally checked in {:.2} ms",
                     if ok { "OK" } else { "FAILED" },
                     report
                         .get("checked_specs")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0),
+                    report
+                        .get("checked_controls")
                         .and_then(JsonValue::as_i64)
                         .unwrap_or(0),
                     elapsed

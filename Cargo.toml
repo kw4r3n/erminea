@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/erminea-spec",
+  "crates/erminea-ctrl",
   "crates/erminea-ir",
   "crates/erminea-judge",
   "crates/erminea-cli",
@@ -18,6 +19,7 @@ repository = "https://github.com/kw4r3n/erminea"
 
 [workspace.dependencies]
 erminea-spec = { path = "crates/erminea-spec" }
+erminea-ctrl = { path = "crates/erminea-ctrl" }
 erminea-ir = { path = "crates/erminea-ir" }
 erminea-judge = { path = "crates/erminea-judge" }
 
