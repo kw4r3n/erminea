@@ -23,11 +23,12 @@ make autotune   # 2-stage physical layout + loop schedule autotuning
 | Command | Purpose |
 | :--- | :--- |
 | `erminea init <dir> [--name <mod>] [--force] [--json]` | Scaffold a standalone `.ermn` + C11 project (`spec/`, `src/main.c`, `Makefile`) |
-| `erminea check [paths...] [--no-probe] [--fmt-check] [--forbid-assumed] [--json]` | Batch-discover and verify `*.spec.ermn`/`*.spec.sexp` files in parallel (proofs + schedule check + `probe` + optional `fmt --check`) |
+| `erminea check [paths...] [--no-probe] [--fmt-check] [--forbid-assumed] [--json]` | Batch-discover and verify `*.spec.ermn`/`*.spec.sexp` and `*.ctrl.ermn` files in parallel (proofs + schedule check + `probe` + structural ctrl check + optional `fmt --check`) |
 | `erminea probe <spec.ermn\|spec.sexp> [--json]` | Auto-detect `host_spec` vs `spec` and probe for vacuous `requires`, under-constrained `ensures` (including `(out ...)` multi-output procs), and determinism |
 | `erminea fmt [--check] [--stdout] [--json] <files...>` | Lossless comment-, blank-line-, and `{ ... }`-preserving formatter gated by canonical AST equivalence |
 | `erminea prove-host <spec.ermn> [sched.ermn] [--json]` | Prove all host table invariants, bounded loops, slice accesses, wire codecs, and `(out ...)` definite assignments via Bitwuzla |
 | `erminea emit-host-c <spec.ermn> [sched.ermn] <out.h> [--json]` | Prove and emit a zero-dependency, freestanding-compatible C11 single header (`sched.ermn` optional; canonical host target) |
+| `erminea emit-ctrl-c <file.ctrl.ermn> <out.h> [--json]` | Structurally check a `.ctrl.ermn` lifecycle/policy control-plane spec and emit a freestanding C11 single header (`smt_verified: false`) |
 | `erminea emit-host-wasm <spec.ermn> [sched.ermn] <out.wasm> [--json]` | Prove and compile a `single_owner` host spec to standalone Wasm SIMD128 plus `<out_stem>_wasm.mjs` ES Module loader |
 | `erminea autotune-host <spec.ermn> [--out <sched>] [--trials N] [--no-loop-tune] [--header-out <out.h> [--build-cmd <cmd>] --bench-cmd <cmd> --metric <k1,...>] [--json]` | Run 2-stage layout (`aos` / `soa` / `groups`) + loop (`proc_schedule`) empirical autotuning (multi-trial median + IQR, synthetic C11 or live app) |
 | `erminea canon-sexp <file.ermn> [--json]` | Lower `{ ... }` safe infix blocks to canonical S-expressions (1:1 syntax check) |
@@ -40,7 +41,7 @@ Most spec-checking and codegen commands accept `--json` for structured machine-r
 
 ### MCP Server Tools (`erminea mcp`)
 
-`erminea mcp` implements `initialize`, `ping`, `tools/list`, `tools/call`, and ignores JSON-RPC notifications (requests without `id`). It exposes nine tools:
+`erminea mcp` implements `initialize`, `ping`, `tools/list`, `tools/call`, and ignores JSON-RPC notifications (requests without `id`). It exposes ten tools:
 
 - `erminea_doctor` (`{}`)
 - `erminea_prove_host` (`{ "spec_path": string, "sched_path"?: string }`)
@@ -51,6 +52,7 @@ Most spec-checking and codegen commands accept `--json` for structured machine-r
 - `erminea_canon_sexp` (`{ "path": string }`)
 - `erminea_fmt` (`{ "paths": string[], "check"?: boolean }`)
 - `erminea_check` (`{ "paths"?: string[], "no_probe"?: boolean, "fmt_check"?: boolean, "forbid_assumed"?: boolean }`)
+- `erminea_emit_ctrl_c` (`{ "ctrl_path": string, "out_path": string }`)
 
 > **MCP trust boundary note:** `erminea_autotune_host` passes `build_cmd` and `bench_cmd` directly to `/bin/sh -c` so live-application tuning works without extra setup. `erminea mcp` therefore assumes a trusted local MCP client; an explicit `--allow-exec` gate for untrusted clients is currently deferred.
 
@@ -236,3 +238,26 @@ static bool my_codec_format_growable(const void *raw, size_t raw_len, char **buf
     return status == MY_CODEC_STATUS_OK;
 }
 ```
+
+## 9. Host Lifecycle & Policy Control Plane (`.ctrl.ermn` & `<spec>_try_<proc>`)
+
+### Fail-Closed `<spec>_try_<proc>` Wrappers
+
+Every `host_spec` procedure emitted by `erminea emit-host-c` now includes a companion `static inline bool <spec>_try_<proc>(..., [<ret_ty> * restrict _ret_out])` wrapper alongside `<spec>_req_<proc>` and `<spec>_proc_<proc>`:
+
+- Checks every `(out ...)` pointer is non-`NULL` and evaluates `<spec>_req_<proc>(...)` first.
+- On failure, returns `false` without mutating outputs or triggering `assert`.
+- On success, executes `<spec>_proc_<proc>(...)`, writes `*_ret_out` when non-`NULL` (for scalar returns), and returns `true`.
+
+### Structural Control-Plane Generator (`crates/erminea-ctrl`, `emit-ctrl-c`)
+
+`erminea-ctrl` depends only on `erminea-spec` and stays outside the Bitwuzla SMT trust boundary (`"smt_verified": false`, `"verification": "structural_static"`). Pure S-expression `.ctrl.ermn` files (no `{ ... }` infix expressions) compile to freestanding C11 single headers (`<stdbool.h>`, `<stddef.h>`, `<stdint.h>` only) with `-Wall -Wextra -Werror -Wswitch -Wpedantic` cleanliness:
+
+- `(env <CEnvType>)`, `(enum ...)` / `(extern_enum ...)`, and inherited exhaustive `(policy (<field> <ty>) ...)` tables.
+- Orthogonal `(region <Name> (initial <State>) ...)` trees with acyclic cross-region `(on_enter (reset <region>...))`.
+- Leaf-only `(params ...)` (max 64 B) overlaid in per-region `union`s with state-guarded `<prefix>_as_<state>[_mut]` accessors.
+- `(scope (enter ...) (exit ...))` and `(hold <tok> <ty> (acquire ...) (release ...) (on_fail <Fallback>))` generating exact LCA unwind/acquire order, transitive `on_fail` DAG validation, and state-guarded `<prefix>_held_<tok>` accessors (`NULL` outside the owning state).
+- `(preempt <Name> (when <c_pred_fn>) ...)` with `<PREFIX>_ERR_PREEMPTED` transition locking to prevent ghost state updates beneath an active preemption.
+- Optional `(transitions (trans <name> (from <S>) (to <D> | (reenter))) ...)` checked by `erminea_spec::check_protocol` BFS for reachability and deadlocks (or LCA-exact implicit `<prefix>_goto_<state>` helpers when omitted).
+- `(watch_key <name> <ty> (read <fn>) (on_change <fn>))` hooks synchronized on transitions and `<prefix>_reconcile`.
+- Optional `#ifdef <PREFIX>_TRACE` fixed 64-entry ring buffer for transition flight recording.
