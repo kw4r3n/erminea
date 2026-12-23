@@ -74,11 +74,12 @@ Host wiring snippets:
 | Command | Purpose |
 | :--- | :--- |
 | `erminea init [dir] [--embed] [--template standalone\|host\|stateless\|ctrl\|bundle] [--name <mod>] [--umbrella <hdr>] [--sync] [--force] [--json]` | Scaffold a standalone project or embed `erminea.ermn` + starter spec into an existing repository without clobbering `Makefile`/`src/main.c` |
-| `erminea sync [dir_or_manifest] [--check] [--autotune] [--forbid-assumed] [--no-probe] [--json]` | Verify and idempotently regenerate all targets declared in `erminea.ermn` (`host_c`, `host_wasm`, `ctrl_c`, `umbrella_c`, `bundle`) or fail on drift (`--check`) |
+| `erminea sync [dir_or_manifest] [--check] [--autotune] [--forbid-assumed] [--no-probe] [--json]` | Verify and idempotently regenerate all targets declared in `erminea.ermn` (`actions_c`, `host_c`, `host_wasm`, `ctrl_c`, `umbrella_c`, `bundle`) or fail on drift (`--check`) |
 | `erminea check [paths...] [--no-probe] [--fmt-check] [--forbid-assumed] [--json]` | Batch-discover and verify `*.spec.ermn`/`*.spec.sexp`, `*.ctrl.ermn`, and `erminea.ermn` manifests in parallel (proofs + schedule check + `probe` + structural ctrl check + optional `fmt --check`) |
 | `erminea probe <spec.ermn\|spec.sexp> [--json]` | Auto-detect `host_spec` vs `spec` and probe for vacuous `requires`, under-constrained `ensures` (including `(out ...)` multi-output procs), and determinism |
 | `erminea fmt [--check] [--stdout] [--json] <files...>` | Lossless comment-, blank-line-, and `{ ... }`-preserving formatter gated by canonical AST equivalence |
 | `erminea prove-host <spec.ermn> [sched.ermn] [--json]` | Prove all host table invariants, bounded loops, slice accesses, wire codecs, and `(out ...)` definite assignments via Bitwuzla |
+| `erminea emit-actions-c <spec.ermn\|spec.sexp> <out.h> [--forbid-assumed \| --lock-assumed a,b] [--json]` | Prove protocols and discrete actions via Bitwuzla and emit a freestanding pure-C11 single header (SoA columns, state struct, and O(1) action functions) |
 | `erminea emit-host-c <spec.ermn> [sched.ermn] <out.h> [--json]` | Prove and emit a zero-dependency, freestanding-compatible C11 single header (`sched.ermn` optional; canonical host target) |
 | `erminea emit-ctrl-c <file.ctrl.ermn> <out.h> [--json]` | Structurally check a `.ctrl.ermn` lifecycle/policy control-plane spec and emit a freestanding C11 single header (`smt_verified: false`) |
 | `erminea emit-host-wasm <spec.ermn> [sched.ermn] <out.wasm> [--json]` | Prove and compile a `single_owner` host spec to standalone Wasm SIMD128 plus `<out_stem>_wasm.mjs` ES Module loader |
@@ -93,12 +94,13 @@ Most spec-checking and codegen commands accept `--json` for structured machine-r
 
 ### MCP Server Tools (`erminea mcp`)
 
-`erminea mcp` implements `initialize`, `ping`, `tools/list`, `tools/call`, and ignores JSON-RPC notifications (requests without `id`). It exposes twelve tools:
+`erminea mcp` implements `initialize`, `ping`, `tools/list`, `tools/call`, and ignores JSON-RPC notifications (requests without `id`). It exposes thirteen tools:
 
 - `erminea_doctor` (`{}`)
 - `erminea_prove_host` (`{ "spec_path": string, "sched_path"?: string }`)
 - `erminea_prove_actions` (`{ "spec_path": string, "forbid_assumed"?: boolean, "lock_assumed"?: string[] }`)
 - `erminea_probe` (`{ "spec_path": string }`)
+- `erminea_emit_actions_c` (`{ "spec_path": string, "out_path": string, "forbid_assumed"?: boolean, "lock_assumed"?: string[] }`)
 - `erminea_emit_host_c` (`{ "spec_path": string, "sched_path"?: string, "out_path": string }`)
 - `erminea_autotune_host` (`{ "spec_path": string, "trials"?: integer, "no_loop_tune"?: boolean, "out_path"?: string, "header_out"?: string, "build_cmd"?: string, "bench_cmd"?: string, "metric"?: string | string[] }`)
 - `erminea_canon_sexp` (`{ "path": string }`)

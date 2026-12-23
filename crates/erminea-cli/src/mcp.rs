@@ -328,6 +328,23 @@ fn tool_definitions() -> Vec<JsonValue> {
             },
         }),
         json_val!({
+            "name": "erminea_emit_actions_c",
+            "description": "Verify protocols and discrete actions via Bitwuzla and emit a freestanding pure-C11 single header.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec_path": { "type": "string" },
+                    "out_path": { "type": "string" },
+                    "forbid_assumed": { "type": "boolean" },
+                    "lock_assumed": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                    },
+                },
+                "required": ["spec_path", "out_path"],
+            },
+        }),
+        json_val!({
             "name": "erminea_emit_host_c",
             "description": "Prove a host_spec (+ optional host_schedule) via Bitwuzla and emit a single-header C11 file.",
             "inputSchema": {
@@ -503,6 +520,7 @@ fn call_tool(name: &str, args: &JsonValue) -> (JsonValue, bool) {
         "erminea_prove_host" => tool_prove_host(args),
         "erminea_prove_actions" => tool_prove_actions(args),
         "erminea_probe" => tool_probe(args),
+        "erminea_emit_actions_c" => tool_emit_actions_c(args),
         "erminea_emit_host_c" => tool_emit_host_c(args),
         "erminea_emit_ctrl_c" => tool_emit_ctrl_c(args),
         "erminea_autotune_host" => tool_autotune_host(args),
@@ -632,6 +650,54 @@ fn tool_emit_ctrl_c(args: &JsonValue) -> (JsonValue, bool) {
             "regions": checked.summary.regions,
             "holds": checked.summary.holds,
             "transitions": checked.summary.transitions,
+        }),
+        false,
+    )
+}
+
+fn tool_emit_actions_c(args: &JsonValue) -> (JsonValue, bool) {
+    let (spec_path, out_path) = match (require_str(args, "spec_path"), require_str(args, "out_path"))
+    {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return err_payload(e),
+    };
+    let forbid_assumed = match optional_bool(args, "forbid_assumed", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
+    let lock_assumed = match optional_str_array(args, "lock_assumed") {
+        Ok(v) => v,
+        Err(e) => return err_payload(e),
+    };
+    if forbid_assumed && lock_assumed.is_some() {
+        return err_payload("cannot combine `forbid_assumed` and `lock_assumed`".to_string());
+    }
+    if let Err(e) = crate::reject_source_output_path(out_path) {
+        return err_payload(e);
+    }
+    let empty_lock: [String; 0] = [];
+    let lock = if forbid_assumed {
+        Some(&empty_lock[..])
+    } else {
+        lock_assumed.as_deref()
+    };
+    let (spec, hdr, obligation_count, solver_ms) =
+        match crate::prove_and_emit_actions_c11(spec_path, lock) {
+            Ok(t) => t,
+            Err((_, Some(j))) => return (j, true),
+            Err((msg, None)) => return err_payload(msg),
+        };
+    if let Err(e) = write_lockfile(out_path, &hdr) {
+        return err_payload(e);
+    }
+    (
+        json_val!({
+            "ok": true,
+            "spec": spec.name,
+            "out_path": out_path,
+            "bytes": hdr.len(),
+            "obligations": obligation_count,
+            "bitwuzla_ms": solver_ms,
         }),
         false,
     )

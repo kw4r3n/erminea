@@ -57,6 +57,7 @@ fn print_usage() {
          \x20 erminea canon-sexp     <file.ermn> [--json]                      Lower `{{ ... }}` blocks to canonical S-expressions\n\
          \x20 erminea prove-actions  <spec.ermn> [--lock-assumed a,b | --forbid-assumed]\n\
          \x20 erminea prove-host     <host.spec.ermn> [host.sched.ermn] [--json]\n\
+         \x20 erminea emit-actions-c <spec.ermn|spec.sexp> <out.h> [--forbid-assumed | --lock-assumed a,b] [--json]\n\
          \x20 erminea emit-host-c    <host.spec.ermn> [host.sched.ermn] <out.h> [--json]\n\
          \x20 erminea emit-ctrl-c    <ctrl.ermn> <out.h> [--json]              Check structural control-plane spec & emit C11 header\n\
          \x20 erminea emit-host-wasm <host.spec.ermn> [host.sched.ermn] <out.wasm> [--json]\n\
@@ -945,6 +946,119 @@ fn run_emit_ctrl_c_cmd(args: &[String]) -> i32 {
             checked.summary.leaves,
             checked.summary.preempts,
             checked.summary.holds
+        );
+    }
+    0
+}
+
+pub(crate) fn prove_and_emit_actions_c11(
+    spec_path: &str,
+    locked_assumed: Option<&[String]>,
+) -> Result<(SpecModule, String, usize, f64), (String, Option<erminea_spec::json::JsonValue>)> {
+    let t0 = std::time::Instant::now();
+    let spec = parse_spec_sexp_from_path(Path::new(spec_path))
+        .map_err(|e| (format!("in `{spec_path}`: {e}"), None))?;
+    let (proto_ok, proto_reports) = verify_spec_protocols(&spec);
+    let action_report = prove_spec_actions_smt_with_lock(&spec, locked_assumed);
+    if !proto_ok || !action_report.all_proved {
+        let payload = erminea_spec::json_val!({
+            "ok": false,
+            "spec": spec.name,
+            "protocols": proto_reports,
+            "discrete_actions": action_report,
+        });
+        return Err((
+            "[ABORT] refusing to emit actions header for unproved spec".to_string(),
+            Some(payload),
+        ));
+    }
+    let hdr = action_codegen::emit_c11_actions_header(&spec).map_err(|e| (e, None))?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let obligation_count = action_report.obligations.len();
+    Ok((spec, hdr, obligation_count, elapsed_ms))
+}
+
+fn run_emit_actions_c_cmd(args: &[String]) -> i32 {
+    let usage = "Usage: erminea emit-actions-c <spec.ermn|spec.sexp> <out.h> [--forbid-assumed | --lock-assumed a,b] [--json]";
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!("{usage}");
+        return 0;
+    }
+    let json_out = args.iter().any(|a| a == "--json");
+    let mut pos: Vec<&str> = Vec::new();
+    let mut locked_assumed: Option<Vec<String>> = None;
+    let mut saw_forbid = false;
+    let mut saw_lock = false;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--json" => idx += 1,
+            "--forbid-assumed" | "--lock-assumed" => {
+                match parse_assumed_lock_flag(args, idx, &mut saw_forbid, &mut saw_lock) {
+                    Ok((lock, next_idx)) => {
+                        locked_assumed = Some(lock);
+                        idx = next_idx;
+                    }
+                    Err(e) => {
+                        emit_cli_error(json_out, &e);
+                        return 1;
+                    }
+                }
+            }
+            other if other.starts_with('-') => {
+                emit_cli_error(json_out, &format!("unknown `emit-actions-c` option `{other}`"));
+                return 1;
+            }
+            p => {
+                pos.push(p);
+                idx += 1;
+            }
+        }
+    }
+    if pos.len() != 2 {
+        emit_cli_error(json_out, usage);
+        return 1;
+    }
+    let (spec_path, out_path) = (pos[0], pos[1]);
+    if let Err(e) = reject_source_output_path(out_path) {
+        emit_cli_error(json_out, &e);
+        return 1;
+    }
+    let (spec, hdr, obligation_count, solver_ms) =
+        match prove_and_emit_actions_c11(spec_path, locked_assumed.as_deref()) {
+            Ok(t) => t,
+            Err((_, Some(j))) if json_out => {
+                println!("{}", erminea_spec::json::to_json_pretty(&j));
+                return 1;
+            }
+            Err((msg, _)) => {
+                emit_cli_error(json_out, &msg);
+                return 1;
+            }
+        };
+    if let Err(e) = write_lockfile(out_path, &hdr) {
+        emit_cli_error(json_out, &e);
+        return 1;
+    }
+    if json_out {
+        println!(
+            "{}",
+            erminea_spec::json::to_json_pretty(&erminea_spec::json_val!({
+                "ok": true,
+                "spec": spec.name,
+                "out_path": out_path,
+                "bytes": hdr.len(),
+                "obligations": obligation_count,
+                "bitwuzla_ms": solver_ms,
+            }))
+        );
+    } else {
+        println!(
+            "[EMITTED] {} ({} bytes, obligations={}, bitwuzla={:.2} ms)",
+            out_path,
+            hdr.len(),
+            obligation_count,
+            solver_ms
         );
     }
     0
@@ -2062,6 +2176,7 @@ pub fn main_entry() {
         Some("emit-mlir") => run_emit_mlir_cmd(&args[1..]),
         Some("prove-actions") => run_prove_actions_cmd(&args[1..]),
         Some("prove-host") => run_prove_host_cmd(&args[1..]),
+        Some("emit-actions-c") => run_emit_actions_c_cmd(&args[1..]),
         Some("emit-host-c") => run_emit_host_c_cmd(&args[1..]),
         Some("emit-ctrl-c") => run_emit_ctrl_c_cmd(&args[1..]),
         Some("emit-host-wasm") => run_emit_host_wasm_cmd(&args[1..]),

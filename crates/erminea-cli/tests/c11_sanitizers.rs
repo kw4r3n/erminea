@@ -470,7 +470,7 @@ fn mcp_roundtrip_newline_and_content_length_framing() {
     assert_eq!(lines.len(), 4, "notification must emit no reply; got:\n{stdout}");
     let r2 = parse_json(lines[1]).unwrap();
     let tools = r2.get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     let r4 = parse_json(lines[3]).unwrap();
     assert_eq!(
         r4.get("result").and_then(|r| r.get("isError")).and_then(JsonValue::as_bool),
@@ -3004,9 +3004,24 @@ fn init_embed_and_sync_manifest_end_to_end() {
 "#,
     ).unwrap();
     fs::write(
+        multi.join("spec/act.spec.ermn"),
+        r#"(spec act_mod
+  (table ActTbl (key id u32) (capacity 8) (col val u32 (range 0 100)))
+  (state count u32 (init 0) (range 0 8))
+  (invariant count_ok (<= count 8))
+  (action inc_count (table ActTbl)
+    (params (slot u32 (range 0 7)))
+    (requires (and (< count 8) (< slot capacity)))
+    (set_col val slot 1)
+    (set_state count (+ count 1))
+    (verify proved)))
+"#,
+    ).unwrap();
+    fs::write(
         multi.join("erminea.ermn"),
         r#"(erminea_project multi_demo
   (forbid_assumed true)
+  (actions_c "spec/act.spec.ermn" (out "generated/act_mod.h"))
   (host_c "spec/state.spec.ermn"
     (sched "sched/state.sched.ermn")
     (out "generated/st_mod.h")
@@ -3015,7 +3030,7 @@ fn init_embed_and_sync_manifest_end_to_end() {
   (ctrl_c "spec/ui.ctrl.ermn" (out "generated/ui_ctrl.h"))
   (umbrella_c
     (out "generated/multi_all.h")
-    (include "st_mod.h" "pure_mod.h" "ui_ctrl.h")))
+    (include "act_mod.h" "st_mod.h" "pure_mod.h" "ui_ctrl.h")))
 "#,
     ).unwrap();
 
@@ -3030,12 +3045,32 @@ fn init_embed_and_sync_manifest_end_to_end() {
         String::from_utf8_lossy(&multi_sync.stdout),
         String::from_utf8_lossy(&multi_sync.stderr)
     );
+    assert!(multi.join("generated/act_mod.h").is_file());
     assert!(multi.join("sched/state.sched.ermn").is_file());
     assert!(multi.join("generated/st_mod.h").is_file());
     assert!(multi.join("generated/pure_mod.h").is_file());
     assert!(multi.join("generated/ui_ctrl.h").is_file());
     let umb = fs::read_to_string(multi.join("generated/multi_all.h")).unwrap();
-    assert!(umb.contains("#ifndef MULTI_ALL_H") && umb.contains("#include \"ui_ctrl.h\""));
+    assert!(
+        umb.contains("#ifndef MULTI_ALL_H")
+            && umb.contains("#include \"act_mod.h\"")
+            && umb.contains("#include \"ui_ctrl.h\"")
+    );
+    let act_drv = multi.join("act_drv.c");
+    fs::write(
+        &act_drv,
+        "#include \"generated/act_mod.h\"\nint main(void) { uint32_t v[8] = {0}; act_mod_columns c = { .val = v }; act_mod_state s = act_mod_state_init(); return act_mod_action_inc_count(&s, &c, 8u, 0u) && s.count == 1u && v[0] == 1u ? 0 : 1; }\n",
+    ).unwrap();
+    let act_cc = Command::new("clang")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(&multi)
+        .arg(&act_drv)
+        .arg("-o")
+        .arg(multi.join("act_drv"))
+        .output()
+        .expect("compile act_drv");
+    assert!(act_cc.status.success(), "clang failed for act_mod.h:\n{}", String::from_utf8_lossy(&act_cc.stderr));
+    assert!(Command::new(multi.join("act_drv")).status().unwrap().success());
 
     let multi_chk = Command::new(erminea_bin())
         .args(["sync", "--check"])

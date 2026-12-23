@@ -38,11 +38,18 @@ pub struct ProjectManifest {
 
 #[derive(Debug, Clone)]
 pub enum ManifestTarget {
+    ActionsC(ActionsCTarget),
     HostC(HostCTarget),
     HostWasm(HostWasmTarget),
     CtrlC(CtrlCTarget),
     UmbrellaC(UmbrellaCTarget),
     Bundle(BundleTarget),
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionsCTarget {
+    pub spec: String,
+    pub out: String,
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +283,11 @@ pub fn load_project_manifest(manifest_path: &Path) -> Result<ProjectManifest, St
                 no_probe = parse_bool(&args[0], "no_probe")?;
                 continue;
             }
+            "actions_c" => {
+                let t = parse_actions_c_target(clause, args)?;
+                register_output(&t.out, clause)?;
+                ManifestTarget::ActionsC(t)
+            }
             "host_c" => {
                 let t = parse_host_c_target(clause, args)?;
                 register_output(&t.out, clause)?;
@@ -387,6 +399,32 @@ fn parse_autotune_spec(node: &Sexp, args: &[Sexp]) -> Result<HostAutotuneSpec, S
         return Err(node.err("`(autotune ...)` with `bench_cmd` requires `(metric ...)`"));
     }
     Ok(cfg)
+}
+
+fn parse_actions_c_target(node: &Sexp, args: &[Sexp]) -> Result<ActionsCTarget, String> {
+    let Some(spec_node) = args.first() else {
+        return Err(node.err("expected `(actions_c \"<spec>\" (out \"<hdr>\"))`"));
+    };
+    let spec = parse_nonempty_str(spec_node, "actions_c spec")?;
+    let mut out = None;
+    for sub in &args[1..] {
+        let items = sub.as_list()?;
+        let Some(head) = items.first() else {
+            return Err(sub.err("empty `(actions_c ...)` clause"));
+        };
+        let rest = &items[1..];
+        match head.as_atom()? {
+            "out" => {
+                if rest.len() != 1 {
+                    return Err(sub.err("expected `(out \"<path>\")`"));
+                }
+                out = Some(parse_nonempty_str(&rest[0], "out")?);
+            }
+            other => return Err(sub.err(format!("unknown `(actions_c ...)` clause `{other}`"))),
+        }
+    }
+    let out = out.ok_or_else(|| node.err("`(actions_c ...)` requires `(out \"<hdr>\")`"))?;
+    Ok(ActionsCTarget { spec, out })
 }
 
 fn parse_host_c_target(node: &Sexp, args: &[Sexp]) -> Result<HostCTarget, String> {
@@ -644,6 +682,9 @@ pub fn referenced_check_paths(manifest: &ProjectManifest) -> Vec<PathBuf> {
     let mut set = BTreeSet::new();
     for t in &manifest.targets {
         match t {
+            ManifestTarget::ActionsC(a) => {
+                set.insert(resolve_rel(&manifest.base_dir, &a.spec));
+            }
             ManifestTarget::HostC(h) => {
                 set.insert(resolve_rel(&manifest.base_dir, &h.spec));
             }
@@ -773,6 +814,52 @@ fn resolve_host_sched_path(base_dir: &Path, spec_path: &Path, explicit: Option<&
         return Ok(Some(p));
     }
     Ok(discover_companion_host_schedule(spec_path))
+}
+
+fn sync_actions_c(
+    base_dir: &Path,
+    target: &ActionsCTarget,
+    forbid_assumed: bool,
+    opts: SyncOptions,
+) -> Result<JsonValue, String> {
+    let spec_path = resolve_rel(base_dir, &target.spec);
+    let out_path = resolve_rel(base_dir, &target.out);
+    let spec_str = spec_path.to_string_lossy().into_owned();
+    let empty_lock: [String; 0] = [];
+    let locked_assumed = if forbid_assumed {
+        Some(&empty_lock[..])
+    } else {
+        None
+    };
+    let (_spec, hdr, obligation_count, solver_ms) =
+        crate::prove_and_emit_actions_c11(&spec_str, locked_assumed).map_err(|(msg, payload)| {
+            if let Some(p) = payload {
+                format!("{msg}: {}", to_json_pretty(&p))
+            } else {
+                msg
+            }
+        })?;
+    if opts.check_only {
+        check_file_matches_bytes(&out_path, hdr.as_bytes(), "actions C11 header")?;
+        return Ok(json_val!({
+            "kind": "actions_c",
+            "spec": target.spec,
+            "out": target.out,
+            "status": "up_to_date",
+            "obligations": obligation_count,
+            "bitwuzla_ms": solver_ms,
+        }));
+    }
+    let updated = write_bytes_atomic_if_changed(&out_path, hdr.as_bytes())?;
+    Ok(json_val!({
+        "kind": "actions_c",
+        "spec": target.spec,
+        "out": target.out,
+        "status": if updated { "updated" } else { "unchanged" },
+        "bytes": hdr.len(),
+        "obligations": obligation_count,
+        "bitwuzla_ms": solver_ms,
+    }))
 }
 
 fn sync_host_c(
@@ -1220,6 +1307,7 @@ pub fn sync_project(path_arg: &Path, opts: SyncOptions) -> Result<(bool, JsonVal
     let mut all_ok = true;
     for target in &manifest.targets {
         let res = match target {
+            ManifestTarget::ActionsC(t) => sync_actions_c(&manifest.base_dir, t, forbid_assumed, opts),
             ManifestTarget::HostC(t) => sync_host_c(&manifest.base_dir, t, opts),
             ManifestTarget::HostWasm(t) => sync_host_wasm(&manifest.base_dir, t, opts),
             ManifestTarget::CtrlC(t) => sync_ctrl_c(&manifest.base_dir, t, opts),
