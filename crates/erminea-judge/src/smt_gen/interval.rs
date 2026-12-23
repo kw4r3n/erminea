@@ -218,6 +218,25 @@ pub(super) fn propagate_approx_error_interval_env(
     propagate_approx_error_interval_inner(expr, table, extra, &HashMap::new(), aenv)
 }
 
+fn mul_interval_bounds(same_operand: bool, la: f64, ha: f64, lb: f64, hb: f64) -> (f64, f64) {
+    if same_operand {
+        let lo_sq = if la <= 0.0 && ha >= 0.0 {
+            0.0
+        } else {
+            let m = la.abs().min(ha.abs());
+            m * m
+        };
+        let hm = la.abs().max(ha.abs());
+        (lo_sq, hm * hm)
+    } else {
+        let corners = [la * lb, la * hb, ha * lb, ha * hb];
+        (
+            corners.iter().copied().fold(f64::INFINITY, f64::min),
+            corners.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        )
+    }
+}
+
 fn propagate_approx_error_interval_inner(
     expr: &LoweredExpr,
     table: &TableSpec,
@@ -381,9 +400,7 @@ fn propagate_approx_error_interval_inner(
                 propagate_approx_error_interval_inner(a, table, extra, let_env, aenv);
             let (lb, hb, eb) =
                 propagate_approx_error_interval_inner(b, table, extra, let_env, aenv);
-            let corners = [la * lb, la * hb, ha * lb, ha * hb];
-            let lo = corners.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = corners.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let (lo, hi) = mul_interval_bounds(a == b, la, ha, lb, hb);
             let mag_a = la.abs().max(ha.abs());
             let mag_b = lb.abs().max(hb.abs());
             let out_mag = lo.abs().max(hi.abs());
@@ -490,9 +507,7 @@ fn propagate_approx_error_interval_inner(
             {
                 return (f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
             }
-            let corners = [la * lb, la * hb, ha * lb, ha * hb];
-            let lo = corners.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = corners.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let (lo, hi) = mul_interval_bounds(a == b, la, ha, lb, hb);
             if *ty != IrType::F32 {
                 let mag_a = la.abs().max(ha.abs());
                 let mag_b = lb.abs().max(hb.abs());

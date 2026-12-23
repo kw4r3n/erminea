@@ -2723,6 +2723,47 @@ pub fn prove_kernel_schedule_smt(
             forbid_nan,
         );
 
+        let expr_interval_with_lets = |e: &Expr,
+                                       lets: &[(String, Expr)],
+                                       target_ty: IrType,
+                                       locs: &HashMap<String, IrType>,
+                                       allow_nb: bool,
+                                       sps: &HashMap<String, ColumnSpec>|
+         -> (f64, f64, f64) {
+            let wrapped = if lets.is_empty() {
+                e.clone()
+            } else {
+                Expr::Let(lets.to_vec(), Box::new(e.clone()))
+            };
+            let mut wc = SmtWitnessCollector::default();
+            if let Ok(low) = lower_typed_expr_with_witnesses_for_smt(
+                table,
+                &wrapped,
+                target_ty,
+                false,
+                0.0,
+                None,
+                locs,
+                allow_nb,
+                &mut wc,
+            ) {
+                let ApproxEnvBounds {
+                    env: env_eval,
+                    exp2_overflow: overflow,
+                    ..
+                } = compute_approx_env(table, sps, &wc, certs);
+                if overflow {
+                    return (f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+                }
+                let (lo, hi, err) =
+                    propagate_approx_error_interval_env(&low, table, sps, &env_eval);
+                if lo.is_finite() && hi.is_finite() && err.is_finite() {
+                    return (lo, hi, err);
+                }
+            }
+            (f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY)
+        };
+
         for sv in &st.states {
             let ir_ty = IrType::from_scalar(sv.ty).unwrap_or(IrType::I32);
             verify_one_expr_obligations_ext(
@@ -2741,13 +2782,61 @@ pub fn prove_kernel_schedule_smt(
                 kernel_tol,
                 forbid_nan,
             );
-            locals.insert(sv.name.clone(), ir_ty);
             let full_state_spec = match sv.ty {
                 ScalarType::F32 => mk_col_spec(&sv.name, sv.ty, i32::MIN as i64, i32::MAX as i64, -f32::MAX, f32::MAX),
                 ScalarType::U32 => mk_col_spec(&sv.name, sv.ty, 0, u32::MAX as i64, 0.0, u32::MAX as f32),
                 _ => mk_col_spec(&sv.name, sv.ty, i32::MIN as i64, i32::MAX as i64, i32::MIN as f32, i32::MAX as f32),
             };
-            specs.insert(sv.name.clone(), full_state_spec);
+            let mutated_across_passes =
+                st.passes > 1 && st.after_pass.iter().any(|(sn, _)| sn == &sv.name);
+            let state_spec = if mutated_across_passes {
+                full_state_spec
+            } else {
+                let (il, ih, ie) =
+                    expr_interval_with_lets(&sv.init, &[], ir_ty, &locals, false, &specs);
+                let (ilo, ihi) = (il - ie, ih + ie);
+                match sv.ty {
+                    ScalarType::F32
+                        if ilo.is_finite()
+                            && ihi.is_finite()
+                            && ilo.abs().max(ihi.abs()) <= (f32::MAX as f64) * 0.99 =>
+                    {
+                        let lo_f = (ilo * if ilo < 0.0 { 1.001 } else { 0.999 }) as f32;
+                        let hi_f = (ihi * if ihi > 0.0 { 1.001 } else { 0.999 }) as f32;
+                        mk_col_spec(
+                            &sv.name,
+                            sv.ty,
+                            i32::MIN as i64,
+                            i32::MAX as i64,
+                            lo_f,
+                            hi_f.max(lo_f),
+                        )
+                    }
+                    ScalarType::I32
+                        if ilo.is_finite()
+                            && ihi.is_finite()
+                            && ilo >= i32::MIN as f64
+                            && ihi <= i32::MAX as f64 =>
+                    {
+                        let lo_i = ilo.floor() as i64;
+                        let hi_i = ihi.ceil() as i64;
+                        mk_col_spec(&sv.name, sv.ty, lo_i, hi_i, lo_i as f32, hi_i as f32)
+                    }
+                    ScalarType::U32
+                        if ilo.is_finite()
+                            && ihi.is_finite()
+                            && ilo >= 0.0
+                            && ihi <= u32::MAX as f64 =>
+                    {
+                        let lo_i = ilo.floor() as i64;
+                        let hi_i = ihi.ceil() as i64;
+                        mk_col_spec(&sv.name, sv.ty, lo_i, hi_i, lo_i as f32, hi_i as f32)
+                    }
+                    _ => full_state_spec,
+                }
+            };
+            locals.insert(sv.name.clone(), ir_ty);
+            specs.insert(sv.name.clone(), state_spec);
         }
 
         let mut pass_locals = locals.clone();
@@ -2806,46 +2895,6 @@ pub fn prove_kernel_schedule_smt(
         let mut tap_locals = pass_locals.clone();
         tap_locals.insert("dx".to_string(), IrType::I32);
         tap_locals.insert("dy".to_string(), IrType::I32);
-        let expr_interval_with_lets = |e: &Expr,
-                                       lets: &[(String, Expr)],
-                                       target_ty: IrType,
-                                       locs: &HashMap<String, IrType>,
-                                       allow_nb: bool,
-                                       sps: &HashMap<String, ColumnSpec>|
-         -> (f64, f64, f64) {
-            let wrapped = if lets.is_empty() {
-                e.clone()
-            } else {
-                Expr::Let(lets.to_vec(), Box::new(e.clone()))
-            };
-            let mut wc = SmtWitnessCollector::default();
-            if let Ok(low) = lower_typed_expr_with_witnesses_for_smt(
-                table,
-                &wrapped,
-                target_ty,
-                false,
-                0.0,
-                None,
-                locs,
-                allow_nb,
-                &mut wc,
-            ) {
-                let ApproxEnvBounds {
-                    env: env_eval,
-                    exp2_overflow: overflow,
-                    ..
-                } = compute_approx_env(table, sps, &wc, certs);
-                if overflow {
-                    return (f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
-                }
-                let (lo, hi, err) =
-                    propagate_approx_error_interval_env(&low, table, sps, &env_eval);
-                if lo.is_finite() && hi.is_finite() && err.is_finite() {
-                    return (lo, hi, err);
-                }
-            }
-            (f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY)
-        };
 
         let all_acc_names: Vec<String> = st.accs.iter().map(|a| a.name.clone()).collect();
         let mut acc_locals = pass_locals.clone();
@@ -3857,6 +3906,50 @@ mod tests {
         assert!(
             flex_rep.all_proved,
             "flex_layout.spec.sexp must continue to prove on GPU: {flex_rep:?}"
+        );
+    }
+
+    #[test]
+    fn stencil2d_readonly_state_interval_derivation_proves_bilateral() {
+        let src = r#"
+        (spec bilateral_state_bounds
+          (table Img (key id u32) (capacity 64)
+            (grid w h)
+            (param w i32 8 (range 1 1024))
+            (param h i32 8 (range 1 1024))
+            (param rad_bil i32 7 (range 1 15))
+            (param inv_2sig2_space f32 0.0004 (range 0.000001 1.0))
+            (param inv_2sig2_color f32 0.0002 (range 0.000001 1.0))
+            (col u8_rgb u32)
+            (col out_c f32 (range 0.0 255.0)))
+          (kernel k_bilat (table Img)
+            (equivalence (max_abs_err 5.0e-2) (forbid_nan_inf true))
+            (stencil_2d
+              (axis xy) (radius 15 rad_bil) (border reflect101)
+              (state (cr0 f32 (to_f32 (to_i32 (& u8_rgb (to_u32 255))))))
+              (acc (ws f32 0.0) (s0 f32 0.0))
+              (step
+                (let px (nb u8_rgb))
+                (let nr (to_f32 (to_i32 (& px (to_u32 255)))))
+                (let d2 (+ (* dx dx) (* dy dy)))
+                (let cd (abs (- nr cr0)))
+                (let w (if (<= d2 (* rad_bil rad_bil))
+                           (exp_neg (+ (* (to_f32 d2) inv_2sig2_space)
+                                       (* (* cd cd) inv_2sig2_color)))
+                           0.0))
+                (next
+                  (ws (+ ws w))
+                  (s0 (+ s0 (* nr w)))))
+              (commit
+                (update out_c (/ s0 (max ws 1.0e-6)))))))
+        "#;
+        let spec = parse_spec_sexp(src).expect("parse bilateral_state_bounds");
+        let mut sched = mk_sched("k_bilat", false);
+        sched.contract_fma = false;
+        let rep = prove_kernel_schedule_smt(&spec.tables[0], &spec.kernels[0], &sched);
+        assert!(
+            rep.all_proved,
+            "1-pass stencil_2d with read-only bounded state must prove: {rep:?}"
         );
     }
 }
