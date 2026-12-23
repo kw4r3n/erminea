@@ -98,12 +98,19 @@ fn to_pascal_case(snake: &str) -> String {
     crate::to_pascal_ident(snake)
 }
 
+pub(crate) struct BundleEmitOptions<'a> {
+    pub spec_path: &'a str,
+    pub out_dir: &'a str,
+    pub sweep_caps: &'a [usize],
+    pub locked_assumed: Option<&'a [String]>,
+    pub cpu_arch: Option<&'a str>,
+}
+
 pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
-    let t0 = Instant::now();
     let json_out = args.iter().any(|a| a == "--json");
     if args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
-            "Usage: erminea emit-bundle <spec.sexp> [--out-dir <dir>] [--sweep-capacities N1,N2,...] [--forbid-assumed | --lock-assumed a,b] [--json]"
+            "Usage: erminea emit-bundle <spec.sexp> [--out-dir <dir>] [--sweep-capacities N1,N2,...] [--cpu-arch <arch|none>] [--forbid-assumed | --lock-assumed a,b] [--json]"
         );
         return 0;
     }
@@ -112,6 +119,7 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
     let mut out_dir_str = "/tmp/erminea_bundle".to_string();
     let mut sweep_caps = vec![64usize, 256, 1024, 4096];
     let mut locked_assumed: Option<Vec<String>> = None;
+    let mut cpu_arch: Option<String> = Some("native".to_string());
     let mut saw_forbid = false;
     let mut saw_lock = false;
 
@@ -127,6 +135,18 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
                     return 1;
                 };
                 out_dir_str = v.clone();
+                idx += 2;
+            }
+            "--cpu-arch" => {
+                let Some(v) = args.get(idx + 1) else {
+                    crate::emit_cli_error(json_out, "`--cpu-arch` requires an arch name or `none`");
+                    return 1;
+                };
+                if v.is_empty() || v.starts_with('-') {
+                    crate::emit_cli_error(json_out, &format!("invalid `--cpu-arch` value `{v}`"));
+                    return 1;
+                }
+                cpu_arch = if v == "none" { None } else { Some(v.clone()) };
                 idx += 2;
             }
             "--sweep-capacities" => {
@@ -181,114 +201,119 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
     let Some(spec_path) = spec_path_opt else {
         crate::emit_cli_error(
             json_out,
-            "Usage: erminea emit-bundle <spec.sexp> [--out-dir <dir>] [--sweep-capacities N1,N2,...] [--forbid-assumed | --lock-assumed a,b] [--json]",
+            "Usage: erminea emit-bundle <spec.sexp> [--out-dir <dir>] [--sweep-capacities N1,N2,...] [--cpu-arch <arch|none>] [--forbid-assumed | --lock-assumed a,b] [--json]",
         );
         return 1;
     };
 
-    let spec = match parse_spec_sexp_from_path(Path::new(spec_path)) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::emit_cli_error(json_out, &format!("in `{spec_path}`: {e}"));
-            return 1;
-        }
+    let opts = BundleEmitOptions {
+        spec_path,
+        out_dir: &out_dir_str,
+        sweep_caps: &sweep_caps,
+        locked_assumed: locked_assumed.as_deref(),
+        cpu_arch: cpu_arch.as_deref(),
     };
+    match emit_bundle_to_dir(&opts) {
+        Ok(report) => {
+            println!("{}", erminea_spec::json::to_json_pretty(&report));
+            0
+        }
+        Err((_, Some(payload))) => {
+            let text = erminea_spec::json::to_json_pretty(&payload);
+            if json_out {
+                println!("{text}");
+            } else {
+                eprintln!("{text}");
+            }
+            1
+        }
+        Err((msg, None)) => {
+            crate::emit_cli_error(json_out, &msg);
+            1
+        }
+    }
+}
+
+pub(crate) fn emit_bundle_to_dir(
+    opts: &BundleEmitOptions<'_>,
+) -> Result<erminea_spec::json::JsonValue, (String, Option<erminea_spec::json::JsonValue>)> {
+    let t0 = Instant::now();
+    let spec_path = opts.spec_path;
+    let out_dir_str = opts.out_dir;
+    let sweep_caps = opts.sweep_caps;
+    let locked_assumed = opts.locked_assumed;
+    let cpu_arch = opts.cpu_arch;
+    let cli_err = |msg: String| (msg, None);
+
+    let spec = parse_spec_sexp_from_path(Path::new(spec_path))
+        .map_err(|e| cli_err(format!("in `{spec_path}`: {e}")))?;
     if spec.kernels.len() > 32 {
-        crate::emit_cli_error(
-            json_out,
-            &format!(
-                "bundle limit exceeded: spec `{}` has {} kernels (max 32)",
-                spec.name,
-                spec.kernels.len()
-            ),
-        );
-        return 1;
+        return Err(cli_err(format!(
+            "bundle limit exceeded: spec `{}` has {} kernels (max 32)",
+            spec.name,
+            spec.kernels.len()
+        )));
     }
     if spec.kernels.is_empty() {
-        crate::emit_cli_error(
-            json_out,
-            &format!("spec `{}` defines no kernels for bundle emission", spec.name),
-        );
-        return 1;
+        return Err(cli_err(format!(
+            "spec `{}` defines no kernels for bundle emission",
+            spec.name
+        )));
     }
     if spec.tables.is_empty() {
-        crate::emit_cli_error(
-            json_out,
-            &format!("spec `{}` defines no tables for bundle emission", spec.name),
-        );
-        return 1;
+        return Err(cli_err(format!(
+            "spec `{}` defines no tables for bundle emission",
+            spec.name
+        )));
     }
     let target_table_name = spec.kernels[0].table.as_str();
     for k in &spec.kernels[1..] {
         if k.table != target_table_name {
-            crate::emit_cli_error(
-                json_out,
-                &format!(
-                    "bundle emission requires all kernels to share one table, found `{}` ({}) and `{}` ({})",
-                    spec.kernels[0].name, target_table_name, k.name, k.table
-                ),
-            );
-            return 1;
+            return Err(cli_err(format!(
+                "bundle emission requires all kernels to share one table, found `{}` ({}) and `{}` ({})",
+                spec.kernels[0].name, target_table_name, k.name, k.table
+            )));
         }
     }
-    let Some(table) = spec.find_table(target_table_name) else {
-        crate::emit_cli_error(
-            json_out,
-            &format!(
-                "kernel `{}` references unknown table `{target_table_name}`",
-                spec.kernels[0].name
-            ),
-        );
-        return 1;
-    };
+    let table = spec.find_table(target_table_name).ok_or_else(|| {
+        cli_err(format!(
+            "kernel `{}` references unknown table `{target_table_name}`",
+            spec.kernels[0].name
+        ))
+    })?;
     if table.params.len() > 64 {
-        crate::emit_cli_error(
-            json_out,
-            &format!(
-                "bundle limit exceeded: table `{}` has {} params (max 64)",
-                table.name,
-                table.params.len()
-            ),
-        );
-        return 1;
+        return Err(cli_err(format!(
+            "bundle limit exceeded: table `{}` has {} params (max 64)",
+            table.name,
+            table.params.len()
+        )));
     }
 
-    let action_proof = erminea_judge::prove_spec_actions_smt_with_lock(&spec, locked_assumed.as_deref());
+    let action_proof = erminea_judge::prove_spec_actions_smt_with_lock(&spec, locked_assumed);
     if !action_proof.all_proved {
-        let payload = erminea_spec::json::to_json_pretty(&erminea_spec::json_val!({
+        let payload = erminea_spec::json_val!({
             "ok": false,
             "status": "rejected_by_action_smt_prover",
             "spec": spec.name,
             "discrete_actions": action_proof,
-        }));
-        if json_out {
-            println!("{payload}");
-        } else {
-            eprintln!("{payload}");
-        }
-        return 1;
+        });
+        return Err((
+            "rejected_by_action_smt_prover".to_string(),
+            Some(payload),
+        ));
     }
 
     let (Some(tc), _) = probe_mlir_toolchain() else {
-        crate::emit_cli_error(
-            json_out,
-            "MLIR toolchain (`mlir-opt`, `mlir-translate`, `clang`) not found",
-        );
-        return 1;
+        return Err(cli_err(
+            "MLIR toolchain (`mlir-opt`, `mlir-translate`, `clang`) not found".to_string(),
+        ));
     };
 
     let (_tune_rep, cpu_sched_opt, gpu_sched_opt) =
-        match autotune_spec(&spec, AutotuneTargetFilter::All) {
-            Ok(r) => r,
-            Err(e) => {
-                crate::emit_cli_error(json_out, &format!("autotune failed: {e}"));
-                return 1;
-            }
-        };
-    let Some(mut cpu_sched) = cpu_sched_opt else {
-        crate::emit_cli_error(json_out, "autotune did not produce a CPU schedule");
-        return 1;
-    };
+        autotune_spec(&spec, AutotuneTargetFilter::All)
+            .map_err(|e| cli_err(format!("autotune failed: {e}")))?;
+    let mut cpu_sched = cpu_sched_opt
+        .ok_or_else(|| cli_err("autotune did not produce a CPU schedule".to_string()))?;
     let gpu_was_offline_fallback = gpu_sched_opt.is_none();
     let mut gpu_sched = gpu_sched_opt.unwrap_or_else(|| {
         let mut offline = cpu_sched.clone();
@@ -307,7 +332,7 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
 
     let allow_sweep_fallback =
         gpu_was_offline_fallback || !erminea_judge::probe_vulkan_device().available;
-    let (vram_be, pcie_be) = match sweep_capacities_spec(&spec, &sweep_caps) {
+    let (vram_be, pcie_be) = match sweep_capacities_spec(&spec, sweep_caps) {
         Ok(sweep_rep) => (
             sweep_rep
                 .vram_resident_gpu_break_even_capacity
@@ -318,8 +343,7 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         ),
         Err(_) if allow_sweep_fallback => (256, 1024),
         Err(e) => {
-            crate::emit_cli_error(json_out, &format!("capacity sweep failed: {e}"));
-            return 1;
+            return Err(cli_err(format!("capacity sweep failed: {e}")));
         }
     };
 
@@ -337,7 +361,9 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
     }
     for ks in &mut cpu_sched.kernel_schedules {
         ks.tile_steps = unified_tile_steps;
-        if !matches!(ks.target, erminea_ir::ExecutionTarget::Cpu { .. }) {
+        if cpu_arch == Some("x86-64-v3")
+            || !matches!(ks.target, erminea_ir::ExecutionTarget::Cpu { .. })
+        {
             ks.target = erminea_ir::ExecutionTarget::Cpu {
                 features: "+avx2,+fma".to_string(),
             };
@@ -352,14 +378,10 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         let smt_cpu = prove_kernel_schedule_smt(table, kernel, &cpu_sched.kernel_schedules[k_idx]);
         let smt_gpu = prove_kernel_schedule_smt(table, kernel, &gpu_sched.kernel_schedules[k_idx]);
         if !smt_cpu.all_proved || !smt_gpu.all_proved {
-            crate::emit_cli_error(
-                json_out,
-                &format!(
-                    "Bitwuzla QF_BVFP rejected unified bundle schedule for kernel `{}`",
-                    kernel.name
-                ),
-            );
-            return 1;
+            return Err(cli_err(format!(
+                "Bitwuzla QF_BVFP rejected unified bundle schedule for kernel `{}`",
+                kernel.name
+            )));
         }
         total_smt_obligations += smt_cpu.obligations.len() + smt_gpu.obligations.len();
     }
@@ -385,77 +407,41 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
     let mut wgsl_sources = Vec::with_capacity(spec.kernels.len());
 
     for kernel in &spec.kernels {
-        match compile_dynamic_kernel_plan(&spec, &cpu_sched, Some(&kernel.name)) {
-            Ok(p) => cpu_plans.push(p),
-            Err(e) => {
-                crate::emit_cli_error(
-                    json_out,
-                    &format!("dynamic CPU MLIR compilation failed for `{}`: {e}", kernel.name),
-                );
-                return 1;
-            }
-        }
-        match compile_dynamic_kernel_plan(&spec, &wasm_sched, Some(&kernel.name)) {
-            Ok(p) => wasm_plans.push(p),
-            Err(e) => {
-                crate::emit_cli_error(
-                    json_out,
-                    &format!("dynamic Wasm MLIR compilation failed for `{}`: {e}", kernel.name),
-                );
-                return 1;
-            }
-        }
-        match compile_dynamic_kernel_plan(&spec, &gpu_sched, Some(&kernel.name)) {
-            Ok(p) => gpu_plans.push(p),
-            Err(e) => {
-                crate::emit_cli_error(
-                    json_out,
-                    &format!("dynamic GPU MLIR compilation failed for `{}`: {e}", kernel.name),
-                );
-                return 1;
-            }
-        }
-        match compile_webgpu_wgsl_kernel(&spec, &gpu_sched, Some(&kernel.name)) {
-            Ok(w) => wgsl_sources.push(w),
-            Err(e) => {
-                crate::emit_cli_error(
-                    json_out,
-                    &format!("WebGPU WGSL generation failed for `{}`: {e}", kernel.name),
-                );
-                return 1;
-            }
-        }
+        cpu_plans.push(
+            compile_dynamic_kernel_plan(&spec, &cpu_sched, Some(&kernel.name))
+                .map_err(|e| cli_err(format!("dynamic CPU MLIR compilation failed for `{}`: {e}", kernel.name)))?,
+        );
+        wasm_plans.push(
+            compile_dynamic_kernel_plan(&spec, &wasm_sched, Some(&kernel.name))
+                .map_err(|e| cli_err(format!("dynamic Wasm MLIR compilation failed for `{}`: {e}", kernel.name)))?,
+        );
+        gpu_plans.push(
+            compile_dynamic_kernel_plan(&spec, &gpu_sched, Some(&kernel.name))
+                .map_err(|e| cli_err(format!("dynamic GPU MLIR compilation failed for `{}`: {e}", kernel.name)))?,
+        );
+        wgsl_sources.push(
+            compile_webgpu_wgsl_kernel(&spec, &gpu_sched, Some(&kernel.name))
+                .map_err(|e| cli_err(format!("WebGPU WGSL generation failed for `{}`: {e}", kernel.name)))?,
+        );
     }
 
-    let merged_cpu_mlir = match MlirToolchain::merge_cpu_mlir_modules(
+    let merged_cpu_mlir = MlirToolchain::merge_cpu_mlir_modules(
         &cpu_plans.iter().map(|p| p.mlir_source.clone()).collect::<Vec<_>>(),
-    ) {
-        Ok(m) => m,
-        Err(e) => {
-            crate::emit_cli_error(json_out, &format!("CPU MLIR module merge failed: {e}"));
-            return 1;
-        }
-    };
-    let merged_wasm_mlir = match MlirToolchain::merge_cpu_mlir_modules(
+    )
+    .map_err(|e| cli_err(format!("CPU MLIR module merge failed: {e}")))?;
+    let merged_wasm_mlir = MlirToolchain::merge_cpu_mlir_modules(
         &wasm_plans.iter().map(|p| p.mlir_source.clone()).collect::<Vec<_>>(),
-    ) {
-        Ok(m) => m,
-        Err(e) => {
-            crate::emit_cli_error(json_out, &format!("Wasm MLIR module merge failed: {e}"));
-            return 1;
-        }
-    };
+    )
+    .map_err(|e| cli_err(format!("Wasm MLIR module merge failed: {e}")))?;
 
     let mut union_hot_cols = cpu_plans[0].hot_columns.clone();
     for (ci, hc) in union_hot_cols.iter_mut().enumerate() {
         hc.mutated = cpu_plans.iter().any(|p| p.hot_columns[ci].mutated);
     }
 
-    let out_dir = Path::new(&out_dir_str);
-    if let Err(e) = fs::create_dir_all(out_dir) {
-        crate::emit_cli_error(json_out, &format!("failed to create `{out_dir_str}`: {e}"));
-        return 1;
-    }
+    let out_dir = Path::new(out_dir_str);
+    fs::create_dir_all(out_dir)
+        .map_err(|e| cli_err(format!("failed to create `{out_dir_str}`: {e}")))?;
 
     let stem = &spec.name;
     let obj_path = out_dir.join(format!("{stem}_cpu.o"));
@@ -468,14 +454,10 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
     let wgsl_path = out_dir.join(format!("{stem}_gpu.wgsl"));
     let webgpu_mjs_path = out_dir.join(format!("{stem}_webgpu.mjs"));
 
-    if let Err(e) = tc.compile_cpu_object(&merged_cpu_mlir, &obj_path) {
-        crate::emit_cli_error(json_out, &e);
-        return 1;
-    }
-    if let Err(e) = tc.compile_cpu_shared_lib(&merged_cpu_mlir, &so_path) {
-        crate::emit_cli_error(json_out, &e);
-        return 1;
-    }
+    tc.compile_cpu_object_with_arch(&merged_cpu_mlir, &obj_path, cpu_arch)
+        .map_err(cli_err)?;
+    tc.compile_cpu_shared_lib_with_arch(&merged_cpu_mlir, &so_path, cpu_arch)
+        .map_err(cli_err)?;
     let mut all_spv_words: Vec<Vec<u32>> = Vec::with_capacity(gpu_plans.len());
     let mut spv_paths: Vec<std::path::PathBuf> = Vec::with_capacity(gpu_plans.len());
     for (gi, gp) in gpu_plans.iter().enumerate() {
@@ -484,13 +466,7 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         } else {
             out_dir.join(format!("{stem}_k{gi}_gpu.spv"))
         };
-        let words = match tc.compile_gpu_spirv(&gp.mlir_source, &g_path) {
-            Ok(w) => w,
-            Err(e) => {
-                crate::emit_cli_error(json_out, &e);
-                return 1;
-            }
-        };
+        let words = tc.compile_gpu_spirv(&gp.mlir_source, &g_path).map_err(cli_err)?;
         all_spv_words.push(words);
         spv_paths.push(g_path);
     }
@@ -501,31 +477,22 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         .iter()
         .map(|p| p.output_elems_per_step.max(1))
         .collect();
-    let wasm_bytes = match tc.compile_wasm_simd128_multi(
-        &merged_wasm_mlir,
-        &wasm_entry_syms,
-        union_hot_cols.len(),
-        &default_param_words,
-        unified_tile_steps,
-        cpu_plans[0].simd_lanes,
-        &wasm_out_strides,
-        &wasm_path,
-    ) {
-        Ok(sz) => sz,
-        Err(e) => {
-            crate::emit_cli_error(json_out, &e);
-            return 1;
-        }
-    };
+    let wasm_bytes = tc
+        .compile_wasm_simd128_multi(
+            &merged_wasm_mlir,
+            &wasm_entry_syms,
+            union_hot_cols.len(),
+            &default_param_words,
+            unified_tile_steps,
+            cpu_plans[0].simd_lanes,
+            &wasm_out_strides,
+            &wasm_path,
+        )
+        .map_err(cli_err)?;
 
     const EMBEDDED_ERMINEA_RT_H: &str = include_str!("../../../../host/c/erminea_rt.h");
-    if let Err(e) = fs::write(&rt_dst_path, EMBEDDED_ERMINEA_RT_H) {
-        crate::emit_cli_error(
-            json_out,
-            &format!("failed to write `{}`: {e}", rt_dst_path.display()),
-        );
-        return 1;
-    }
+    fs::write(&rt_dst_path, EMBEDDED_ERMINEA_RT_H)
+        .map_err(|e| cli_err(format!("failed to write `{}`: {e}", rt_dst_path.display())))?;
 
     // Generate `<stem>_bundle.h`
     let cpu_plan0 = &cpu_plans[0];
@@ -892,10 +859,8 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
     h.push_str(&emit_c11_state_and_actions(stem, &spec, table));
     let _ = writeln!(h, "#endif /* ERMINEA_BUNDLE_{upper}_H */");
 
-    if let Err(e) = fs::write(&hdr_path, h) {
-        crate::emit_cli_error(json_out, &format!("failed to write `{hdr_path:?}`: {e}"));
-        return 1;
-    }
+    fs::write(&hdr_path, h)
+        .map_err(|e| cli_err(format!("failed to write `{hdr_path:?}`: {e}")))?;
 
     let wasm_mjs_src = generate_wasm_esm_loader(
         stem,
@@ -906,10 +871,8 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         &spec,
         table,
     );
-    if let Err(e) = fs::write(&wasm_mjs_path, wasm_mjs_src) {
-        crate::emit_cli_error(json_out, &format!("failed to write `{wasm_mjs_path:?}`: {e}"));
-        return 1;
-    }
+    fs::write(&wasm_mjs_path, wasm_mjs_src)
+        .map_err(|e| cli_err(format!("failed to write `{wasm_mjs_path:?}`: {e}")))?;
 
     let wgsl_file_src = if wgsl_sources.len() == 1 {
         wgsl_sources[0].clone()
@@ -925,10 +888,8 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         combined
     };
     let wgsl_bytes = wgsl_file_src.len();
-    if let Err(e) = fs::write(&wgsl_path, &wgsl_file_src) {
-        crate::emit_cli_error(json_out, &format!("failed to write `{wgsl_path:?}`: {e}"));
-        return 1;
-    }
+    fs::write(&wgsl_path, &wgsl_file_src)
+        .map_err(|e| cli_err(format!("failed to write `{wgsl_path:?}`: {e}")))?;
 
     let webgpu_mjs_src = generate_webgpu_esm_dispatcher(
         stem,
@@ -938,13 +899,8 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         &gpu_plans,
         &wgsl_sources,
     );
-    if let Err(e) = fs::write(&webgpu_mjs_path, webgpu_mjs_src) {
-        crate::emit_cli_error(
-            json_out,
-            &format!("failed to write `{webgpu_mjs_path:?}`: {e}"),
-        );
-        return 1;
-    }
+    fs::write(&webgpu_mjs_path, webgpu_mjs_src)
+        .map_err(|e| cli_err(format!("failed to write `{webgpu_mjs_path:?}`: {e}")))?;
 
     let kernel_names_json: Vec<erminea_spec::json::JsonValue> = cpu_plans
         .iter()
@@ -970,31 +926,28 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
         erminea_spec::json::JsonValue::Str(rt_dst_path.to_string_lossy().into_owned()),
     ]);
 
-    println!(
-        "{}",
-        erminea_spec::json::to_json_pretty(&erminea_spec::json_val!({
-            "status": "bundle_emitted",
-            "spec": stem,
-            "kernel": cpu_plan0.kernel_name,
-            "kernels": kernel_names_json,
-            "num_kernels": cpu_plans.len() as u64,
-            "num_params": num_params as u64,
-            "proved_smt_obligations": total_smt_obligations as u64,
-            "out_dir": out_dir_str,
-            "tile_steps": unified_tile_steps,
-            "cpu_simd_lanes": cpu_plan0.simd_lanes,
-            "gpu_workgroup_size": gpu_plan0.gpu_workgroup_size,
-            "vram_break_even_capacity": vram_be,
-            "pcie_break_even_capacity": pcie_be,
-            "spirv_bytes": total_spirv_bytes as u64,
-            "wasm_simd128_bytes": wasm_bytes as u64,
-            "wgsl_bytes": wgsl_bytes as u64,
-            "proved_invariants": spec.invariants.len() as u64,
-            "proved_actions": spec.discrete_actions.len() as u64,
-            "total_bundle_ms": t0.elapsed().as_millis() as u64,
-            "files": files_json
-        }))
-    );
-    0
+    Ok(erminea_spec::json_val!({
+        "status": "bundle_emitted",
+        "spec": stem,
+        "cpu_arch": cpu_arch,
+        "kernel": cpu_plan0.kernel_name,
+        "kernels": kernel_names_json,
+        "num_kernels": cpu_plans.len() as u64,
+        "num_params": num_params as u64,
+        "proved_smt_obligations": total_smt_obligations as u64,
+        "out_dir": out_dir_str,
+        "tile_steps": unified_tile_steps,
+        "cpu_simd_lanes": cpu_plan0.simd_lanes,
+        "gpu_workgroup_size": gpu_plan0.gpu_workgroup_size,
+        "vram_break_even_capacity": vram_be,
+        "pcie_break_even_capacity": pcie_be,
+        "spirv_bytes": total_spirv_bytes as u64,
+        "wasm_simd128_bytes": wasm_bytes as u64,
+        "wgsl_bytes": wgsl_bytes as u64,
+        "proved_invariants": spec.invariants.len() as u64,
+        "proved_actions": spec.discrete_actions.len() as u64,
+        "total_bundle_ms": t0.elapsed().as_millis() as u64,
+        "files": files_json
+    }))
 }
 

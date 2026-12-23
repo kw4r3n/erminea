@@ -1077,7 +1077,8 @@ fn erminea_init_scaffolds_proves_compiles_and_runs_cleanly() {
     ));
     let _ = fs::remove_dir_all(&tmp_dir);
     let created = init_proj::scaffold_erminea_project(&tmp_dir, "packet_cache", false).unwrap();
-    assert_eq!(created.len(), 5);
+    assert_eq!(created.len(), 6);
+    assert!(tmp_dir.join("erminea.ermn").is_file());
 
     let spec_src = fs::read_to_string(tmp_dir.join("spec/packet_cache.spec.ermn")).unwrap();
     let sched_src = fs::read_to_string(tmp_dir.join("spec/packet_cache.sched.ermn")).unwrap();

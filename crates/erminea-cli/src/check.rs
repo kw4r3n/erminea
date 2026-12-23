@@ -33,6 +33,13 @@ fn collect_check_files_rec(
             if is_ermn_or_sexp {
                 fmt_out.push(pb.clone());
             }
+            if crate::sync_proj::is_manifest_file(p) {
+                let manifest = crate::sync_proj::load_project_manifest(p)?;
+                for ref_path in crate::sync_proj::referenced_check_paths(&manifest) {
+                    collect_check_files_rec(&ref_path, spec_out, ctrl_out, fmt_out)?;
+                }
+                return Ok(());
+            }
             if name.ends_with(".ctrl.ermn") || name.ends_with(".ctrl.sexp") {
                 ctrl_out.push(pb);
             } else if !name.ends_with(".sched.ermn") && !name.ends_with(".sched.sexp") {
@@ -96,7 +103,7 @@ fn is_companion_host_schedule_candidate(cand: &Path) -> bool {
     }
 }
 
-fn discover_companion_host_schedule(spec_path: &Path) -> Option<PathBuf> {
+pub(crate) fn discover_companion_host_schedule(spec_path: &Path) -> Option<PathBuf> {
     let fname = spec_path.file_name()?.to_str()?;
     let stem = fname
         .strip_suffix(".spec.ermn")

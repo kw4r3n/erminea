@@ -1,22 +1,79 @@
-//! `erminea init <target_dir> [--name <module_name>] [--force]`
+//! `erminea init [target_dir] [--embed] [--template standalone|host|stateless|ctrl|bundle] [--name <module_name>] [--umbrella <rel_hdr.h>] [--sync] [--force] [--json]`
 //!
-//! Scaffolds a self-contained, zero-dependency `.ermn` + C11 project demonstrating:
-//! - Physical table/schedule separation (`spec/<name>.spec.ermn` + `spec/<name>.sched.ermn`)
-//! - `{ ... }` 1:1 safe infix blocks, `(slice ...)`, `(mut_slice ...)`, LE wire codecs, and `(out <ty>)`
-//! - `Makefile` with `prove`, `codegen`, `build`, `run`, `bench`, and 2-stage `autotune` targets.
+//! Scaffolds either:
+//! - A standalone `.ermn` + C11 project (`standalone`, default when `--embed` is omitted)
+//! - An embedded integration (`--embed` or `--template host|stateless|ctrl|bundle`) safe to run
+//!   inside an existing C/C++, Zig, Python, Rust, or Web repository without overwriting `Makefile` or `src/main.c`.
 
+use crate::sync_proj::{sync_project, SyncOptions, MANIFEST_FILENAME};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitTemplate {
+    Standalone,
+    Host,
+    Stateless,
+    Ctrl,
+    Bundle,
+}
+
+impl InitTemplate {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "standalone" => Ok(Self::Standalone),
+            "host" => Ok(Self::Host),
+            "stateless" => Ok(Self::Stateless),
+            "ctrl" => Ok(Self::Ctrl),
+            "bundle" => Ok(Self::Bundle),
+            other => Err(format!(
+                "unknown `--template` `{other}` (expected `standalone`, `host`, `stateless`, `ctrl`, or `bundle`)"
+            )),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standalone => "standalone",
+            Self::Host => "host",
+            Self::Stateless => "stateless",
+            Self::Ctrl => "ctrl",
+            Self::Bundle => "bundle",
+        }
+    }
+}
+
+pub struct InitOptions<'a> {
+    pub target_dir: &'a Path,
+    pub mod_name: &'a str,
+    pub template: InitTemplate,
+    pub embed: bool,
+    pub umbrella: Option<&'a str>,
+    pub force: bool,
+}
+
+pub struct InitOutcome {
+    pub module: String,
+    pub files: Vec<PathBuf>,
+    pub gitignore_updated: bool,
+}
+
+const INIT_USAGE: &str =
+    "Usage: erminea init [target_dir] [--embed] [--template standalone|host|stateless|ctrl|bundle] [--name <module_name>] [--umbrella <rel_hdr.h>] [--sync] [--force] [--json]";
 
 pub fn run_init_cmd(args: &[String]) -> i32 {
     let (json_out, rest) = crate::split_json_flag(args);
     if rest.iter().any(|a| *a == "-h" || *a == "--help") {
-        eprintln!("Usage: erminea init <target_dir> [--name <module_name>] [--force] [--json]");
+        eprintln!("{INIT_USAGE}");
         return 0;
     }
 
     let mut dir_opt: Option<&str> = None;
     let mut custom_name: Option<String> = None;
+    let mut umbrella: Option<String> = None;
+    let mut template_opt: Option<InitTemplate> = None;
+    let mut embed = false;
+    let mut do_sync = false;
     let mut force = false;
     let mut idx = 0usize;
     while idx < rest.len() {
@@ -29,16 +86,44 @@ pub fn run_init_cmd(args: &[String]) -> i32 {
                 };
                 custom_name = Some((*v).to_string());
             }
-            "--force" => {
-                force = true;
+            "--template" => {
+                idx += 1;
+                let Some(v) = rest.get(idx) else {
+                    crate::emit_cli_error(json_out, "missing template name after `--template`");
+                    return 1;
+                };
+                match InitTemplate::parse(v) {
+                    Ok(t) => template_opt = Some(t),
+                    Err(e) => {
+                        crate::emit_cli_error(json_out, &e);
+                        return 1;
+                    }
+                }
             }
+            "--umbrella" => {
+                idx += 1;
+                let Some(v) = rest.get(idx) else {
+                    crate::emit_cli_error(json_out, "missing header path after `--umbrella`");
+                    return 1;
+                };
+                umbrella = Some((*v).to_string());
+            }
+            "--embed" => embed = true,
+            "--sync" => do_sync = true,
+            "--force" => force = true,
             other if other.starts_with('-') => {
-                crate::emit_cli_error(json_out, &format!("unknown option `{other}` in `erminea init`"));
+                crate::emit_cli_error(
+                    json_out,
+                    &format!("unknown option `{other}` in `erminea init`"),
+                );
                 return 1;
             }
             pos => {
                 if dir_opt.is_some() {
-                    crate::emit_cli_error(json_out, &format!("unexpected extra positional argument `{pos}` in `erminea init`"));
+                    crate::emit_cli_error(
+                        json_out,
+                        &format!("unexpected extra positional argument `{pos}` in `erminea init`"),
+                    );
                     return 1;
                 }
                 dir_opt = Some(pos);
@@ -46,9 +131,28 @@ pub fn run_init_cmd(args: &[String]) -> i32 {
         }
         idx += 1;
     }
-    let Some(dir_str) = dir_opt else {
-        crate::emit_cli_error(json_out, "Usage: erminea init <target_dir> [--name <module_name>] [--force] [--json]");
+
+    let template = template_opt.unwrap_or(if embed {
+        InitTemplate::Host
+    } else {
+        InitTemplate::Standalone
+    });
+    let effective_embed = embed || template != InitTemplate::Standalone;
+    if effective_embed && template == InitTemplate::Standalone {
+        crate::emit_cli_error(
+            json_out,
+            "`--embed` cannot be combined with `--template standalone`",
+        );
         return 1;
+    }
+
+    let dir_str = match dir_opt {
+        Some(d) => d,
+        None if effective_embed => ".",
+        None => {
+            crate::emit_cli_error(json_out, INIT_USAGE);
+            return 1;
+        }
     };
 
     let target_dir = Path::new(dir_str);
@@ -63,42 +167,119 @@ pub fn run_init_cmd(args: &[String]) -> i32 {
         None => derive_module_name_from_path(target_dir),
     };
 
-    match scaffold_erminea_project(target_dir, &mod_name, force) {
-        Ok(created) => {
-            if json_out {
-                let files: Vec<String> = created
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
-                println!(
-                    "{}",
-                    erminea_spec::json::to_json_pretty(&erminea_spec::json_val!({
-                        "ok": true,
-                        "module": mod_name,
-                        "target_dir": target_dir.to_string_lossy().into_owned(),
-                        "files": files,
-                    }))
-                );
-            } else {
-                println!(
-                    "[ERMINEA INIT] initialized module `{}` in `{}` ({} files):",
-                    mod_name,
-                    target_dir.display(),
-                    created.len()
-                );
-                for p in &created {
-                    println!("  + {}", p.display());
-                }
-                println!(
-                    "\nNext steps:\n  cd {}\n  make prove      # Bitwuzla formal proof\n  make run        # Emit C11 header, compile with clang -Werror, run self-tests\n  make autotune   # 2-stage layout + loop schedule autotuning",
-                    target_dir.display()
-                );
-            }
-            0
-        }
+    let opts = InitOptions {
+        target_dir,
+        mod_name: &mod_name,
+        template,
+        embed: effective_embed,
+        umbrella: umbrella.as_deref(),
+        force,
+    };
+    let outcome = match scaffold_with_options(&opts) {
+        Ok(o) => o,
         Err(e) => {
             crate::emit_cli_error(json_out, &format!("[ERMINEA INIT ERROR] {e}"));
-            1
+            return 1;
+        }
+    };
+
+    let mut sync_report: Option<(bool, erminea_spec::json::JsonValue)> = None;
+    if do_sync {
+        match sync_project(target_dir, SyncOptions::default()) {
+            Ok(pair) => sync_report = Some(pair),
+            Err(e) => {
+                crate::emit_cli_error(json_out, &format!("[ERMINEA INIT SYNC ERROR] {e}"));
+                return 1;
+            }
+        }
+    }
+
+    let sync_ok = sync_report.as_ref().is_none_or(|(ok, _)| *ok);
+    if json_out {
+        let files: Vec<String> = outcome
+            .files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let sync_json = sync_report
+            .as_ref()
+            .map(|(_, r)| r.clone())
+            .unwrap_or(erminea_spec::json::JsonValue::Null);
+        println!(
+            "{}",
+            erminea_spec::json::to_json_pretty(&erminea_spec::json_val!({
+                "ok": sync_ok,
+                "module": outcome.module,
+                "template": template.label(),
+                "embed": effective_embed,
+                "target_dir": target_dir.to_string_lossy().into_owned(),
+                "gitignore_updated": outcome.gitignore_updated,
+                "files": files,
+                "synced": do_sync,
+                "sync": sync_json,
+            }))
+        );
+    } else {
+        println!(
+            "[ERMINEA INIT] initialized `{}` (template={}, dir={}, {} files):",
+            outcome.module,
+            template.label(),
+            target_dir.display(),
+            outcome.files.len()
+        );
+        for p in &outcome.files {
+            println!("  + {}", p.display());
+        }
+        if outcome.gitignore_updated {
+            println!("  ~ {} (added `.erminea-cache/`)", target_dir.join(".gitignore").display());
+        }
+        if let Some((ok, _)) = &sync_report {
+            println!(
+                "  sync: {}",
+                if *ok { "OK" } else { "FAILED" }
+            );
+        }
+        if effective_embed {
+            print_embed_next_steps(target_dir, &outcome.module, template, umbrella.as_deref(), do_sync);
+        } else {
+            println!(
+                "\nNext steps:\n  cd {}\n  erminea sync        # Prove & emit C11 header\n  make run            # Compile with clang -Werror and run self-tests\n  make autotune       # 2-stage layout + loop schedule autotuning",
+                target_dir.display()
+            );
+        }
+    }
+    if sync_ok { 0 } else { 1 }
+}
+
+fn print_embed_next_steps(
+    target_dir: &Path,
+    m: &str,
+    template: InitTemplate,
+    umbrella: Option<&str>,
+    synced: bool,
+) {
+    let hdr = umbrella
+        .map(str::to_string)
+        .unwrap_or_else(|| match template {
+            InitTemplate::Ctrl => format!("generated/{m}_ctrl.h"),
+            InitTemplate::Bundle => format!("generated/erminea_bundle/{m}_bundle.h"),
+            _ => format!("generated/{m}.h"),
+        });
+    println!("\nNext steps:");
+    if !synced {
+        println!("  erminea sync {}            # Verify & emit generated artifacts", target_dir.display());
+    }
+    println!("  erminea sync --check {}    # CI drift & proof gate", target_dir.display());
+    match template {
+        InitTemplate::Bundle => {
+            println!("  C/C++:  #include \"{hdr}\"");
+            println!("  Web:    import {{ load{p}Wasm }} from \"./web/erminea/{m}_wasm.mjs\";", p = crate::to_pascal_ident(m));
+            println!("  WebGPU: import {{ create{p}WebGPU }} from \"./web/erminea/{m}_webgpu.mjs\";", p = crate::to_pascal_ident(m));
+        }
+        _ => {
+            println!("  C/C++:  #include \"{hdr}\"");
+            println!("  Zig:    b.addTranslateC(.{{ .root_source_file = b.path(\"{hdr}\"), ... }})");
+            println!("  Python: compile a thin C11 wrapper into .so and load via ctypes.CDLL");
         }
     }
 }
@@ -145,7 +326,16 @@ fn sanitize_module_name(raw: &str) -> Result<String, String> {
 }
 
 fn derive_module_name_from_path(p: &Path) -> String {
-    let stem = p
+    let resolved = if p.as_os_str() == "." || p.file_name().is_none() {
+        std::fs::canonicalize(p)
+            .or_else(|_| std::env::current_dir())
+            .ok()
+    } else {
+        None
+    };
+    let stem = resolved
+        .as_deref()
+        .unwrap_or(p)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("app_core");
@@ -172,18 +362,123 @@ pub fn scaffold_erminea_project(
     mod_name: &str,
     force: bool,
 ) -> Result<Vec<PathBuf>, String> {
-    let mod_name = sanitize_module_name(mod_name)?;
+    let outcome = scaffold_with_options(&InitOptions {
+        target_dir,
+        mod_name,
+        template: InitTemplate::Standalone,
+        embed: false,
+        umbrella: None,
+        force,
+    })?;
+    Ok(outcome.files)
+}
+
+fn ensure_gitignore_cache_entry(target_dir: &Path) -> Result<bool, String> {
+    let gi_path = target_dir.join(".gitignore");
+    if gi_path.exists() {
+        let existing = fs::read_to_string(&gi_path)
+            .map_err(|e| format!("failed reading `{}`: {e}", gi_path.display()))?;
+        if existing.lines().any(|l| {
+            let t = l.trim();
+            t == ".erminea-cache" || t == ".erminea-cache/" || t == "/.erminea-cache/"
+        }) {
+            return Ok(false);
+        }
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(".erminea-cache/\n");
+        fs::write(&gi_path, updated)
+            .map_err(|e| format!("failed updating `{}`: {e}", gi_path.display()))?;
+        Ok(true)
+    } else {
+        fs::write(&gi_path, ".erminea-cache/\n")
+            .map_err(|e| format!("failed writing `{}`: {e}", gi_path.display()))?;
+        Ok(true)
+    }
+}
+
+pub fn scaffold_with_options(opts: &InitOptions<'_>) -> Result<InitOutcome, String> {
+    let mod_name = sanitize_module_name(opts.mod_name)?;
     let table_name = format!("{}Table", crate::to_pascal_ident(&mod_name));
+    let target_dir = opts.target_dir;
 
-    let spec_rel = PathBuf::from("spec").join(format!("{mod_name}.spec.ermn"));
-    let sched_rel = PathBuf::from("spec").join(format!("{mod_name}.sched.ermn"));
-    let main_rel = PathBuf::from("src").join("main.c");
-    let make_rel = PathBuf::from("Makefile");
-    let gitignore_rel = PathBuf::from(".gitignore");
+    if let Some(umb) = opts.umbrella {
+        crate::reject_source_output_path(umb)?;
+    }
 
-    for rel in [&spec_rel, &sched_rel, &main_rel, &make_rel, &gitignore_rel] {
-        let full = target_dir.join(rel);
-        if full.exists() && !force {
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    match opts.template {
+        InitTemplate::Standalone => {
+            let manifest_content = render_manifest_host(&mod_name, &format!("{mod_name}_host.h"), true, opts.umbrella);
+            files.push((target_dir.join(MANIFEST_FILENAME), manifest_content));
+            files.push((
+                target_dir.join("spec").join(format!("{mod_name}.spec.ermn")),
+                render_spec_template(&mod_name, &table_name),
+            ));
+            files.push((
+                target_dir.join("spec").join(format!("{mod_name}.sched.ermn")),
+                render_sched_template(&mod_name, &table_name),
+            ));
+            files.push((
+                target_dir.join("src").join("main.c"),
+                render_main_c_template(&mod_name, &table_name),
+            ));
+            files.push((target_dir.join("Makefile"), render_makefile_template(&mod_name)));
+            files.push((
+                target_dir.join(".gitignore"),
+                "build/\ngenerated/\n.erminea-cache/\n*.o\n".to_string(),
+            ));
+        }
+        InitTemplate::Host => {
+            files.push((
+                target_dir.join(MANIFEST_FILENAME),
+                render_manifest_host(&mod_name, &format!("{mod_name}.h"), true, opts.umbrella),
+            ));
+            files.push((
+                target_dir.join("spec").join(format!("{mod_name}.spec.ermn")),
+                render_spec_template(&mod_name, &table_name),
+            ));
+            files.push((
+                target_dir.join("spec").join(format!("{mod_name}.sched.ermn")),
+                render_sched_template(&mod_name, &table_name),
+            ));
+        }
+        InitTemplate::Stateless => {
+            files.push((
+                target_dir.join(MANIFEST_FILENAME),
+                render_manifest_host(&mod_name, &format!("{mod_name}.h"), false, opts.umbrella),
+            ));
+            files.push((
+                target_dir.join("spec").join(format!("{mod_name}.spec.ermn")),
+                render_stateless_spec_template(&mod_name),
+            ));
+        }
+        InitTemplate::Ctrl => {
+            files.push((
+                target_dir.join(MANIFEST_FILENAME),
+                render_manifest_ctrl(&mod_name, opts.umbrella),
+            ));
+            files.push((
+                target_dir.join("spec").join(format!("{mod_name}.ctrl.ermn")),
+                render_ctrl_template(&mod_name),
+            ));
+        }
+        InitTemplate::Bundle => {
+            files.push((
+                target_dir.join(MANIFEST_FILENAME),
+                render_manifest_bundle(&mod_name),
+            ));
+            files.push((
+                target_dir.join("spec").join(format!("{mod_name}.spec.sexp")),
+                render_bundle_spec_template(&mod_name, &table_name),
+            ));
+        }
+    }
+
+    for (full, _) in &files {
+        if full.exists() && !opts.force {
             return Err(format!(
                 "`{}` already exists (pass `--force` to overwrite)",
                 full.display()
@@ -193,32 +488,142 @@ pub fn scaffold_erminea_project(
 
     fs::create_dir_all(target_dir.join("spec"))
         .map_err(|e| format!("failed creating `spec/`: {e}"))?;
-    fs::create_dir_all(target_dir.join("src"))
-        .map_err(|e| format!("failed creating `src/`: {e}"))?;
+    if !opts.embed {
+        fs::create_dir_all(target_dir.join("src"))
+            .map_err(|e| format!("failed creating `src/`: {e}"))?;
+    }
     fs::create_dir_all(target_dir.join("generated"))
         .map_err(|e| format!("failed creating `generated/`: {e}"))?;
 
-    let spec_content = render_spec_template(&mod_name, &table_name);
-    let sched_content = render_sched_template(&mod_name, &table_name);
-    let main_content = render_main_c_template(&mod_name, &table_name);
-    let make_content = render_makefile_template(&mod_name);
-    let gitignore_content = "build/\ngenerated/\n.erminea-cache/\n*.o\n";
-
-    let files = [
-        (target_dir.join(&spec_rel), spec_content),
-        (target_dir.join(&sched_rel), sched_content),
-        (target_dir.join(&main_rel), main_content),
-        (target_dir.join(&make_rel), make_content),
-        (target_dir.join(&gitignore_rel), gitignore_content.to_string()),
-    ];
-
     let mut written = Vec::with_capacity(files.len());
     for (path, content) in files {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating `{}`: {e}", parent.display()))?;
+            }
+        }
         fs::write(&path, content)
             .map_err(|e| format!("failed writing `{}`: {e}", path.display()))?;
         written.push(path);
     }
-    Ok(written)
+
+    let gitignore_updated = if opts.embed {
+        ensure_gitignore_cache_entry(target_dir)?
+    } else {
+        false
+    };
+
+    Ok(InitOutcome {
+        module: mod_name,
+        files: written,
+        gitignore_updated,
+    })
+}
+
+fn umbrella_clause(include_hdr: &str, umbrella: Option<&str>) -> String {
+    let Some(umb) = umbrella else {
+        return String::new();
+    };
+    let inc_name = Path::new(include_hdr)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(include_hdr);
+    let umb_parent = Path::new(umb).parent().unwrap_or_else(|| Path::new(""));
+    let rel_inc = if umb_parent == Path::new("generated") {
+        inc_name.to_string()
+    } else {
+        format!("generated/{inc_name}")
+    };
+    format!("\n  (umbrella_c (out \"{umb}\") (include \"{rel_inc}\"))")
+}
+
+fn render_manifest_host(m: &str, out_hdr: &str, with_sched: bool, umbrella: Option<&str>) -> String {
+    let sched_line = if with_sched {
+        format!("\n    (sched \"spec/{m}.sched.ermn\")")
+    } else {
+        String::new()
+    };
+    let umb = umbrella_clause(out_hdr, umbrella);
+    format!(
+        r#"(erminea_project {m}
+  (forbid_assumed true)
+  (host_c "spec/{m}.spec.ermn"{sched_line}
+    (out "generated/{out_hdr}")){umb})
+"#
+    )
+}
+
+fn render_manifest_ctrl(m: &str, umbrella: Option<&str>) -> String {
+    let out_hdr = format!("{m}_ctrl.h");
+    let umb = umbrella_clause(&out_hdr, umbrella);
+    format!(
+        r#"(erminea_project {m}
+  (forbid_assumed true)
+  (ctrl_c "spec/{m}.ctrl.ermn" (out "generated/{out_hdr}")){umb})
+"#
+    )
+}
+
+fn render_manifest_bundle(m: &str) -> String {
+    format!(
+        r#"(erminea_project {m}
+  (forbid_assumed true)
+  (bundle "spec/{m}.spec.sexp"
+    (c_dir "generated/erminea_bundle")
+    (web_dir "web/erminea")))
+"#
+    )
+}
+
+fn render_stateless_spec_template(m: &str) -> String {
+    format!(
+        r#"(host_spec {m}
+  (context rt_pure (forbid alloc lock syscall))
+  (single_owner
+    (proc clamp_u32
+      (ctx rt_pure)
+      (params (x u32) (lo u32) (hi u32))
+      (returns u32)
+      (requires {{ lo <= hi }})
+      (ensures {{ result >= lo && result <= hi }})
+      (when {{ x < lo }}
+        (return lo))
+      (when {{ x > hi }}
+        (return hi))
+      (return x))))
+"#
+    )
+}
+
+fn render_ctrl_template(m: &str) -> String {
+    format!(
+        r#"(ctrl {m}_ctrl
+  (env {m}_env)
+  (region main
+    (initial Idle)
+    (state Idle)
+    (state Running)
+    (transitions
+      (trans start (from Idle) (to Running))
+      (trans stop (from Running) (to Idle)))))
+"#
+    )
+}
+
+fn render_bundle_spec_template(m: &str, tbl: &str) -> String {
+    format!(
+        r#"(spec {m}
+  (table {tbl}
+    (key id u32)
+    (capacity 1024)
+    (param gain f32 1.0 (range 0.0 4.0))
+    (col x f32 (range -10.0 10.0)))
+  (kernel scale_x
+    (table {tbl})
+    (update x (* x gain))))
+"#
+    )
 }
 
 fn render_spec_template(m: &str, tbl: &str) -> String {
@@ -230,51 +635,48 @@ fn render_spec_template(m: &str, tbl: &str) -> String {
   (table {tbl}
     (cap 1024)
     ;; Hot lookup fields
-    (field key_hash  u32)
-    (field tag       u16)
-    (field flags     u16)
-    (field value     u32)
-    (field hits      u32)
+    (field key_hash u32)
+    (field tag u16)
+    (field flags u16)
+    (field value u32)
+    (field hits u32)
     ;; Cold audit metadata (separated automatically by `erminea autotune-host`)
     (field audit_seq u64)
-    (field audit_ts  u64))
+    (field audit_ts u64))
 
-  (context rt_hot
-    (forbid alloc lock syscall))
+  (context rt_hot (forbid alloc lock syscall))
 
   (single_owner
     (target {tbl})
 
     (pass lookup_hot
       (ctx rt_hot)
-      (read  key_hash tag flags value)
+      (read key_hash tag flags value)
       (write hits))
 
     (pass cold_audit
       (ctx rt_hot)
-      (read  audit_ts)
+      (read audit_ts)
       (write audit_seq))
 
     ;; 1. 4-way set-associative lookup with multi-output `(out u32)` value pointer.
     ;;    Bitwuzla proves definite assignment of `val_out` across every return path.
     (proc probe_4way
       (ctx rt_hot)
-      (read  key_hash tag flags value)
+      (read key_hash tag flags value)
       (write hits)
-      (params
-        (set_base u32)
-        (needle_hash u32)
-        (needle_tag u16)
-        (val_out (out u32)))
+      (params (set_base u32) (needle_hash u32) (needle_tag u16) (val_out (out u32)))
       (returns u32)
       (requires {{ set_base <= 1020 }})
-      (ensures  {{ result == 4294967295 || (result >= set_base && result < set_base + 4) }})
+      (ensures {{ result == 4294967295 || (result >= set_base && result < set_base + 4) }})
       (set_out val_out 0)
-      (for way 0 4
+      (for way
+        0
+        4
         (let idx u32 {{ set_base + way }})
-        (when {{ flags[idx] != 0 && key_hash[idx] == needle_hash && tag[idx] == needle_tag }}
-          (when {{ hits[idx] < 4294967295 }}
-            (set_col hits idx {{ hits[idx] + 1 }}))
+        (when
+          {{ flags[idx] != 0 && key_hash[idx] == needle_hash && tag[idx] == needle_tag }}
+          (when {{ hits[idx] < 4294967295 }} (set_col hits idx {{ hits[idx] + 1 }}))
           (set_out val_out {{ value[idx] }})
           (return idx)))
       (return 4294967295))
@@ -286,7 +688,9 @@ fn render_spec_template(m: &str, tbl: &str) -> String {
       (params (shift u32))
       (returns void)
       (requires {{ shift <= 8 }})
-      (for i 0 1024
+      (for i
+        0
+        1024
         (set_col hits i {{ hits[i] >> shift }})))
 
     ;; 3. Zero-copy 8-byte wire frame decoder (`[tag:u16_le][len:u16_le][val:u32_le]`)
@@ -301,14 +705,12 @@ fn render_spec_template(m: &str, tbl: &str) -> String {
         (val_out (out u32)))
       (returns u32)
       (requires {{ pos <= pkt_len }})
-      (ensures  {{ result == 0 || (result == pos + 8 && result <= pkt_len) }})
+      (ensures {{ result == 0 || (result == pos + 8 && result <= pkt_len) }})
       (set_out tag_out 0)
       (set_out val_out 0)
-      (when {{ pkt_len - pos < 8 }}
-        (return 0))
+      (when {{ pkt_len - pos < 8 }} (return 0))
       (let pay_len u16 {{ read_u16_le(pkt, pos + 2) }})
-      (when {{ to_u32(pay_len) != 4 }}
-        (return 0))
+      (when {{ to_u32(pay_len) != 4 }} (return 0))
       (set_out tag_out {{ read_u16_le(pkt, pos) }})
       (set_out val_out {{ read_u32_le(pkt, pos + 4) }})
       (return {{ pos + 8 }}))
@@ -316,14 +718,11 @@ fn render_spec_template(m: &str, tbl: &str) -> String {
     ;; 4. Round-trip proved 8-byte wire frame encoder (`write_u16_le` / `write_u32_le`).
     (proc encode_frame_u32
       (ctx rt_hot)
-      (params
-        (out_buf (mut_slice u8 out_cap))
-        (out_cap u32)
-        (tag_in u16)
-        (val_in u32))
+      (params (out_buf (mut_slice u8 out_cap)) (out_cap u32) (tag_in u16) (val_in u32))
       (returns u32)
       (requires {{ out_cap >= 8 }})
-      (ensures  {{
+      (ensures
+        {{
         result == 8
         && read_u16_le(out_buf, 0) == tag_in
         && read_u16_le(out_buf, 2) == 4
@@ -483,13 +882,12 @@ BIN     := build/{m}_app
 all: run
 
 prove:
-	$(ERMINEA) prove-host $(SPEC) $(SCHED)
+	$(ERMINEA) check erminea.ermn --forbid-assumed
 
 codegen: $(GEN_HDR)
 
-$(GEN_HDR): $(SPEC) $(SCHED)
-	@mkdir -p generated
-	$(ERMINEA) emit-host-c $(SPEC) $(SCHED) $(GEN_HDR)
+$(GEN_HDR): erminea.ermn $(SPEC) $(SCHED)
+	$(ERMINEA) sync .
 
 build: $(BIN)
 

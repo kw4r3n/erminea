@@ -470,7 +470,7 @@ fn mcp_roundtrip_newline_and_content_length_framing() {
     assert_eq!(lines.len(), 4, "notification must emit no reply; got:\n{stdout}");
     let r2 = parse_json(lines[1]).unwrap();
     let tools = r2.get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 12);
     let r4 = parse_json(lines[3]).unwrap();
     assert_eq!(
         r4.get("result").and_then(|r| r.get("isError")).and_then(JsonValue::as_bool),
@@ -2880,4 +2880,223 @@ int main(void) {
         !wasm_has_import_section(&wasm_bytes),
         "wide_num.wasm must have zero imports"
     );
+}
+
+#[test]
+fn init_embed_and_sync_manifest_end_to_end() {
+    let tmp = TempDir::new("erminea_embed_sync");
+
+    // 1. Pre-populated repository: existing Makefile & .gitignore must not be clobbered.
+    let embed_dir = tmp.path().join("my_host_repo");
+    fs::create_dir_all(&embed_dir).unwrap();
+    fs::write(embed_dir.join("Makefile"), "all:\n\t@echo existing\n").unwrap();
+    fs::write(embed_dir.join(".gitignore"), "build/\n").unwrap();
+
+    let init_out = Command::new(erminea_bin())
+        .args(["init", "--embed", "--template", "host", "--name", "demo_host", "--umbrella", "generated/demo_all.h", "--sync", "--json"])
+        .arg(&embed_dir)
+        .output()
+        .expect("run erminea init --embed --sync");
+    assert!(
+        init_out.status.success(),
+        "init --embed --sync failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(embed_dir.join("Makefile")).unwrap(),
+        "all:\n\t@echo existing\n"
+    );
+    assert!(!embed_dir.join("src/main.c").exists());
+    let gi = fs::read_to_string(embed_dir.join(".gitignore")).unwrap();
+    assert!(gi.contains("build/") && gi.contains(".erminea-cache/"));
+    assert!(embed_dir.join("generated/demo_host.h").is_file());
+    assert!(embed_dir.join("generated/demo_all.h").is_file());
+
+    // Re-running init --embed --force keeps `.erminea-cache/` idempotent (appears once).
+    let init_again = Command::new(erminea_bin())
+        .args(["init", "--embed", "--template", "host", "--name", "demo_host", "--force"])
+        .arg(&embed_dir)
+        .output()
+        .expect("re-run init --embed");
+    assert!(init_again.status.success());
+    let gi2 = fs::read_to_string(embed_dir.join(".gitignore")).unwrap();
+    assert_eq!(gi2.matches(".erminea-cache/").count(), 1);
+
+    // Generated header compiles cleanly under strict C11.
+    let drv = embed_dir.join("drv.c");
+    fs::write(&drv, "#include \"generated/demo_host.h\"\nint main(void) { DemoHostTable t; demo_host_init(&t); return 0; }\n").unwrap();
+    let cc = Command::new("clang")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(&embed_dir)
+        .arg(&drv)
+        .arg("-o")
+        .arg(embed_dir.join("drv"))
+        .output()
+        .expect("clang compile generated header");
+    assert!(cc.status.success(), "clang failed:\n{}", String::from_utf8_lossy(&cc.stderr));
+
+    // `sync --check` succeeds when fresh and fails on drift.
+    let chk_ok = Command::new(erminea_bin())
+        .args(["sync", "--check", "--json"])
+        .arg(&embed_dir)
+        .output()
+        .expect("sync --check ok");
+    assert!(chk_ok.status.success(), "sync --check failed:\n{}", String::from_utf8_lossy(&chk_ok.stdout));
+
+    // `erminea check --fmt-check` accepts the manifest itself.
+    let fmt_chk = Command::new(erminea_bin())
+        .args(["check", "--fmt-check", "--forbid-assumed", "--json"])
+        .arg(embed_dir.join("erminea.ermn"))
+        .output()
+        .expect("check manifest");
+    assert!(
+        fmt_chk.status.success(),
+        "check manifest --fmt-check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&fmt_chk.stdout),
+        String::from_utf8_lossy(&fmt_chk.stderr)
+    );
+
+    let orig_hdr = fs::read_to_string(embed_dir.join("generated/demo_host.h")).unwrap();
+    fs::write(embed_dir.join("generated/demo_host.h"), format!("{orig_hdr}\n/* drift */\n")).unwrap();
+    let chk_drift = Command::new(erminea_bin())
+        .args(["sync", "--check"])
+        .arg(&embed_dir)
+        .output()
+        .expect("sync --check drift");
+    assert!(!chk_drift.status.success(), "expected sync --check to reject drifted header");
+
+    // 2. Multi-target manifest: stateful host_c (missing sched auto-autotuned) + stateless host_c + ctrl_c + umbrella_c.
+    let multi = tmp.path().join("multi_repo");
+    fs::create_dir_all(multi.join("spec")).unwrap();
+    fs::write(
+        multi.join("spec/state.spec.ermn"),
+        r#"(host_spec st_mod
+  (table StTbl (cap 64) (field a u32) (field b u32))
+  (context rt (forbid alloc lock syscall))
+  (single_owner (target StTbl)
+    (proc inc_a (ctx rt) (write a) (params (i u32)) (returns void)
+      (requires { i < 64 && a[i] < 1000 })
+      (set_col a i { a[i] + 1 }))))
+"#,
+    ).unwrap();
+    fs::write(
+        multi.join("spec/pure.spec.ermn"),
+        r#"(host_spec pure_mod
+  (context rt (forbid alloc lock syscall))
+  (single_owner
+    (proc add_sat (ctx rt) (params (x u32) (y u32)) (returns u32)
+      (requires { x <= 100 && y <= 100 })
+      (ensures { result == x + y })
+      (return { x + y }))))
+"#,
+    ).unwrap();
+    fs::write(
+        multi.join("spec/ui.ctrl.ermn"),
+        r#"(ctrl ui_ctrl
+  (env ui_env)
+  (region main (initial Idle)
+    (state Idle)
+    (state Active)
+    (transitions
+      (trans go (from Idle) (to Active))
+      (trans back (from Active) (to Idle)))))
+"#,
+    ).unwrap();
+    fs::write(
+        multi.join("erminea.ermn"),
+        r#"(erminea_project multi_demo
+  (forbid_assumed true)
+  (host_c "spec/state.spec.ermn"
+    (sched "sched/state.sched.ermn")
+    (out "generated/st_mod.h")
+    (autotune (trials 1) (loop_tune false)))
+  (host_c "spec/pure.spec.ermn" (out "generated/pure_mod.h"))
+  (ctrl_c "spec/ui.ctrl.ermn" (out "generated/ui_ctrl.h"))
+  (umbrella_c
+    (out "generated/multi_all.h")
+    (include "st_mod.h" "pure_mod.h" "ui_ctrl.h")))
+"#,
+    ).unwrap();
+
+    let multi_sync = Command::new(erminea_bin())
+        .args(["sync", "--json"])
+        .arg(&multi)
+        .output()
+        .expect("multi sync");
+    assert!(
+        multi_sync.status.success(),
+        "multi sync failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&multi_sync.stdout),
+        String::from_utf8_lossy(&multi_sync.stderr)
+    );
+    assert!(multi.join("sched/state.sched.ermn").is_file());
+    assert!(multi.join("generated/st_mod.h").is_file());
+    assert!(multi.join("generated/pure_mod.h").is_file());
+    assert!(multi.join("generated/ui_ctrl.h").is_file());
+    let umb = fs::read_to_string(multi.join("generated/multi_all.h")).unwrap();
+    assert!(umb.contains("#ifndef MULTI_ALL_H") && umb.contains("#include \"ui_ctrl.h\""));
+
+    let multi_chk = Command::new(erminea_bin())
+        .args(["sync", "--check"])
+        .arg(&multi)
+        .output()
+        .expect("multi sync --check");
+    assert!(
+        multi_chk.status.success(),
+        "multi sync --check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&multi_chk.stdout),
+        String::from_utf8_lossy(&multi_chk.stderr)
+    );
+
+    // 3. Bundle template + MCP `erminea_init` / `erminea_sync` flow.
+    let bundle_dir = tmp.path().join("bundle_repo");
+    fs::create_dir_all(&bundle_dir).unwrap();
+    let mcp_req = format!(
+        "{}\n{}\n",
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_init\",\"arguments\":{{\"target_dir\":\"{}\",\"embed\":true,\"template\":\"stateless\",\"name\":\"mcp_pure\",\"sync\":true}}}}}}",
+            bundle_dir.to_string_lossy()
+        ),
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_sync\",\"arguments\":{{\"path\":\"{}\",\"check\":true}}}}}}",
+            bundle_dir.to_string_lossy()
+        ),
+    );
+    let mut mcp_out = Vec::new();
+    erminea_cli::handle_mcp_stream(mcp_req.as_bytes(), &mut mcp_out).expect("mcp init/sync");
+    let mcp_s = String::from_utf8(mcp_out).unwrap();
+    assert!(
+        !mcp_s.contains("\"isError\":true"),
+        "MCP init/sync returned error:\n{mcp_s}"
+    );
+    assert!(bundle_dir.join("generated/mcp_pure.h").is_file());
+
+    // Bundle template sync + --check
+    let bdir = tmp.path().join("kern_repo");
+    let binit = Command::new(erminea_bin())
+        .args(["init", "--embed", "--template", "bundle", "--name", "demo_kern", "--sync", "--json"])
+        .arg(&bdir)
+        .output()
+        .expect("bundle init --sync");
+    assert!(
+        binit.status.success(),
+        "bundle init --sync failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&binit.stdout),
+        String::from_utf8_lossy(&binit.stderr)
+    );
+    let bchk = Command::new(erminea_bin())
+        .args(["sync", "--check"])
+        .arg(&bdir)
+        .output()
+        .expect("bundle sync --check");
+    assert!(
+        bchk.status.success(),
+        "bundle sync --check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&bchk.stdout),
+        String::from_utf8_lossy(&bchk.stderr)
+    );
+    assert!(bdir.join("generated/erminea_bundle/demo_kern_bundle.h").is_file());
+    assert!(bdir.join("web/erminea/demo_kern_simd128.wasm").is_file());
+    assert!(bdir.join("web/erminea/demo_kern_gpu.wgsl").is_file());
 }

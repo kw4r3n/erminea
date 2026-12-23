@@ -306,8 +306,18 @@ impl MlirToolchain {
         Ok(())
     }
 
-    /// Lowers textual CPU MLIR -> LLVM dialect -> LLVM IR -> relocatable native object (`.o`) for zero-dlopen C11 ABI static linking.
+    /// Lowers textual CPU MLIR -> LLVM dialect -> LLVM IR -> relocatable object (`.o`) for zero-dlopen C11 ABI static linking (`-march=native`).
     pub fn compile_cpu_object(&self, mlir_src: &str, out_obj: &Path) -> Result<(), String> {
+        self.compile_cpu_object_with_arch(mlir_src, out_obj, Some("native"))
+    }
+
+    /// Lowers textual CPU MLIR -> LLVM dialect -> LLVM IR -> relocatable object (`.o`) with optional `-march=<arch>`.
+    pub fn compile_cpu_object_with_arch(
+        &self,
+        mlir_src: &str,
+        out_obj: &Path,
+        march: Option<&str>,
+    ) -> Result<(), String> {
         let in_mlir = make_temp_path("cpu_obj_in", "mlir");
         let lowered_mlir = make_temp_path("cpu_obj_llvm", "mlir");
         let llvm_ll = make_temp_path("cpu_obj_ir", "ll");
@@ -317,8 +327,13 @@ impl MlirToolchain {
         let result = (|| -> Result<(), String> {
             self.lower_cpu_mlir_to_llvm_ir(&in_mlir, &lowered_mlir, &llvm_ll, "")?;
 
-            let clang_out = Command::new(&self.clang)
-                .args(["-O3", "-march=native", "-c", "-fPIC", "-Wno-override-module"])
+            let mut cmd = Command::new(&self.clang);
+            cmd.arg("-O3");
+            if let Some(arch) = march {
+                cmd.arg(format!("-march={arch}"));
+            }
+            let clang_out = cmd
+                .args(["-c", "-fPIC", "-Wno-override-module"])
                 .arg(&llvm_ll)
                 .arg("-o")
                 .arg(out_obj)
@@ -611,6 +626,16 @@ i32 erminea_wasm_dispatch({col_params_str}, u32 capacity, u32 out_off) {{
 
     /// Lowers textual CPU MLIR -> LLVM dialect -> LLVM IR -> native `-O3 -march=native` shared library (`.so`).
     pub fn compile_cpu_shared_lib(&self, mlir_src: &str, out_so: &Path) -> Result<(), String> {
+        self.compile_cpu_shared_lib_with_arch(mlir_src, out_so, Some("native"))
+    }
+
+    /// Lowers textual CPU MLIR -> LLVM dialect -> LLVM IR -> shared library (`.so`) with optional `-march=<arch>`.
+    pub fn compile_cpu_shared_lib_with_arch(
+        &self,
+        mlir_src: &str,
+        out_so: &Path,
+        march: Option<&str>,
+    ) -> Result<(), String> {
         let in_mlir = make_temp_path("cpu_in", "mlir");
         let lowered_mlir = make_temp_path("cpu_llvm", "mlir");
         let llvm_ll = make_temp_path("cpu_ir", "ll");
@@ -620,14 +645,13 @@ i32 erminea_wasm_dispatch({col_params_str}, u32 capacity, u32 out_off) {{
         let result = (|| -> Result<(), String> {
             self.lower_cpu_mlir_to_llvm_ir(&in_mlir, &lowered_mlir, &llvm_ll, "")?;
 
-            let clang_out = Command::new(&self.clang)
-                .args([
-                    "-O3",
-                    "-march=native",
-                    "-shared",
-                    "-fPIC",
-                    "-Wno-override-module",
-                ])
+            let mut cmd = Command::new(&self.clang);
+            cmd.arg("-O3");
+            if let Some(arch) = march {
+                cmd.arg(format!("-march={arch}"));
+            }
+            let clang_out = cmd
+                .args(["-shared", "-fPIC", "-Wno-override-module"])
                 .arg(&llvm_ll)
                 .arg("-o")
                 .arg(out_so)

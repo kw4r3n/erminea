@@ -25,6 +25,10 @@
 # 全 121 ワークスペーステスト + release ビルド (警告ゼロ)
 cargo test --workspace && cargo build --release
 
+# 既存リポジトリへの導入（erminea.ermn 生成 + 検証 + ヘッダ出力を 2 コマンドで完結）
+erminea init --embed --sync
+erminea sync --check
+
 # ホスト Lease プロトコル & AoS ⇄ SoA C11 生成・実機ベンチマーク
 ./examples/host_lease/build_and_run.sh
 

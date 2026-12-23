@@ -405,6 +405,36 @@ fn tool_definitions() -> Vec<JsonValue> {
             },
         }),
         json_val!({
+            "name": "erminea_init",
+            "description": "Scaffold a standalone project or embed an `erminea.ermn` manifest and starter spec into an existing repository.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_dir": { "type": "string" },
+                    "embed": { "type": "boolean" },
+                    "template": { "type": "string" },
+                    "name": { "type": "string" },
+                    "umbrella": { "type": "string" },
+                    "sync": { "type": "boolean" },
+                    "force": { "type": "boolean" },
+                },
+            },
+        }),
+        json_val!({
+            "name": "erminea_sync",
+            "description": "Verify and idempotently regenerate all targets declared in `erminea.ermn` (or check drift when `check` is true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "check": { "type": "boolean" },
+                    "autotune": { "type": "boolean" },
+                    "forbid_assumed": { "type": "boolean" },
+                    "no_probe": { "type": "boolean" },
+                },
+            },
+        }),
+        json_val!({
             "name": "erminea_check",
             "description": "Batch-discover and verify `*.spec.ermn`/`*.spec.sexp` files in parallel (Bitwuzla proofs + companion schedule check + optional probe & fmt_check).",
             "inputSchema": {
@@ -478,6 +508,8 @@ fn call_tool(name: &str, args: &JsonValue) -> (JsonValue, bool) {
         "erminea_autotune_host" => tool_autotune_host(args),
         "erminea_canon_sexp" => tool_canon_sexp(args),
         "erminea_fmt" => tool_fmt(args),
+        "erminea_init" => tool_init(args),
+        "erminea_sync" => tool_sync(args),
         "erminea_check" => tool_check(args),
         other => err_payload(format!("unknown tool `{other}`")),
     }
@@ -761,6 +793,142 @@ fn tool_fmt(args: &JsonValue) -> (JsonValue, bool) {
     let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
     match fmt_files_report(&path_refs, check) {
         Ok((all_ok, rep)) => (rep, !all_ok),
+        Err(e) => err_payload(e),
+    }
+}
+
+fn tool_init(args: &JsonValue) -> (JsonValue, bool) {
+    let embed = match optional_bool(args, "embed", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
+    let template_str = match optional_str(args, "template") {
+        Ok(v) => v,
+        Err(e) => return err_payload(e),
+    };
+    let template = match template_str {
+        Some(t) => match crate::init_proj::InitTemplate::parse(t) {
+            Ok(parsed) => parsed,
+            Err(e) => return err_payload(e),
+        },
+        None if embed => crate::init_proj::InitTemplate::Host,
+        None => crate::init_proj::InitTemplate::Standalone,
+    };
+    let effective_embed = embed || template != crate::init_proj::InitTemplate::Standalone;
+    if effective_embed && template == crate::init_proj::InitTemplate::Standalone {
+        return err_payload("`embed` cannot be combined with `template=\"standalone\"`".to_string());
+    }
+    let target_dir_str = match optional_str(args, "target_dir") {
+        Ok(Some(d)) => d,
+        Ok(None) if effective_embed => ".",
+        Ok(None) => return err_payload("missing required string argument `target_dir`".to_string()),
+        Err(e) => return err_payload(e),
+    };
+    let custom_name = match optional_str(args, "name") {
+        Ok(v) => v,
+        Err(e) => return err_payload(e),
+    };
+    let umbrella = match optional_str(args, "umbrella") {
+        Ok(v) => v,
+        Err(e) => return err_payload(e),
+    };
+    let do_sync = match optional_bool(args, "sync", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
+    let force = match optional_bool(args, "force", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
+
+    let target_dir = Path::new(target_dir_str);
+    let derived_name = custom_name.map(str::to_string).unwrap_or_else(|| {
+        let resolved = if target_dir.as_os_str() == "." || target_dir.file_name().is_none() {
+            fs::canonicalize(target_dir)
+                .or_else(|_| std::env::current_dir())
+                .unwrap_or_else(|_| target_dir.to_path_buf())
+        } else {
+            target_dir.to_path_buf()
+        };
+        resolved
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("app_core")
+            .to_string()
+    });
+    let outcome = match crate::init_proj::scaffold_with_options(&crate::init_proj::InitOptions {
+        target_dir,
+        mod_name: &derived_name,
+        template,
+        embed: effective_embed,
+        umbrella,
+        force,
+    }) {
+        Ok(o) => o,
+        Err(e) => return err_payload(e),
+    };
+    let mut sync_json = JsonValue::Null;
+    let mut sync_ok = true;
+    if do_sync {
+        match crate::sync_proj::sync_project(target_dir, crate::sync_proj::SyncOptions::default()) {
+            Ok((ok, rep)) => {
+                sync_ok = ok;
+                sync_json = rep;
+            }
+            Err(e) => return err_payload(e),
+        }
+    }
+    let files: Vec<String> = outcome
+        .files
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    (
+        json_val!({
+            "ok": sync_ok,
+            "module": outcome.module,
+            "template": template.label(),
+            "embed": effective_embed,
+            "target_dir": target_dir_str,
+            "gitignore_updated": outcome.gitignore_updated,
+            "files": files,
+            "synced": do_sync,
+            "sync": sync_json,
+        }),
+        !sync_ok,
+    )
+}
+
+fn tool_sync(args: &JsonValue) -> (JsonValue, bool) {
+    let path_str = match optional_str(args, "path") {
+        Ok(Some(p)) => p,
+        Ok(None) => ".",
+        Err(e) => return err_payload(e),
+    };
+    let check_only = match optional_bool(args, "check", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
+    let autotune = match optional_bool(args, "autotune", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
+    let forbid_assumed = match optional_bool(args, "forbid_assumed", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
+    let no_probe = match optional_bool(args, "no_probe", false) {
+        Ok(b) => b,
+        Err(e) => return err_payload(e),
+    };
+    let opts = crate::sync_proj::SyncOptions {
+        check_only,
+        autotune,
+        forbid_assumed,
+        no_probe,
+    };
+    match crate::sync_proj::sync_project(Path::new(path_str), opts) {
+        Ok((ok, rep)) => (rep, !ok),
         Err(e) => err_payload(e),
     }
 }

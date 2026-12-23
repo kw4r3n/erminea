@@ -3,6 +3,7 @@ mod bundle;
 pub mod check;
 pub mod init_proj;
 pub mod mcp;
+pub mod sync_proj;
 pub(crate) use check::check_paths_report;
 pub use check::run_check_cmd;
 pub use mcp::handle_mcp_stream;
@@ -48,7 +49,8 @@ fn print_usage() {
         "erminea 0.1.0 - Spec-to-Roofline Equivalence, MLIR Compiler & Hardware Autotuner\n\
          \n\
          Usage (Spec-Driven Compiler, Verifier & Autotuner):\n\
-         \x20 erminea init           <dir> [--name <mod>] [--force] [--json]   Scaffold a new .ermn + C11 project\n\
+         \x20 erminea init           [dir] [--embed] [--template standalone|host|stateless|ctrl|bundle] [--name <mod>] [--umbrella <hdr>] [--sync] [--force] [--json]\n\
+         \x20 erminea sync           [dir_or_manifest] [--check] [--autotune] [--forbid-assumed] [--no-probe] [--json]\n\
          \x20 erminea check          [paths...] [--no-probe] [--fmt-check] [--forbid-assumed] [--json]\n\
          \x20 erminea probe          <spec.ermn|spec.sexp> [--json]            Detect vacuity, under-constraints & determinism\n\
          \x20 erminea fmt            [--check] [--stdout] [--json] <files...>  Lossless formatter with canonical AST check\n\
@@ -59,7 +61,7 @@ fn print_usage() {
          \x20 erminea emit-ctrl-c    <ctrl.ermn> <out.h> [--json]              Check structural control-plane spec & emit C11 header\n\
          \x20 erminea emit-host-wasm <host.spec.ermn> [host.sched.ermn] <out.wasm> [--json]\n\
          \x20 erminea autotune-host  <host.spec.ermn> [--out best.sched.ermn] [--trials N] [--no-loop-tune] [--header-out out.h [--build-cmd \"<cmd>\"] --bench-cmd \"<cmd>\" --metric k1[,k2,...]] [--json]\n\
-         \x20 erminea emit-bundle    <spec.sexp> [--out-dir <dir>] [--sweep-capacities N1,N2,...]\n\
+         \x20 erminea emit-bundle    <spec.sexp> [--out-dir <dir>] [--sweep-capacities N1,N2,...] [--cpu-arch <arch|none>]\n\
          \x20 erminea autotune       <spec.sexp> [--target all|cpu|gpu] [--capacity N] [--sweep-capacities N1,N2,...]\n\
          \x20                                    [--out best.sched.sexp] [--out-cpu c.sexp] [--out-gpu g.sexp]\n\
          \x20 erminea emit-mlir      <spec.sexp> <sched.sexp>                  Parse Spec + Schedule ASTs and emit MLIR\n\
@@ -961,7 +963,7 @@ fn run_emit_host_c_cmd(args: &[String]) -> i32 {
     report_host_text_emitted(json_out, out_path, &hdr, &spec, &sched, rep.total_solver_ms)
 }
 
-fn generate_host_wasm_loader_mjs(stem: &str, wasm_file: &str, exports: &[String]) -> String {
+pub(crate) fn generate_host_wasm_loader_mjs(stem: &str, wasm_file: &str, exports: &[String]) -> String {
     let fn_name = format!("load{}Wasm", to_pascal_ident(stem));
     let mut bindings = String::new();
     for ex in exports {
@@ -1004,31 +1006,19 @@ export default {fn_name};
     )
 }
 
-fn run_emit_host_wasm_cmd(args: &[String]) -> i32 {
-    let (json_out, out_path_str, spec, sched, rep) = match prepare_emit_host(
-        "emit-host-wasm",
-        "Usage: erminea emit-host-wasm <host_spec.ermn> [host_sched.ermn] <out.wasm> [--json]",
-        args,
-    ) {
-        Ok(t) => t,
-        Err(rc) => return rc,
-    };
+pub(crate) fn emit_host_wasm_artifacts(
+    spec: &HostSpecModule,
+    sched: &HostScheduleDef,
+    out_wasm_path: &str,
+) -> Result<(usize, String, Vec<String>), String> {
+    let (c_src, exports) = host_proto_c::emit_host_wasm_c_source(spec, sched)
+        .map_err(|e| format!("Wasm C codegen failed: {e}"))?;
 
-    let (c_src, exports) = match host_proto_c::emit_host_wasm_c_source(&spec, &sched) {
-        Ok(pair) => pair,
-        Err(e) => {
-            emit_cli_error(json_out, &format!("Wasm C codegen failed: {e}"));
-            return 1;
-        }
-    };
-
-    let out_path = Path::new(out_path_str);
+    let out_path = Path::new(out_wasm_path);
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                emit_cli_error(json_out, &format!("failed to create directory `{parent:?}`: {e}"));
-                return 1;
-            }
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory `{parent:?}`: {e}"))?;
         }
     }
 
@@ -1038,17 +1028,24 @@ fn run_emit_host_wasm_cmd(args: &[String]) -> i32 {
         std::process::id(),
         next_tmp_seq()
     )));
-    if let Err(e) = fs::write(&tmp_c.0, &c_src) {
-        emit_cli_error(json_out, &format!("failed to write temp C source: {e}"));
-        return 1;
-    }
+    fs::write(&tmp_c.0, &c_src)
+        .map_err(|e| format!("failed to write temp C source: {e}"))?;
 
     let clang_bin = probe_mlir_toolchain()
         .0
         .map(|tc| tc.clang)
         .unwrap_or_else(|| std::path::PathBuf::from("clang"));
 
-    let out = match Command::new(&clang_bin)
+    let tmp_wasm = TempFileGuard(out_path.with_file_name(format!(
+        ".{}.tmp.{}.{}",
+        out_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("module.wasm"),
+        std::process::id(),
+        next_tmp_seq()
+    )));
+    let out = Command::new(&clang_bin)
         .args([
             "--target=wasm32-unknown-unknown",
             "-O3",
@@ -1057,26 +1054,18 @@ fn run_emit_host_wasm_cmd(args: &[String]) -> i32 {
             "-Wl,--no-entry",
             "-o",
         ])
-        .arg(out_path)
+        .arg(&tmp_wasm.0)
         .arg(&tmp_c.0)
         .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            emit_cli_error(json_out, &format!("failed to invoke `{}`: {e}", clang_bin.display()));
-            return 1;
-        }
-    };
+        .map_err(|e| format!("failed to invoke `{}`: {e}", clang_bin.display()))?;
     if !out.status.success() {
-        emit_cli_error(
-            json_out,
-            &format!(
-                "clang wasm32 compilation failed:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            ),
-        );
-        return 1;
+        return Err(format!(
+            "clang wasm32 compilation failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
     }
+    fs::rename(&tmp_wasm.0, out_path)
+        .map_err(|e| format!("failed to move wasm output to `{out_wasm_path}`: {e}"))?;
 
     let wasm_bytes = fs::read(out_path).map(|b| b.len()).unwrap_or(0);
     let out_stem = out_path
@@ -1089,10 +1078,29 @@ fn run_emit_host_wasm_cmd(args: &[String]) -> i32 {
         .unwrap_or("module.wasm");
     let mjs_path = out_path.with_file_name(format!("{out_stem}_wasm.mjs"));
     let mjs_src = generate_host_wasm_loader_mjs(out_stem, wasm_file, &exports);
-    if let Err(e) = write_lockfile(&mjs_path.to_string_lossy(), &mjs_src) {
-        emit_cli_error(json_out, &e);
-        return 1;
-    }
+    let mjs_path_str = mjs_path.to_string_lossy().into_owned();
+    write_lockfile(&mjs_path_str, &mjs_src)?;
+    Ok((wasm_bytes, mjs_path_str, exports))
+}
+
+fn run_emit_host_wasm_cmd(args: &[String]) -> i32 {
+    let (json_out, out_path_str, spec, sched, rep) = match prepare_emit_host(
+        "emit-host-wasm",
+        "Usage: erminea emit-host-wasm <host_spec.ermn> [host_sched.ermn] <out.wasm> [--json]",
+        args,
+    ) {
+        Ok(t) => t,
+        Err(rc) => return rc,
+    };
+
+    let (wasm_bytes, mjs_path_str, exports) =
+        match emit_host_wasm_artifacts(&spec, &sched, out_path_str) {
+            Ok(t) => t,
+            Err(e) => {
+                emit_cli_error(json_out, &e);
+                return 1;
+            }
+        };
 
     let layout_lbl = host_layout_label(&spec, &sched);
     if json_out {
@@ -1101,7 +1109,7 @@ fn run_emit_host_wasm_cmd(args: &[String]) -> i32 {
             erminea_spec::json::to_json_pretty(&erminea_spec::json_val!({
                 "ok": true,
                 "out_path": out_path_str,
-                "loader_path": mjs_path.to_string_lossy().into_owned(),
+                "loader_path": mjs_path_str,
                 "wasm_bytes": wasm_bytes,
                 "exports": exports,
                 "layout": layout_lbl,
@@ -1113,7 +1121,7 @@ fn run_emit_host_wasm_cmd(args: &[String]) -> i32 {
             "[EMITTED] {} ({} bytes) + {} (exports={}, layout={}, bitwuzla={:.2} ms)",
             out_path_str,
             wasm_bytes,
-            mjs_path.display(),
+            mjs_path_str,
             exports.len(),
             layout_lbl,
             rep.total_solver_ms
@@ -2044,6 +2052,7 @@ pub fn main_entry() {
     let args: Vec<String> = env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         Some("init") => init_proj::run_init_cmd(&args[1..]),
+        Some("sync") => sync_proj::run_sync_cmd(&args[1..]),
         Some("check") => run_check_cmd(&args[1..]),
         Some("probe") => run_probe_cmd(&args[1..]),
         Some("fmt") => run_fmt_cmd(&args[1..]),
