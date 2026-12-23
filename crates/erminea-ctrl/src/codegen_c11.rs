@@ -657,6 +657,7 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
             out,
             "static inline void _{prefix}_reset_{rs}({ctrl_ty} *c, {env_ty} *env) {{"
         );
+        out.push_str("    (void)env;\n");
         let _ = writeln!(out, "    const {prefix}_{rs}_t _tr_from = c->{rs};");
         let _ = writeln!(out, "    if (_tr_from == {pu}_{ru}_{init_u}) return;");
         emit_exit_subtree_switch(
