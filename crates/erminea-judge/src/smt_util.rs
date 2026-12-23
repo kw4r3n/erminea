@@ -12,6 +12,10 @@ pub(crate) fn smt_f32_lit(fv: f32) -> String {
     format!("((_ to_fp 8 24) #x{:08x})", fv.to_bits())
 }
 
+pub(crate) fn smt_f64_lit(fv: f64) -> String {
+    format!("((_ to_fp 11 53) #x{:016x})", fv.to_bits())
+}
+
 pub(crate) fn smt_and(a: &str, b: &str) -> String {
     if a == "false" || b == "false" {
         "false".to_string()

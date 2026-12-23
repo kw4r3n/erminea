@@ -775,13 +775,16 @@ fn c_cast_from_u32(s: HostScalarTy, expr: &str) -> String {
         HostScalarTy::U32 => format!("(uint32_t)({expr})"),
         HostScalarTy::U64 => format!("(uint64_t)({expr})"),
         HostScalarTy::I32 => format!("(int32_t)({expr})"),
+        HostScalarTy::I64 => format!("(int64_t)({expr})"),
         HostScalarTy::F32 => format!("((float)(({expr}) & 0xFFFu) * 0.00025f)"),
+        HostScalarTy::F64 => format!("((double)(({expr}) & 0xFFFu) * 0.00025)"),
     }
 }
 
 fn c_cast_to_u64(s: HostScalarTy, expr: &str) -> String {
     match s {
         HostScalarTy::F32 => format!("erminea_f32_bits_u64({expr})"),
+        HostScalarTy::F64 => format!("erminea_f64_bits_u64({expr})"),
         _ => format!("(uint64_t)({expr})"),
     }
 }
@@ -810,6 +813,20 @@ fn c_field_val_expr(
                 return "0.0f".to_string();
             }
             return format!("((float)(({raw_expr}) & 0xFFFu) * {scale:?}f)");
+        }
+        return c_cast_from_u32(s, raw_expr);
+    }
+    if s == HostScalarTy::F64 {
+        if let Some((_, hi)) = field.f64_range() {
+            let hi_cap = hi.clamp(0.0, 1.0);
+            if hi_cap <= 0.0 {
+                return "0.0".to_string();
+            }
+            let scale = hi_cap / 4096.0;
+            if scale <= 0.0 || 4095.0_f64 * scale > hi_cap {
+                return "0.0".to_string();
+            }
+            return format!("((double)(({raw_expr}) & 0xFFFu) * {scale:?})");
         }
         return c_cast_from_u32(s, raw_expr);
     }
@@ -1139,6 +1156,13 @@ fn generate_single_owner_synthetic_c(
             1,
         );
     }
+    if c.contains("erminea_f64_bits_u64(") {
+        c = c.replacen(
+            "static inline uint64_t now_ns(void) {",
+            "static inline uint64_t erminea_f64_bits_u64(double v) { uint64_t b = 0; memcpy(&b, &v, 8); return b; }\nstatic inline uint64_t now_ns(void) {",
+            1,
+        );
+    }
     Ok(c)
 }
 
@@ -1196,6 +1220,13 @@ fn generate_protocol_synthetic_c(spec: &HostSpecModule) -> Result<String, String
         c = c.replacen(
             "static inline uint64_t now_ns(void) {",
             "static inline uint64_t erminea_f32_bits_u64(float v) { uint32_t b = 0; memcpy(&b, &v, 4); return (uint64_t)b; }\nstatic inline uint64_t now_ns(void) {",
+            1,
+        );
+    }
+    if c.contains("erminea_f64_bits_u64(") {
+        c = c.replacen(
+            "static inline uint64_t now_ns(void) {",
+            "static inline uint64_t erminea_f64_bits_u64(double v) { uint64_t b = 0; memcpy(&b, &v, 8); return b; }\nstatic inline uint64_t now_ns(void) {",
             1,
         );
     }

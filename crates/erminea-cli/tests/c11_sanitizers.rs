@@ -2513,3 +2513,260 @@ int main(void) {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+fn wasm_has_import_section(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 || &bytes[0..4] != b"\0asm" {
+        return true;
+    }
+    let mut pos = 8usize;
+    while pos < bytes.len() {
+        let sec_id = bytes[pos];
+        pos += 1;
+        let mut size = 0usize;
+        let mut shift = 0u32;
+        loop {
+            if pos >= bytes.len() {
+                return true;
+            }
+            let b = bytes[pos];
+            pos += 1;
+            size |= ((b & 0x7f) as usize) << shift;
+            if (b & 0x80) == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        if sec_id == 2 && size > 0 {
+            return true;
+        }
+        pos = pos.saturating_add(size);
+    }
+    false
+}
+
+#[test]
+fn emit_host_c_and_wasm_i64_f64_under_ubsan() {
+    let tmp = TempDir::new("erminea_i64_f64");
+    let spec_path = tmp.path().join("wide_num.spec.ermn");
+    let hdr_path = tmp.path().join("wide_num.h");
+    let wasm_path = tmp.path().join("wide_num.wasm");
+    let driver = tmp.path().join("driver.c");
+    let bin = tmp.path().join("driver");
+
+    fs::write(
+        &spec_path,
+        r#"
+        (host_spec wide_num
+          (const I64_MIN_C i64 -9223372036854775808)
+          (const LIM_NEG i64 -9223372036854775808)
+          (const LIM_POS i64 9223372036854775807)
+          (const EPS_F64 f64 1e-12)
+          (const SEC_NEG f64 -86400.0)
+          (const SEC_POS f64 86400.0)
+          (table WideTbl
+            (cap 4)
+            (field off_i64 i64 (range LIM_NEG LIM_POS))
+            (field ts_f64  f64 (range SEC_NEG SEC_POS)))
+          (context rt (forbid alloc lock syscall))
+          (single_owner (target WideTbl)
+            (proc step_wide (ctx rt)
+              (write off_i64 ts_f64)
+              (params
+                (idx u32)
+                (in_i64 (slice i64 ilen)) (ilen u32)
+                (in_f64 (slice f64 flen)) (flen u32)
+                (div_by i64)
+                (out_i64 (out i64))
+                (out_f64 (out f64)))
+              (returns void)
+              (requires { idx < 4 && ilen >= 1 && flen >= 1 && in_f64[0] >= SEC_NEG && in_f64[0] <= SEC_POS })
+              (let a i64 { in_i64[0] })
+              (let neg_a i64 { neg(a) })
+              (let abs_a i64 { abs(a) })
+              (let q i64 { if div_by == 0 || (a == I64_MIN_C && div_by == -1) { abs_a } else { a / div_by } })
+              (set_col off_i64 idx q)
+              (let x f64 { in_f64[0] })
+              (let precise f64 { clamp(x + EPS_F64, SEC_NEG, SEC_POS) })
+              (set_col ts_f64 idx precise)
+              (set_out out_i64 { neg_a })
+              (set_out out_f64 { precise }))))
+        "#,
+    )
+    .unwrap();
+
+    let emit_c = Command::new(erminea_bin())
+        .args(["emit-host-c"])
+        .arg(&spec_path)
+        .arg(&hdr_path)
+        .output()
+        .expect("run emit-host-c");
+    assert!(
+        emit_c.status.success(),
+        "emit-host-c failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&emit_c.stdout),
+        String::from_utf8_lossy(&emit_c.stderr)
+    );
+
+    fs::write(
+        &driver,
+        r#"
+#include "wide_num.h"
+#include <assert.h>
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
+
+int main(void) {
+    WideTbl tbl;
+    wide_num_init(&tbl);
+
+    const int64_t i_vals[1] = { INT64_MIN };
+    const double f_vals[1] = { 1.0 };
+    int64_t out_i = 0;
+    double out_f = 0.0;
+
+    /* Valid call with INT64_MIN and div_by=-1 must not trigger UBSan */
+    assert(wide_num_try_step_wide(&tbl, 0u, i_vals, 1u, f_vals, 1u, -1LL, &out_i, &out_f));
+    assert(out_i == INT64_MIN);
+    assert(WideTbl_get_off_i64(&tbl, 0u) == INT64_MIN);
+    assert(out_f > 1.0);
+    assert(WideTbl_get_ts_f64(&tbl, 0u) == 1.0 + 1e-12);
+
+    /* Non-finite slice? Check NaN/Inf rejection on scalar via separate check, and NULL out rejection */
+    assert(!wide_num_try_step_wide(&tbl, 0u, i_vals, 1u, f_vals, 1u, 1LL, NULL, &out_f));
+    assert(!wide_num_try_step_wide(&tbl, 4u, i_vals, 1u, f_vals, 1u, 1LL, &out_i, &out_f));
+    assert(!wide_num_req_step_wide(&tbl, 0u, i_vals, 0u, f_vals, 1u, 1LL));
+
+    /* Normal signed division */
+    const int64_t i_pos[1] = { -15LL };
+    assert(wide_num_try_step_wide(&tbl, 1u, i_pos, 1u, f_vals, 1u, 3LL, &out_i, &out_f));
+    assert(out_i == 15LL);
+    assert(WideTbl_get_off_i64(&tbl, 1u) == -5LL);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let cc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wpedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-I",
+        ])
+        .arg(tmp.path())
+        .arg(&driver)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("compile i64/f64 C11 driver");
+    assert!(
+        cc.status.success(),
+        "clang -Wpedantic ASan/UBSan failed for i64/f64:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin).output().expect("run i64/f64 C11 driver");
+    assert!(
+        run.status.success(),
+        "i64/f64 C11 driver failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    /* Separate check for scalar f64 NaN/Inf rejection in <spec>_req_ and <spec>_try_ */
+    let scalar_spec = tmp.path().join("wide_scalar.spec.ermn");
+    let scalar_hdr = tmp.path().join("wide_scalar.h");
+    let scalar_drv = tmp.path().join("scalar_drv.c");
+    let scalar_bin = tmp.path().join("scalar_drv");
+    fs::write(
+        &scalar_spec,
+        r#"
+        (host_spec wide_scalar
+          (context rt (forbid alloc lock syscall))
+          (single_owner
+            (proc bump_f64 (ctx rt)
+              (params (x f64))
+              (returns f64)
+              (return { x + 1.0 }))))
+        "#,
+    )
+    .unwrap();
+    let emit_sc = Command::new(erminea_bin())
+        .args(["emit-host-c"])
+        .arg(&scalar_spec)
+        .arg(&scalar_hdr)
+        .output()
+        .expect("emit wide_scalar.h");
+    assert!(emit_sc.status.success());
+    fs::write(
+        &scalar_drv,
+        r#"
+#include "wide_scalar.h"
+#include <assert.h>
+#include <math.h>
+
+int main(void) {
+    double out = 0.0;
+    assert(!wide_scalar_req_bump_f64(NAN));
+    assert(!wide_scalar_req_bump_f64(INFINITY));
+    assert(!wide_scalar_req_bump_f64(-INFINITY));
+    assert(!wide_scalar_try_bump_f64(NAN, &out));
+    assert(!wide_scalar_try_bump_f64(INFINITY, &out));
+    assert(wide_scalar_try_bump_f64(1e-12, &out));
+    assert(out > 1.0);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let cc_sc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wpedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-I",
+        ])
+        .arg(tmp.path())
+        .arg(&scalar_drv)
+        .arg("-o")
+        .arg(&scalar_bin)
+        .output()
+        .expect("compile wide_scalar driver");
+    assert!(
+        cc_sc.status.success(),
+        "clang failed for wide_scalar:\n{}",
+        String::from_utf8_lossy(&cc_sc.stderr)
+    );
+    let run_sc = Command::new(&scalar_bin).output().expect("run wide_scalar driver");
+    assert!(run_sc.status.success());
+
+    /* Verify freestanding wasm32 compilation with 0 imports */
+    let emit_w = Command::new(erminea_bin())
+        .args(["emit-host-wasm"])
+        .arg(&spec_path)
+        .arg(&wasm_path)
+        .arg("--json")
+        .output()
+        .expect("run emit-host-wasm");
+    assert!(
+        emit_w.status.success(),
+        "emit-host-wasm failed for i64/f64:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&emit_w.stdout),
+        String::from_utf8_lossy(&emit_w.stderr)
+    );
+    let wasm_bytes = fs::read(&wasm_path).expect("read wide_num.wasm");
+    assert!(
+        !wasm_has_import_section(&wasm_bytes),
+        "wide_num.wasm must have zero imports"
+    );
+}

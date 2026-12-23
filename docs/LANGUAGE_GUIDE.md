@@ -108,7 +108,7 @@ erminea canon-sexp spec/my_module.spec.ermn
 ```
 
 - **Modular includes `(include "path/to/file.ermn")`**: Supported across `spec`, `host_spec` (top level and inside `(single_owner ...)` / `(protocol ...)` blocks), `schedule`, and `host_schedule` files (resolved relative to the including file with cycle detection).
-- **Scalar types**: `u8`, `u16`, `i16`, `u32`, `u64`, `i32`, `f32` in `host_spec`; data-parallel `spec` kernel columns support 32-bit-stored `f32`, `i32`, `u32`, `i16`, `u16`, `u8`, and `bool` (not `u64`), with `unpack_u8(word, lane)` and `pack_u8x4(r, g, b, a)` byte-lane intrinsics.
+- **Scalar types**: `u8`, `u16`, `i16`, `u32`, `u64`, `i32`, `i64`, `f32`, `f64` in `host_spec`; data-parallel `spec` kernel columns support 32-bit-stored `f32`, `i32`, `u32`, `i16`, `u16`, `u8`, and `bool` (not 64-bit `u64`/`i64`/`f64`), with `unpack_u8(word, lane)` and `pack_u8x4(r, g, b, a)` byte-lane intrinsics.
 - **Domain types `(enum ...)`, `(bitflags ...)`, and closed `(range lo hi)`**: Declared domains (`(field kind u8 (enum State))`, `(field flags u8 (bitflags Flags))`) and closed scalar intervals (`(field cell_x i32 (range 0 1073741823))`, requiring `lo <= 0 <= hi` so zero-initialized tables remain sound) are proved on every `(set_col ...)`, checked via C11 `assert` on host setters, and assumed on column reads to eliminate defensive clamping. Top-level `(const ...)` bounds are resolved in a prior pass regardless of declaration order, integer constants used as `f32` range bounds must be exactly representable in `f32`, and `(range ...)` must fit any co-declared `(enum)`, `(bitflags)`, or `(fk)` bounds (`(protocol ...)` steps cannot write `(range ...)` fields because raw pointer views cannot enforce them).
 - **Named constants `(const <NAME> <scalar_ty> <val_expr>)`**: Declared at `host_spec` or `single_owner` scope (e.g., `(const ACT_SPLIT_RIGHT u8 2)`, `(const ASCII_ESC u8 '\x1B')`), resolved symbolically in Bitwuzla and exported as `#define <SPEC>_<NAME>` in C11.
 - **`(protocol ...)` + `(single_owner ...)` coexistence**: A single `host_spec` may declare both lock-free atomic `(protocol ...)` state machines and zero-atomic `(single_owner ...)` fast-path tables (including `(kernel_bridge ...)` bindings).
@@ -149,7 +149,7 @@ Procedures inside `(single_owner ...)` compile to two `static inline` C11 functi
   - Indexing: `col[idx]`, `slice[idx]`, `ForeignTable.field[idx]`
   - Wire readers: `read_u8(s, off)`, `read_u16_le(s, off)`, `read_u32_le(s, off)`, `read_u64_le(s, off)` (and `_be` big-endian variants; works on both `slice` and `mut_slice` for round-trip `ensures` specifications!)
   - Byte-slice string predicates (bounds-proved & expanded byte-exact in Bitwuzla `QF_ABV`): `eq_bytes(s, off, len, "...")`, `eq_ascii_ci(s, off, len, "...")`, `starts_with(s, off, "...")`, `starts_with_ci(s, off, "...")`
-  - Casts & math intrinsics: `to_u8(x)`, `to_u16(x)`, `to_i16(x)`, `to_u32(x)`, `to_i32(x)`, `to_u64(x)`, `to_f32(x)`, `abs(x)`, `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`, `clamp_i32(x, lo, hi)`
+  - Casts & math intrinsics: `to_u8(x)`, `to_u16(x)`, `to_i16(x)`, `to_u32(x)`, `to_i32(x)`, `to_u64(x)`, `to_i64(x)`, `to_f32(x)`, `to_f64(x)`, `abs(x)`, `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)` (supports all host scalar types)
   - Expression-level local bindings: `{ let x = expr in body }` (lowers to `(let ((x expr)) body)`)
 - Control flow & modular calls:
   - `(when { cond } <stmts...>)`

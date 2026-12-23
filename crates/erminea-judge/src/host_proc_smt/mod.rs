@@ -17,7 +17,7 @@ mod probe;
 pub(crate) use probe::build_proc_probe_vc;
 
 use crate::host_proto_smt::HostObligationResult;
-use crate::smt_util::{flatten_model, smt_and, smt_f32_lit, smt_not, smt_or2};
+use crate::smt_util::{flatten_model, smt_and, smt_f32_lit, smt_f64_lit, smt_not, smt_or2};
 use crate::{check_smtlib2_satisfiable, run_smtlib2_query, SmtProofOutcome};
 use erminea_spec::ast::ColDomain;
 use erminea_spec::host_proc::{
@@ -36,8 +36,9 @@ fn smt_sort(ty: HostScalarTy) -> &'static str {
         HostScalarTy::U8 => "(_ BitVec 8)",
         HostScalarTy::U16 | HostScalarTy::I16 => "(_ BitVec 16)",
         HostScalarTy::U32 | HostScalarTy::I32 => "(_ BitVec 32)",
-        HostScalarTy::U64 => "(_ BitVec 64)",
+        HostScalarTy::U64 | HostScalarTy::I64 => "(_ BitVec 64)",
         HostScalarTy::F32 => "Float32",
+        HostScalarTy::F64 => "Float64",
     }
 }
 
@@ -53,11 +54,9 @@ fn smt_int_lit(iv: i128, ty: HostScalarTy) -> String {
         HostScalarTy::U8 => format!("#x{:02x}", (iv as i64 as u8)),
         HostScalarTy::U16 | HostScalarTy::I16 => format!("#x{:04x}", (iv as i64 as u16)),
         HostScalarTy::U32 | HostScalarTy::I32 => format!("#x{:08x}", (iv as i64 as u32)),
-        HostScalarTy::U64 => format!("#x{:016x}", (iv as u64)),
-        HostScalarTy::F32 => {
-            let bits = (iv as f32).to_bits();
-            format!("((_ to_fp 8 24) #x{bits:08x})")
-        }
+        HostScalarTy::U64 | HostScalarTy::I64 => format!("#x{:016x}", (iv as i64 as u64)),
+        HostScalarTy::F32 => smt_f32_lit(iv as f32),
+        HostScalarTy::F64 => smt_f64_lit(iv as f64),
     }
 }
 
@@ -70,6 +69,14 @@ fn smt_field_range_pred(val_s: &str, ty: HostScalarTy, fd: &HostFieldDef) -> Opt
             "(and (not (fp.isNaN {val_s})) (fp.geq {val_s} {lo_s}) (fp.leq {val_s} {hi_s}))"
         ));
     }
+    if ty == HostScalarTy::F64 {
+        let (lo, hi) = fd.f64_range()?;
+        let lo_s = smt_f64_lit(lo);
+        let hi_s = smt_f64_lit(hi);
+        return Some(format!(
+            "(and (not (fp.isNaN {val_s})) (fp.geq {val_s} {lo_s}) (fp.leq {val_s} {hi_s}))"
+        ));
+    }
     let (lo, hi) = fd.int_range?;
     let (ty_min, ty_max): (i128, i128) = match ty {
         HostScalarTy::U8 => (0, u8::MAX as i128),
@@ -78,7 +85,8 @@ fn smt_field_range_pred(val_s: &str, ty: HostScalarTy, fd: &HostFieldDef) -> Opt
         HostScalarTy::U32 => (0, u32::MAX as i128),
         HostScalarTy::I32 => (i32::MIN as i128, i32::MAX as i128),
         HostScalarTy::U64 => (0, u64::MAX as i128),
-        HostScalarTy::F32 => unreachable!(),
+        HostScalarTy::I64 => (i64::MIN as i128, i64::MAX as i128),
+        HostScalarTy::F32 | HostScalarTy::F64 => unreachable!(),
     };
     let ge_op = if ty.is_signed_int() { "bvsge" } else { "bvuge" };
     let le_op = if ty.is_signed_int() { "bvsle" } else { "bvule" };
@@ -92,7 +100,7 @@ fn smt_field_range_pred(val_s: &str, ty: HostScalarTy, fd: &HostFieldDef) -> Opt
 }
 
 fn smt_domain_pred(val_s: &str, ty: HostScalarTy, domain: &ColDomain) -> Option<String> {
-    if ty == HostScalarTy::F32 {
+    if ty.is_float() {
         return None;
     }
     let bits = ty.bit_width();
@@ -175,7 +183,7 @@ impl<'a> VcBuilder<'a> {
     }
 
     pub(super) fn declare_sym_scalar(&mut self, prefix: &str, ty: HostScalarTy) -> String {
-        if ty == HostScalarTy::F32 {
+        if ty.is_float() {
             self.uses_fp = true;
         }
         let nm = self.fresh_id(prefix);
@@ -185,7 +193,7 @@ impl<'a> VcBuilder<'a> {
     }
 
     fn declare_sym_array(&mut self, prefix: &str, elem_ty: HostScalarTy) -> String {
-        if elem_ty == HostScalarTy::F32 {
+        if elem_ty.is_float() {
             self.uses_fp = true;
         }
         let nm = self.fresh_id(prefix);
@@ -251,10 +259,10 @@ impl<'a> VcBuilder<'a> {
             match (&cp.ty, arg) {
                 (ProcParamTy::Scalar(pty), ProcCallArg::Expr(e)) => {
                     let v = self.eval_expr(e, st, active_pc);
-                    if *pty == HostScalarTy::F32 {
+                    if pty.is_float() {
                         self.record_violation(
                             active_pc,
-                            format!("f32_arg_finite:{callee}:{}", cp.name),
+                            format!("{}_arg_finite:{callee}:{}", pty.as_str(), cp.name),
                             &format!("(or (fp.isNaN {v}) (fp.isInfinite {v}))"),
                         );
                     }
@@ -397,14 +405,18 @@ impl<'a> VcBuilder<'a> {
         match expr {
             ProcExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
             ProcExpr::IntLit(iv, ty) => {
-                if *ty == HostScalarTy::F32 {
+                if ty.is_float() {
                     self.uses_fp = true;
                 }
                 smt_int_lit(*iv, *ty)
             }
-            ProcExpr::FloatLit(fv) => {
+            ProcExpr::FloatLit(fv, ty) => {
                 self.uses_fp = true;
-                smt_f32_lit(*fv)
+                if *ty == HostScalarTy::F64 {
+                    smt_f64_lit(*fv)
+                } else {
+                    smt_f32_lit(*fv as f32)
+                }
             }
             ProcExpr::Var(name, _ty) => st
                 .vars
@@ -421,7 +433,7 @@ impl<'a> VcBuilder<'a> {
                 val_sym.clone()
             }
             ProcExpr::ColAt { col, idx, ty } => {
-                if *ty == HostScalarTy::F32 {
+                if ty.is_float() {
                     self.uses_fp = true;
                 }
                 let idx_s = self.eval_expr(idx, st, active_pc);
@@ -502,7 +514,7 @@ impl<'a> VcBuilder<'a> {
                 elem_ty,
                 idx,
             } => {
-                if *elem_ty == HostScalarTy::F32 {
+                if elem_ty.is_float() {
                     self.uses_fp = true;
                 }
                 let idx_s = self.eval_expr(idx, st, active_pc);
@@ -527,7 +539,7 @@ impl<'a> VcBuilder<'a> {
                 idx,
                 ty,
             } => {
-                if *ty == HostScalarTy::F32 {
+                if ty.is_float() {
                     self.uses_fp = true;
                 }
                 let idx_s = self.eval_expr(idx, st, active_pc);
@@ -674,12 +686,25 @@ impl<'a> VcBuilder<'a> {
                 src_ty,
                 dst_ty,
             } => {
-                if *src_ty == HostScalarTy::F32 || *dst_ty == HostScalarTy::F32 {
+                if src_ty.is_float() || dst_ty.is_float() {
                     self.uses_fp = true;
                 }
                 let s = self.eval_expr(src, st, active_pc);
                 let expr_s = match (*src_ty, *dst_ty) {
                     (a, b) if a == b => s,
+                    (HostScalarTy::F32, HostScalarTy::F64) => format!("((_ to_fp 11 53) RNE {s})"),
+                    (HostScalarTy::F64, HostScalarTy::F32) => {
+                        self.record_violation(
+                            active_pc,
+                            "f64_to_f32_oob_or_non_finite",
+                            &format!(
+                                "(or (fp.isNaN {s}) (fp.isInfinite {s}) (fp.lt {s} {}) (fp.gt {s} {}))",
+                                smt_f64_lit(f32::MIN as f64),
+                                smt_f64_lit(f32::MAX as f64)
+                            ),
+                        );
+                        format!("((_ to_fp 8 24) RNE {s})")
+                    }
                     (HostScalarTy::F32, d) => {
                         let (lo_f, hi_f): (f32, f32) = match d {
                             HostScalarTy::U8 => (0.0, 255.0),
@@ -688,7 +713,8 @@ impl<'a> VcBuilder<'a> {
                             HostScalarTy::U32 => (0.0, 4294967040.0),
                             HostScalarTy::I32 => (-2147483648.0, 2147483520.0),
                             HostScalarTy::U64 => (0.0, 18446742974197923840.0),
-                            HostScalarTy::F32 => unreachable!(),
+                            HostScalarTy::I64 => (-9223372036854775808.0_f32, 9223371487098961920.0_f32),
+                            HostScalarTy::F32 | HostScalarTy::F64 => unreachable!(),
                         };
                         self.record_violation(
                             active_pc,
@@ -706,11 +732,45 @@ impl<'a> VcBuilder<'a> {
                             format!("((_ fp.to_ubv {bits}) RTZ {s})")
                         }
                     }
+                    (HostScalarTy::F64, d) => {
+                        let (lo_f, hi_f): (f64, f64) = match d {
+                            HostScalarTy::U8 => (0.0, 255.0),
+                            HostScalarTy::U16 => (0.0, 65535.0),
+                            HostScalarTy::I16 => (-32768.0, 32767.0),
+                            HostScalarTy::U32 => (0.0, 4294967295.0),
+                            HostScalarTy::I32 => (-2147483648.0, 2147483647.0),
+                            HostScalarTy::U64 => (0.0, 18446744073709549568.0),
+                            HostScalarTy::I64 => (-9223372036854775808.0, 9223372036854774784.0),
+                            HostScalarTy::F32 | HostScalarTy::F64 => unreachable!(),
+                        };
+                        self.record_violation(
+                            active_pc,
+                            format!("float_to_int_oob_or_non_finite:{}", d.as_str()),
+                            &format!(
+                                "(or (fp.isNaN {s}) (fp.isInfinite {s}) (fp.lt {s} {}) (fp.gt {s} {}))",
+                                smt_f64_lit(lo_f),
+                                smt_f64_lit(hi_f)
+                            ),
+                        );
+                        let bits = d.bit_width();
+                        if d.is_signed_int() {
+                            format!("((_ fp.to_sbv {bits}) RTZ {s})")
+                        } else {
+                            format!("((_ fp.to_ubv {bits}) RTZ {s})")
+                        }
+                    }
                     (s_ty, HostScalarTy::F32) => {
                         if s_ty.is_signed_int() {
                             format!("((_ to_fp 8 24) RNE {s})")
                         } else {
                             format!("((_ to_fp_unsigned 8 24) RNE {s})")
+                        }
+                    }
+                    (s_ty, HostScalarTy::F64) => {
+                        if s_ty.is_signed_int() {
+                            format!("((_ to_fp 11 53) RNE {s})")
+                        } else {
+                            format!("((_ to_fp_unsigned 11 53) RNE {s})")
                         }
                     }
                     (s_ty, d_ty) => {
@@ -731,7 +791,7 @@ impl<'a> VcBuilder<'a> {
             }
             ProcExpr::Neg(inner, ty) => {
                 let v = self.eval_expr(inner, st, active_pc);
-                let e = if *ty == HostScalarTy::F32 {
+                let e = if ty.is_float() {
                     self.uses_fp = true;
                     format!("(fp.neg {v})")
                 } else {
@@ -741,7 +801,7 @@ impl<'a> VcBuilder<'a> {
             }
             ProcExpr::Abs(inner, ty) => {
                 let v = self.eval_expr(inner, st, active_pc);
-                let e = if *ty == HostScalarTy::F32 {
+                let e = if ty.is_float() {
                     self.uses_fp = true;
                     format!("(fp.abs {v})")
                 } else {
@@ -759,12 +819,12 @@ impl<'a> VcBuilder<'a> {
                 smt_not(&v)
             }
             ProcExpr::BinOp(op, lhs, rhs, ty) => {
-                if *ty == HostScalarTy::F32 {
+                if ty.is_float() {
                     self.uses_fp = true;
                 }
                 let l = self.eval_expr(lhs, st, active_pc);
                 let r = self.eval_expr(rhs, st, active_pc);
-                if *ty == HostScalarTy::F32 {
+                if ty.is_float() {
                     let fp_e = match op {
                         ProcBinOp::Add => format!("(fp.add RNE {l} {r})"),
                         ProcBinOp::Sub => format!("(fp.sub RNE {l} {r})"),
@@ -772,7 +832,7 @@ impl<'a> VcBuilder<'a> {
                         ProcBinOp::Div => format!("(fp.div RNE {l} {r})"),
                         _ => unreachable!("non-float op rejected by typechecker"),
                     };
-                    return self.bind_def("fop", "Float32", &fp_e);
+                    return self.bind_def("fop", smt_sort(*ty), &fp_e);
                 }
                 let bits = ty.bit_width();
                 let zero = smt_int_lit(0, *ty);
@@ -839,13 +899,13 @@ impl<'a> VcBuilder<'a> {
                 self.bind_def("bop", smt_sort(*ty), &bv_e)
             }
             ProcExpr::Clamp { x, lo, hi, ty } => {
-                if *ty == HostScalarTy::F32 {
+                if ty.is_float() {
                     self.uses_fp = true;
                 }
                 let xv = self.eval_expr(x, st, active_pc);
                 let lov = self.eval_expr(lo, st, active_pc);
                 let hiv = self.eval_expr(hi, st, active_pc);
-                let expr_s = if *ty == HostScalarTy::F32 {
+                let expr_s = if ty.is_float() {
                     format!("(ite (fp.lt {xv} {lov}) {lov} (ite (fp.gt {xv} {hiv}) {hiv} {xv}))")
                 } else if ty.is_signed_int() {
                     format!("(ite (bvslt {xv} {lov}) {lov} (ite (bvsgt {xv} {hiv}) {hiv} {xv}))")
@@ -860,12 +920,12 @@ impl<'a> VcBuilder<'a> {
                 rhs,
                 ty,
             } => {
-                if *ty == HostScalarTy::F32 {
+                if ty.is_float() {
                     self.uses_fp = true;
                 }
                 let l = self.eval_expr(lhs, st, active_pc);
                 let r = self.eval_expr(rhs, st, active_pc);
-                let cmp = if *ty == HostScalarTy::F32 {
+                let cmp = if ty.is_float() {
                     if *is_max {
                         format!("(fp.gt {l} {r})")
                     } else {
@@ -885,12 +945,12 @@ impl<'a> VcBuilder<'a> {
                 self.bind_def("mm", smt_sort(*ty), &format!("(ite {cmp} {l} {r})"))
             }
             ProcExpr::Cmp(rop, lhs, rhs, ty) => {
-                if *ty == HostScalarTy::F32 {
+                if ty.is_float() {
                     self.uses_fp = true;
                 }
                 let l = self.eval_expr(lhs, st, active_pc);
                 let r = self.eval_expr(rhs, st, active_pc);
-                let c_e = if *ty == HostScalarTy::F32 {
+                let c_e = if ty.is_float() {
                     match rop {
                         erminea_spec::RelOp::Eq => format!("(fp.eq {l} {r})"),
                         erminea_spec::RelOp::Ne => format!("(not (fp.eq {l} {r}))"),
@@ -1825,7 +1885,7 @@ pub(super) fn init_proc_vc<'a>(
         proc_def,
         decls: String::with_capacity(4096),
         seq: 0,
-        uses_fp: proc_def.ret_ty == ProcRetTy::Scalar(HostScalarTy::F32),
+        uses_fp: matches!(proc_def.ret_ty, ProcRetTy::Scalar(t) if t.is_float()),
         obligations: Vec::new(),
         probe_return_paths: None,
         arr_bases: BTreeMap::new(),
@@ -1869,12 +1929,12 @@ pub(super) fn init_proc_vc<'a>(
     for p in &proc_def.params {
         match &p.ty {
             ProcParamTy::Scalar(ty) => {
-                if *ty == HostScalarTy::F32 {
+                if ty.is_float() {
                     vc.uses_fp = true;
                 }
                 let sym = format!("param_{}", p.name);
                 let _ = writeln!(vc.decls, "(declare-const {sym} {})", smt_sort(*ty));
-                if *ty == HostScalarTy::F32 {
+                if ty.is_float() {
                     let _ = writeln!(
                         vc.decls,
                         "(assert (and (not (fp.isNaN {sym})) (not (fp.isInfinite {sym}))))"
@@ -1895,7 +1955,7 @@ pub(super) fn init_proc_vc<'a>(
                     "(declare-const {sym} (Array (_ BitVec 32) {}))",
                     smt_sort(*elem)
                 );
-                if *elem == HostScalarTy::F32 {
+                if elem.is_float() {
                     vc.uses_fp = true;
                 }
                 st.slices.insert(p.name.clone(), (sym, *elem));
@@ -1908,7 +1968,7 @@ pub(super) fn init_proc_vc<'a>(
         let HostFieldTy::Scalar(cty) = fd.ty else {
             unreachable!()
         };
-        if cty == HostScalarTy::F32 {
+        if cty.is_float() {
             vc.uses_fp = true;
         }
         let arr = format!("col0_{cname}");
@@ -1933,7 +1993,7 @@ pub(super) fn init_proc_vc<'a>(
     for (ft_nm, fld_nm) in proc_def.fk_reads.iter().chain(proc_def.fk_writes.iter()) {
         let ft = spec.find_foreign_table(ft_nm).unwrap();
         let ff = ft.find_field(fld_nm).unwrap();
-        if ff.ty == HostScalarTy::F32 {
+        if ff.ty.is_float() {
             vc.uses_fp = true;
         }
         let arr = format!("fk0_{}_{ft_nm}_{fld_nm}", ft_nm.len());
@@ -2399,5 +2459,165 @@ mod tests {
             !cfres.proved,
             "nested PureProcCall forging slice len (mn + 1) must be rejected: {cfres:?}"
         );
+    }
+
+    #[test]
+    fn proves_i64_ops_wire_roundtrip_and_range() {
+        let src = r#"
+        (host_spec i64_ops_spec
+          (const I64_MIN_C i64 -9223372036854775808)
+          (const LIM_POS i64 1000000000000)
+          (const LIM_NEG i64 -1000000000000)
+          (table Offsets
+            (cap 4)
+            (field offset i64 (range LIM_NEG LIM_POS)))
+          (context rt (forbid alloc lock syscall))
+          (single_owner (target Offsets)
+            (proc div_unguarded (ctx rt)
+              (params (a i64) (b i64))
+              (requires { b != 0 })
+              (returns i64)
+              (return { a / b }))
+            (proc div_guarded (ctx rt)
+              (params (a i64) (b i64))
+              (requires { b != 0 && !(a == I64_MIN_C && b == -1) })
+              (returns i64)
+              (ensures { (a == 10 && b == -2) ==> result == -5 })
+              (return { a / b }))
+            (proc math_and_range (ctx rt)
+              (write offset)
+              (params (idx u32) (raw i64) (shift_n i64))
+              (requires { idx < 4 && shift_n >= 0 && shift_n < 64 })
+              (returns i64)
+              (ensures { result >= LIM_NEG && result <= LIM_POS })
+              (let shifted i64 { raw >> shift_n })
+              (let mag i64 { if shifted == I64_MIN_C { 0 } else { abs(shifted) } })
+              (let clamped i64 { clamp(mag, LIM_NEG, LIM_POS) })
+              (set_col offset idx clamped)
+              (return { offset[idx] }))
+            (proc wire_roundtrip_i64 (ctx rt)
+              (params (pkt (mut_slice u8 plen)) (plen u32) (v i64))
+              (requires { plen >= 8 })
+              (returns i64)
+              (ensures { result == v })
+              (write_u64_le pkt 0 { to_u64(v) })
+              (return { to_i64(read_u64_le(pkt, 0)) }))))
+        "#;
+        let spec = load_host_spec_sexp(src).expect("parse i64_ops_spec");
+        let procs = &spec.single_owner.as_ref().unwrap().procs;
+
+        let r_bad = prove_host_proc_smt(&spec, &procs[0]).expect("prove div_unguarded");
+        assert!(
+            !r_bad.proved && r_bad.detail.contains("signed_div_overflow"),
+            "expected signed_div_overflow on INT64_MIN / -1, got: {r_bad:?}"
+        );
+
+        for idx in 1..procs.len() {
+            let r = prove_host_proc_smt(&spec, &procs[idx]).expect("prove i64 proc");
+            assert!(r.proved, "i64 proc `{}` failed: {r:?}", procs[idx].name);
+        }
+    }
+
+    #[test]
+    fn proves_f64_precision_range_and_casts() {
+        let src = r#"
+        (host_spec f64_ops_spec
+          (const EPS_F64 f64 1e-12)
+          (const DAY_POS f64 86400.0)
+          (const DAY_NEG f64 -86400.0)
+          (table Timestamps
+            (cap 4)
+            (field ts_sec f64 (range DAY_NEG DAY_POS)))
+          (context rt (forbid alloc lock syscall))
+          (single_owner (target Timestamps)
+            (proc f64_precision_and_lhs_lit (ctx rt)
+              (params (x f64))
+              (requires { x >= 0.0 && x <= 10.0 })
+              (returns f64)
+              (ensures { result > 1.0 && (x == 0.0 ==> result == 2.5) })
+              (let a f64 { 1.0 + EPS_F64 })
+              (let b f64 { 1.5 + x })
+              (return { if x == 0.0 { b + 1.0 } else { a + b } }))
+            (proc f64_range_update (ctx rt)
+              (write ts_sec)
+              (params (idx u32) (dt f64))
+              (requires { idx < 4 })
+              (returns f64)
+              (ensures { result >= DAY_NEG && result <= DAY_POS })
+              (let next f64 { clamp(ts_sec[idx] + dt, DAY_NEG, DAY_POS) })
+              (set_col ts_sec idx next)
+              (return { ts_sec[idx] }))
+            (proc narrow_f32_unguarded (ctx rt)
+              (params (x f64))
+              (returns f32)
+              (return { to_f32(x) }))
+            (proc narrow_f32_guarded (ctx rt)
+              (params (x f64))
+              (requires { x >= -1000.0 && x <= 1000.0 })
+              (returns f32)
+              (return { to_f32(x) }))
+            (proc f64_to_i64_unguarded (ctx rt)
+              (params (x f64))
+              (returns i64)
+              (return { to_i64(x) }))
+            (proc f64_to_i64_guarded (ctx rt)
+              (params (x f64))
+              (requires { x >= -1000.0 && x <= 1000.0 })
+              (returns i64)
+              (ensures { result >= -1000 && result <= 1000 })
+              (return { to_i64(x) }))
+            (proc f64_to_u64_unguarded (ctx rt)
+              (params (x f64))
+              (returns u64)
+              (return { to_u64(x) }))
+            (proc f64_to_u64_guarded (ctx rt)
+              (params (x f64))
+              (requires { x >= 0.0 && x <= 1000.0 })
+              (returns u64)
+              (ensures { result <= 1000 })
+              (return { to_u64(x) }))
+            (proc f32_to_f64_widen (ctx rt)
+              (params (x f32))
+              (returns f64)
+              (return { to_f64(x) }))))
+        "#;
+        let spec = load_host_spec_sexp(src).expect("parse f64_ops_spec");
+        let procs = &spec.single_owner.as_ref().unwrap().procs;
+
+        let r_prec = prove_host_proc_smt(&spec, &procs[0]).expect("prove f64_precision_and_lhs_lit");
+        assert!(r_prec.proved, "f64 precision proof failed: {r_prec:?}");
+
+        let r_rng = prove_host_proc_smt(&spec, &procs[1]).expect("prove f64_range_update");
+        assert!(r_rng.proved, "f64 range update failed: {r_rng:?}");
+
+        let r_f32_bad = prove_host_proc_smt(&spec, &procs[2]).expect("prove narrow_f32_unguarded");
+        assert!(
+            !r_f32_bad.proved && r_f32_bad.detail.contains("f64_to_f32_oob_or_non_finite"),
+            "expected f64_to_f32_oob_or_non_finite, got: {r_f32_bad:?}"
+        );
+
+        let r_f32_ok = prove_host_proc_smt(&spec, &procs[3]).expect("prove narrow_f32_guarded");
+        assert!(r_f32_ok.proved, "narrow_f32_guarded failed: {r_f32_ok:?}");
+
+        let r_i64_bad = prove_host_proc_smt(&spec, &procs[4]).expect("prove f64_to_i64_unguarded");
+        assert!(
+            !r_i64_bad.proved && r_i64_bad.detail.contains("float_to_int_oob_or_non_finite:i64"),
+            "expected float_to_int_oob_or_non_finite:i64, got: {r_i64_bad:?}"
+        );
+
+        let r_i64_ok = prove_host_proc_smt(&spec, &procs[5]).expect("prove f64_to_i64_guarded");
+        assert!(r_i64_ok.proved, "f64_to_i64_guarded failed: {r_i64_ok:?}");
+
+        let r_u64_bad = prove_host_proc_smt(&spec, &procs[6]).expect("prove f64_to_u64_unguarded");
+        assert!(
+            !r_u64_bad.proved && r_u64_bad.detail.contains("float_to_int_oob_or_non_finite:u64"),
+            "expected float_to_int_oob_or_non_finite:u64, got: {r_u64_bad:?}"
+        );
+
+        let r_u64_ok = prove_host_proc_smt(&spec, &procs[7]).expect("prove f64_to_u64_guarded");
+        assert!(r_u64_ok.proved, "f64_to_u64_guarded failed: {r_u64_ok:?}");
+
+        let r_widen = prove_host_proc_smt(&spec, &procs[8]).expect("prove f32_to_f64_widen");
+        assert!(r_widen.proved, "f32_to_f64_widen failed: {r_widen:?}");
     }
 }

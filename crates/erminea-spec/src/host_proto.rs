@@ -22,7 +22,9 @@ pub enum HostScalarTy {
     U32,
     U64,
     I32,
+    I64,
     F32,
+    F64,
 }
 
 impl HostScalarTy {
@@ -34,7 +36,9 @@ impl HostScalarTy {
             "u32" => Ok(Self::U32),
             "u64" => Ok(Self::U64),
             "i32" => Ok(Self::I32),
+            "i64" => Ok(Self::I64),
             "f32" => Ok(Self::F32),
+            "f64" => Ok(Self::F64),
             _ => Err(format!("unknown host scalar type `{s}`")),
         }
     }
@@ -47,7 +51,9 @@ impl HostScalarTy {
             Self::U32 => "u32",
             Self::U64 => "u64",
             Self::I32 => "i32",
+            Self::I64 => "i64",
             Self::F32 => "f32",
+            Self::F64 => "f64",
         }
     }
 
@@ -59,7 +65,9 @@ impl HostScalarTy {
             Self::U32 => "uint32_t",
             Self::U64 => "uint64_t",
             Self::I32 => "int32_t",
+            Self::I64 => "int64_t",
             Self::F32 => "float",
+            Self::F64 => "double",
         }
     }
 
@@ -67,7 +75,7 @@ impl HostScalarTy {
         match self {
             Self::U8 => 1,
             Self::U16 | Self::I16 => 2,
-            Self::U64 => 8,
+            Self::U64 | Self::I64 | Self::F64 => 8,
             Self::U32 | Self::I32 | Self::F32 => 4,
         }
     }
@@ -77,11 +85,15 @@ impl HostScalarTy {
     }
 
     pub fn is_signed_int(self) -> bool {
-        matches!(self, Self::I16 | Self::I32)
+        matches!(self, Self::I16 | Self::I32 | Self::I64)
     }
 
     pub fn is_unsigned_int(self) -> bool {
         matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::U64)
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
     }
 }
 
@@ -117,6 +129,7 @@ pub struct HostFieldDef {
     pub domain: Option<ColDomain>,
     pub int_range: Option<(i128, i128)>,
     pub f32_range_bits: Option<(u32, u32)>,
+    pub f64_range_bits: Option<(u64, u64)>,
 }
 
 impl HostFieldDef {
@@ -125,8 +138,13 @@ impl HostFieldDef {
             .map(|(lo, hi)| (f32::from_bits(lo), f32::from_bits(hi)))
     }
 
+    pub fn f64_range(&self) -> Option<(f64, f64)> {
+        self.f64_range_bits
+            .map(|(lo, hi)| (f64::from_bits(lo), f64::from_bits(hi)))
+    }
+
     pub fn has_range(&self) -> bool {
-        self.int_range.is_some() || self.f32_range_bits.is_some()
+        self.int_range.is_some() || self.f32_range_bits.is_some() || self.f64_range_bits.is_some()
     }
 }
 
@@ -951,7 +969,19 @@ fn eval_host_f32_bound(s: &Sexp, consts: &[HostConstDef], ctx: &str) -> Result<f
     let fv = if let Ok(atom) = s.as_atom() {
         if let Some(c) = consts.iter().find(|c| c.name == atom) {
             match c.val {
-                HostConstVal::Float(f) => f,
+                HostConstVal::Float(f) => {
+                    if c.ty == HostScalarTy::F32 {
+                        f as f32
+                    } else {
+                        let fv = f as f32;
+                        if !fv.is_finite() || (fv as f64) != f {
+                            return Err(s.err(format!(
+                                "f64 const `{atom}` ({f}) is not exactly representable as `f32` in {ctx}"
+                            )));
+                        }
+                        fv
+                    }
+                }
                 HostConstVal::Int(i) => {
                     let f = i as f32;
                     if (f as i128) != i {
@@ -976,6 +1006,39 @@ fn eval_host_f32_bound(s: &Sexp, consts: &[HostConstDef], ctx: &str) -> Result<f
     };
     if !fv.is_finite() {
         return Err(s.err(format!("non-finite `f32` range bound in {ctx}")));
+    }
+    Ok(fv)
+}
+
+fn eval_host_f64_bound(s: &Sexp, consts: &[HostConstDef], ctx: &str) -> Result<f64, String> {
+    let fv = if let Ok(atom) = s.as_atom() {
+        if let Some(c) = consts.iter().find(|c| c.name == atom) {
+            match c.val {
+                HostConstVal::Float(f) => f,
+                HostConstVal::Int(i) => {
+                    let f = i as f64;
+                    if (f as i128) != i {
+                        return Err(s.err(format!(
+                            "integer const `{atom}` ({i}) is not exactly representable as `f64` in {ctx}"
+                        )));
+                    }
+                    f
+                }
+            }
+        } else {
+            atom.parse::<f64>()
+                .map_err(|e| s.err(format!("invalid `f64` bound `{atom}` in {ctx}: {e}")))?
+        }
+    } else {
+        let l = s.as_list()?;
+        if l.len() == 2 && l[0].as_atom()? == "neg" {
+            -eval_host_f64_bound(&l[1], consts, ctx)?
+        } else {
+            return Err(s.err(format!("unsupported `f64` range bound in {ctx}")));
+        }
+    };
+    if !fv.is_finite() {
+        return Err(s.err(format!("non-finite `f64` range bound in {ctx}")));
     }
     Ok(fv)
 }
@@ -1042,6 +1105,7 @@ fn parse_host_table(
         let mut domain: Option<ColDomain> = None;
         let mut int_range: Option<(i128, i128)> = None;
         let mut f32_range_bits: Option<(u32, u32)> = None;
+        let mut f64_range_bits: Option<(u64, u64)> = None;
         for attr in &fl[3..] {
             let al = attr.as_list()?;
             let atag = al.first().ok_or_else(|| attr.err("empty attr"))?.as_atom()?;
@@ -1102,7 +1166,7 @@ fn parse_host_table(
                         )));
                     }
                     let scalar_ty = match ty {
-                        HostFieldTy::Scalar(s) if s != HostScalarTy::F32 => s,
+                        HostFieldTy::Scalar(s) if !s.is_float() => s,
                         _ => {
                             return Err(attr.err(format!(
                                 "`({atag} ...)` on field `{fname}` requires an integer scalar field"
@@ -1123,7 +1187,8 @@ fn parse_host_table(
                         HostScalarTy::U32 => u32::MAX as u64,
                         HostScalarTy::I32 => i32::MAX as u64,
                         HostScalarTy::U64 => u64::MAX,
-                        HostScalarTy::F32 => 0,
+                        HostScalarTy::I64 => i64::MAX as u64,
+                        HostScalarTy::F32 | HostScalarTy::F64 => 0,
                     };
                     if max_val > field_max {
                         return Err(attr.err(format!(
@@ -1139,7 +1204,7 @@ fn parse_host_table(
                             "`(range <lo> <hi>)` expects 2 bounds on field `{fname}`"
                         )));
                     }
-                    if int_range.is_some() || f32_range_bits.is_some() {
+                    if int_range.is_some() || f32_range_bits.is_some() || f64_range_bits.is_some() {
                         return Err(attr.err(format!(
                             "duplicate `(range ...)` attribute on field `{fname}`"
                         )));
@@ -1163,6 +1228,20 @@ fn parse_host_table(
                             )));
                         }
                         f32_range_bits = Some((lo.to_bits(), hi.to_bits()));
+                    } else if scalar_ty == HostScalarTy::F64 {
+                        let lo = eval_host_f64_bound(&al[1], consts, &format!("field `{fname}`"))?;
+                        let hi = eval_host_f64_bound(&al[2], consts, &format!("field `{fname}`"))?;
+                        if lo > hi {
+                            return Err(attr.err(format!(
+                                "invalid float range [{lo}, {hi}] on field `{fname}` (lo > hi)"
+                            )));
+                        }
+                        if !(lo <= 0.0 && 0.0 <= hi) {
+                            return Err(attr.err(format!(
+                                "host field `{fname}` `(range {lo} {hi})` must include `0.0` (`lo <= 0.0 <= hi`) for zero-initialized table safety"
+                            )));
+                        }
+                        f64_range_bits = Some((lo.to_bits(), hi.to_bits()));
                     } else {
                         let lo = crate::host_proc::eval_const_int_sexp(&al[1], consts, &fname)
                             .map_err(|e| attr.err(e))?;
@@ -1205,6 +1284,7 @@ fn parse_host_table(
             domain,
             int_range,
             f32_range_bits,
+            f64_range_bits,
         });
     }
 

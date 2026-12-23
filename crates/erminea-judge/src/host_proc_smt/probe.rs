@@ -9,7 +9,7 @@ fn proc_expr_any(expr: &ProcExpr, pred: &dyn Fn(&ProcExpr) -> bool) -> bool {
     match expr {
         ProcExpr::BoolLit(_)
         | ProcExpr::IntLit(_, _)
-        | ProcExpr::FloatLit(_)
+        | ProcExpr::FloatLit(_, _)
         | ProcExpr::Var(_, _)
         | ProcExpr::OutRead(_, _) => false,
         ProcExpr::ColAt { idx, .. }

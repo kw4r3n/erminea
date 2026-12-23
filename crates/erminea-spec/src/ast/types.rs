@@ -77,7 +77,9 @@ impl From<crate::host_proto::HostScalarTy> for ScalarType {
             H::U32 => Self::U32,
             H::U64 => Self::U64,
             H::I32 => Self::I32,
+            H::I64 => Self::I64,
             H::F32 => Self::F32,
+            H::F64 => Self::F64,
         }
     }
 }
@@ -92,7 +94,9 @@ impl TryFrom<ScalarType> for crate::host_proto::HostScalarTy {
             ScalarType::U32 => Ok(Self::U32),
             ScalarType::U64 => Ok(Self::U64),
             ScalarType::I32 => Ok(Self::I32),
+            ScalarType::I64 => Ok(Self::I64),
             ScalarType::F32 => Ok(Self::F32),
+            ScalarType::F64 => Ok(Self::F64),
             other => Err(format!(
                 "scalar type `{other:?}` has no HostScalarTy equivalent"
             )),

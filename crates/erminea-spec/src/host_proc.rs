@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HostConstVal {
     Int(i128),
-    Float(f32),
+    Float(f64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,7 +35,13 @@ pub(crate) fn check_const_int_range(iv: i128, ty: HostScalarTy, cname: &str) -> 
         HostScalarTy::U32 => (0, u32::MAX as i128),
         HostScalarTy::I32 => (i32::MIN as i128, i32::MAX as i128),
         HostScalarTy::U64 => (0, u64::MAX as i128),
-        HostScalarTy::F32 => return Err(format!("expected float expression for `f32` const `{cname}`")),
+        HostScalarTy::I64 => (i64::MIN as i128, i64::MAX as i128),
+        HostScalarTy::F32 | HostScalarTy::F64 => {
+            return Err(format!(
+                "expected float expression for `{}` const `{cname}`",
+                ty.as_str()
+            ))
+        }
     };
     if iv < lo || iv > hi {
         return Err(format!(
@@ -52,7 +58,7 @@ pub(crate) fn eval_const_int_sexp(s: &Sexp, prior_consts: &[HostConstDef], cname
             return match c.val {
                 HostConstVal::Int(v) => Ok(v),
                 HostConstVal::Float(_) => Err(format!(
-                    "cannot reference `f32` const `{atom}` inside integer const `{cname}`"
+                    "cannot reference float const `{atom}` inside integer const `{cname}`"
                 )),
             };
         }
@@ -258,7 +264,7 @@ pub fn parse_host_const(
         let fv = if let Ok(atom) = list[3].as_atom() {
             if let Some(c) = prior_consts.iter().find(|c| c.name == atom) {
                 match c.val {
-                    HostConstVal::Float(f) => f,
+                    HostConstVal::Float(f) => f as f32,
                     HostConstVal::Int(i) => i as f32,
                 }
             } else {
@@ -279,6 +285,33 @@ pub fn parse_host_const(
         };
         if !fv.is_finite() {
             return Err(format!("`f32` const `{name}` must be finite"));
+        }
+        HostConstVal::Float(fv as f64)
+    } else if ty == HostScalarTy::F64 {
+        let fv = if let Ok(atom) = list[3].as_atom() {
+            if let Some(c) = prior_consts.iter().find(|c| c.name == atom) {
+                match c.val {
+                    HostConstVal::Float(f) => f,
+                    HostConstVal::Int(i) => i as f64,
+                }
+            } else {
+                atom.parse::<f64>()
+                    .map_err(|e| format!("bad `f64` value `{atom}` in const `{name}`: {e}"))?
+            }
+        } else {
+            let l = list[3].as_list()?;
+            if l.len() == 2 && l[0].as_atom()? == "neg" {
+                let inner = l[1]
+                    .as_atom()?
+                    .parse::<f64>()
+                    .map_err(|e| format!("bad `f64` value in const `{name}`: {e}"))?;
+                -inner
+            } else {
+                return Err(format!("unsupported `f64` const expression in `{name}`"));
+            }
+        };
+        if !fv.is_finite() {
+            return Err(format!("`f64` const `{name}` must be finite"));
         }
         HostConstVal::Float(fv)
     } else {
@@ -448,7 +481,7 @@ pub enum ProcCallArg {
 pub enum ProcExpr {
     BoolLit(bool),
     IntLit(i128, HostScalarTy),
-    FloatLit(f32),
+    FloatLit(f64, HostScalarTy),
     Var(String, HostScalarTy),
     OutRead(String, HostScalarTy),
     ColAt {
@@ -541,7 +574,7 @@ impl ProcExpr {
             | Self::BinOp(_, _, _, t)
             | Self::Clamp { ty: t, .. }
             | Self::MinMax { ty: t, .. } => ProcValTy::Scalar(*t),
-            Self::FloatLit(_) => ProcValTy::Scalar(HostScalarTy::F32),
+            Self::FloatLit(_, t) => ProcValTy::Scalar(*t),
             Self::Select { ty, .. } | Self::Let(_, _, ty) => *ty,
         }
     }
@@ -1868,9 +1901,10 @@ fn parse_stmt_block(
                 let scrut_opt = if is_match {
                     let scrutinee = parse_proc_expr(&l[1], scope, None)?;
                     let scrut_ty = scrutinee.expect_scalar().map_err(|e| l[1].err(e))?;
-                    if scrut_ty == HostScalarTy::F32 {
+                    if scrut_ty.is_float() {
                         return Err(l[1].err(format!(
-                            "`match` scrutinee in `{proc_name}` must be an integer scalar, got `f32`"
+                            "`match` scrutinee in `{proc_name}` must be an integer scalar, got `{}`",
+                            scrut_ty.as_str()
                         )));
                     }
                     let scrut_ref = match &scrutinee {
@@ -2120,21 +2154,30 @@ fn parse_proc_expr(
         if let Some(cdef) = scope.find_const(atom) {
             return Ok(match cdef.val {
                 HostConstVal::Int(iv) => ProcExpr::IntLit(iv, cdef.ty),
-                HostConstVal::Float(fv) => ProcExpr::FloatLit(fv),
+                HostConstVal::Float(fv) => ProcExpr::FloatLit(fv, cdef.ty),
             });
         }
         if parse_int_lit_i128(atom).is_none() && crate::ast::looks_like_numeric_float(atom) {
+            if hint == Some(HostScalarTy::F64) {
+                let fv: f64 = atom
+                    .parse()
+                    .map_err(|e| format!("bad f64 literal `{atom}`: {e}"))?;
+                if !fv.is_finite() {
+                    return Err(s.err(format!("non-finite f64 literal `{atom}`")));
+                }
+                return Ok(ProcExpr::FloatLit(fv, HostScalarTy::F64));
+            }
             let fv: f32 = atom
                 .parse()
                 .map_err(|e| format!("bad f32 literal `{atom}`: {e}"))?;
             if !fv.is_finite() {
                 return Err(s.err(format!("non-finite f32 literal `{atom}`")));
             }
-            return Ok(ProcExpr::FloatLit(fv));
+            return Ok(ProcExpr::FloatLit(fv as f64, HostScalarTy::F32));
         }
         if let Some(iv) = parse_int_lit_i128(atom) {
             let ty = match hint {
-                Some(t) if t != HostScalarTy::F32 => t,
+                Some(t) if !t.is_float() => t,
                 _ => HostScalarTy::U32,
             };
             check_const_int_range(iv, ty, "literal").map_err(|e| s.err(e))?;
@@ -2290,7 +2333,8 @@ fn parse_proc_expr(
                 ty: ff.ty,
             })
         }
-        "to_u8" | "to_u16" | "to_i16" | "to_u32" | "to_i32" | "to_u64" | "to_f32" => {
+        "to_u8" | "to_u16" | "to_i16" | "to_u32" | "to_i32" | "to_u64" | "to_i64" | "to_f32"
+        | "to_f64" => {
             if args.len() != 1 {
                 return Err(format!("`{head}` expects 1 argument"));
             }
@@ -2301,7 +2345,9 @@ fn parse_proc_expr(
                 "to_u32" => HostScalarTy::U32,
                 "to_i32" => HostScalarTy::I32,
                 "to_u64" => HostScalarTy::U64,
-                _ => HostScalarTy::F32,
+                "to_i64" => HostScalarTy::I64,
+                "to_f32" => HostScalarTy::F32,
+                _ => HostScalarTy::F64,
             };
             let src = parse_proc_expr(&args[0], scope, None)?;
             let src_ty = src.expect_scalar()?;
@@ -2344,9 +2390,9 @@ fn parse_proc_expr(
             }
             let e = parse_proc_expr(&args[0], scope, hint)?;
             let ty = e.expect_scalar().map_err(|err| args[0].err(err))?;
-            if !matches!(ty, HostScalarTy::I16 | HostScalarTy::I32 | HostScalarTy::F32) {
+            if !(ty.is_signed_int() || ty.is_float()) {
                 return Err(s.err(format!(
-                    "`abs` requires `i16`, `i32`, or `f32`, got `{}`",
+                    "`abs` requires a signed integer or float type, got `{}`",
                     ty.as_str()
                 )));
             }
@@ -2363,12 +2409,6 @@ fn parse_proc_expr(
                 return Err(args[2].err(format!(
                     "`clamp` upper bound type mismatch: expected `{:?}`, got `{:?}`",
                     ty, hty
-                )));
-            }
-            if !matches!(ty, HostScalarTy::I32 | HostScalarTy::U32 | HostScalarTy::F32) {
-                return Err(s.err(format!(
-                    "`clamp` supports `i32`, `u32`, or `f32`, got `{}`",
-                    ty.as_str()
                 )));
             }
             Ok(ProcExpr::Clamp {
@@ -2396,12 +2436,9 @@ fn parse_proc_expr(
             }
             let e = parse_proc_expr(&args[0], scope, hint)?;
             let ty = e.expect_scalar()?;
-            if !matches!(
-                ty,
-                HostScalarTy::I16 | HostScalarTy::I32 | HostScalarTy::F32
-            ) {
+            if !(ty.is_signed_int() || ty.is_float()) {
                 return Err(format!(
-                    "unary `-` requires signed integer or f32, got {:?}",
+                    "unary `-` requires signed integer or float, got {:?}",
                     ty
                 ));
             }
@@ -2413,8 +2450,8 @@ fn parse_proc_expr(
             }
             let e = parse_proc_expr(&args[0], scope, hint)?;
             let ty = e.expect_scalar()?;
-            if ty == HostScalarTy::F32 {
-                return Err("bitwise `~` invalid on `f32`".to_string());
+            if ty.is_float() {
+                return Err(format!("bitwise `~` invalid on `{}`", ty.as_str()));
             }
             Ok(ProcExpr::BitNot(Box::new(e), ty))
         }
@@ -2444,7 +2481,7 @@ fn parse_proc_expr(
                 _ => ProcBinOp::Shr,
             };
             let (lhs, rhs, ty) = parse_typed_scalar_pair(&args[0], &args[1], scope, hint)?;
-            if ty == HostScalarTy::F32
+            if ty.is_float()
                 && matches!(
                     op,
                     ProcBinOp::Rem
@@ -2455,7 +2492,7 @@ fn parse_proc_expr(
                         | ProcBinOp::Shr
                 )
             {
-                return Err(format!("operator `{head}` is not valid on `f32`"));
+                return Err(format!("operator `{head}` is not valid on `{}`", ty.as_str()));
             }
             Ok(ProcExpr::BinOp(op, Box::new(lhs), Box::new(rhs), ty))
         }
@@ -2514,6 +2551,8 @@ fn parse_proc_expr(
                 if matches!(t_e, ProcExpr::IntLit(_, HostScalarTy::U32)) && ety != HostScalarTy::U32
                 {
                     t_e = parse_proc_expr(&args[1], scope, Some(ety))?;
+                } else if is_bare_float_lit(&args[1]) && ety == HostScalarTy::F64 {
+                    t_e = parse_proc_expr(&args[1], scope, Some(HostScalarTy::F64))?;
                 } else if matches!(e_e, ProcExpr::IntLit(_, HostScalarTy::U32)) {
                     let tty = t_e.expect_scalar()?;
                     if tty != HostScalarTy::U32 {
@@ -2616,13 +2655,21 @@ fn is_bare_int_lit(s: &Sexp) -> bool {
     s.as_atom().ok().and_then(parse_int_lit_i128).is_some()
 }
 
+fn is_bare_float_lit(s: &Sexp) -> bool {
+    s.as_atom()
+        .ok()
+        .is_some_and(|a| parse_int_lit_i128(a).is_none() && crate::ast::looks_like_numeric_float(a))
+}
+
 fn parse_typed_scalar_pair(
     a: &Sexp,
     b: &Sexp,
     scope: &TypeScope<'_>,
     hint: Option<HostScalarTy>,
 ) -> Result<(ProcExpr, ProcExpr, HostScalarTy), String> {
-    if is_bare_int_lit(a) && !is_bare_int_lit(b) {
+    if (is_bare_int_lit(a) && !is_bare_int_lit(b))
+        || (is_bare_float_lit(a) && !is_bare_float_lit(b))
+    {
         let rhs = parse_proc_expr(b, scope, hint)?;
         let rty = rhs.expect_scalar()?;
         let lhs = parse_proc_expr(a, scope, Some(rty))?;

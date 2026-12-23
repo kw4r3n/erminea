@@ -730,11 +730,18 @@ fn emit_field_c_assert_guard(
     }
     if let Some((lo, hi)) = f.int_range {
         if s.is_signed_int() {
-            let lo_i = lo as i64;
-            let hi_i = hi as i64;
+            let fmt_i64 = |v: i64| -> String {
+                if v == i64::MIN {
+                    "(-9223372036854775807LL - 1LL)".to_string()
+                } else {
+                    format!("{v}ll")
+                }
+            };
+            let lo_s = fmt_i64(lo as i64);
+            let hi_s = fmt_i64(hi as i64);
             let _ = write!(
                 guard,
-                "assert((int64_t)val >= {lo_i}ll && (int64_t)val <= {hi_i}ll); "
+                "assert((int64_t)val >= {lo_s} && (int64_t)val <= {hi_s}); "
             );
         } else {
             let lo_u = lo as u64;
@@ -747,6 +754,14 @@ fn emit_field_c_assert_guard(
     }
     if let Some((lo, hi)) = f.f32_range() {
         let _ = write!(guard, "assert(val >= {lo:?}f && val <= {hi:?}f); ");
+    }
+    if let Some((lo, hi)) = f.f64_range() {
+        let _ = write!(
+            guard,
+            "assert(val >= {} && val <= {}); ",
+            crate::host_proc_c::emit_c_f64_lit(lo),
+            crate::host_proc_c::emit_c_f64_lit(hi)
+        );
     }
     guard
 }
@@ -1489,6 +1504,7 @@ typedef _Bool           bool;
 #define false 0
 #define NULL  ((void *)0)
 #define INT32_MIN (-2147483647 - 1)
+#define INT64_MIN (-9223372036854775807LL - 1LL)
 #define alignas _Alignas
 #define assert(cond) ((void)0)
 #define ERMINEA_WASM_EXPORT(name) __attribute__((export_name(name)))

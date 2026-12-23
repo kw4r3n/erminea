@@ -60,7 +60,16 @@ fn emit_c_int_lit(iv: i128, ty: HostScalarTy) -> String {
                 format!("((int32_t){v})")
             }
         }
+        HostScalarTy::I64 => {
+            let v = iv as i64;
+            if v == i64::MIN {
+                "(-9223372036854775807LL - 1LL)".to_string()
+            } else {
+                format!("((int64_t){v}LL)")
+            }
+        }
         HostScalarTy::F32 => emit_c_f32_lit(iv as f32),
+        HostScalarTy::F64 => emit_c_f64_lit(iv as f64),
     }
 }
 
@@ -70,6 +79,14 @@ fn emit_c_f32_lit(fv: f32) -> String {
         s.push_str(".0");
     }
     s.push('f');
+    s
+}
+
+pub(crate) fn emit_c_f64_lit(fv: f64) -> String {
+    let mut s = format!("{fv:?}");
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        s.push_str(".0");
+    }
     s
 }
 
@@ -123,7 +140,13 @@ pub fn emit_host_consts_c11(out: &mut String, spec: &HostSpecModule) {
         }
         let val_c = match c.val {
             HostConstVal::Int(iv) => emit_c_int_lit(iv, c.ty),
-            HostConstVal::Float(fv) => emit_c_f32_lit(fv),
+            HostConstVal::Float(fv) => {
+                if c.ty == HostScalarTy::F64 {
+                    emit_c_f64_lit(fv)
+                } else {
+                    emit_c_f32_lit(fv as f32)
+                }
+            }
         };
         let _ = writeln!(out, "#define {prefix_up}_{} {val_c}", c.name);
         emitted_any = true;
@@ -234,7 +257,13 @@ fn emit_proc_expr_c_env(
     match e {
         ProcExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
         ProcExpr::IntLit(iv, ty) => emit_c_int_lit(*iv, *ty),
-        ProcExpr::FloatLit(fv) => emit_c_f32_lit(*fv),
+        ProcExpr::FloatLit(fv, ty) => {
+            if *ty == HostScalarTy::F64 {
+                emit_c_f64_lit(*fv)
+            } else {
+                emit_c_f32_lit(*fv as f32)
+            }
+        }
         ProcExpr::Var(name, _) => {
             if let Some((_, bound)) = env.iter().rev().find(|(k, _)| k == name) {
                 bound.clone()
@@ -319,8 +348,12 @@ fn emit_proc_expr_c_env(
             dst_ty,
         } => {
             let sc = emit_proc_expr_c_env(spec, src, mode, env, prelude, seq, indent);
-            if *src_ty == HostScalarTy::F32 && *dst_ty != HostScalarTy::F32 {
+            if *src_ty == HostScalarTy::F32 && !dst_ty.is_float() {
                 format!("erminea_f32_to_{}({sc})", dst_ty.as_str())
+            } else if *src_ty == HostScalarTy::F64 && !dst_ty.is_float() {
+                format!("erminea_f64_to_{}({sc})", dst_ty.as_str())
+            } else if *src_ty == HostScalarTy::F64 && *dst_ty == HostScalarTy::F32 {
+                format!("erminea_f64_to_f32({sc})")
             } else {
                 format!("(({})({sc}))", dst_ty.c_type())
             }
@@ -329,6 +362,7 @@ fn emit_proc_expr_c_env(
             let ic = emit_proc_expr_c_env(spec, inner, mode, env, prelude, seq, indent);
             match ty {
                 HostScalarTy::I32 => format!("((int32_t)(0u - (uint32_t)({ic})))"),
+                HostScalarTy::I64 => format!("((int64_t)(0ull - (uint64_t)({ic})))"),
                 HostScalarTy::I16 => {
                     format!("((int16_t)(uint16_t)(0u - (uint32_t)(uint16_t)({ic})))")
                 }
@@ -340,7 +374,9 @@ fn emit_proc_expr_c_env(
             match ty {
                 HostScalarTy::I16 => format!("erminea_abs_i16({ic})"),
                 HostScalarTy::I32 => format!("erminea_abs_i32({ic})"),
+                HostScalarTy::I64 => format!("erminea_abs_i64({ic})"),
                 HostScalarTy::F32 => format!("erminea_abs_f32({ic})"),
+                HostScalarTy::F64 => format!("erminea_abs_f64({ic})"),
                 _ => ic,
             }
         }
@@ -377,10 +413,13 @@ fn emit_proc_expr_c_env(
                     HostScalarTy::I32 => {
                         format!("((int32_t)((uint32_t)({lc}) {sym} (uint32_t)({rc})))")
                     }
+                    HostScalarTy::I64 => {
+                        format!("((int64_t)((uint64_t)({lc}) {sym} (uint64_t)({rc})))")
+                    }
                     _ => unreachable!(),
                 };
             }
-            if matches!(op, ProcBinOp::Div | ProcBinOp::Rem) && *ty != HostScalarTy::F32 {
+            if matches!(op, ProcBinOp::Div | ProcBinOp::Rem) && !ty.is_float() {
                 let kind = if matches!(op, ProcBinOp::Div) { "div" } else { "rem" };
                 return format!("erminea_{kind}_{}({lc}, {rc})", ty.as_str());
             }
@@ -405,7 +444,10 @@ fn emit_proc_expr_c_env(
                     HostScalarTy::U64 => {
                         format!("((uint64_t)({lc}) << ((uint64_t)({rc}) & {mask}u))")
                     }
-                    HostScalarTy::F32 => unreachable!(),
+                    HostScalarTy::I64 => {
+                        format!("((int64_t)((uint64_t)({lc}) << ((uint64_t)({rc}) & {mask}u)))")
+                    }
+                    HostScalarTy::F32 | HostScalarTy::F64 => unreachable!(),
                 };
             }
             if matches!(op, ProcBinOp::Shr) {
@@ -413,6 +455,7 @@ fn emit_proc_expr_c_env(
                 return match ty {
                     HostScalarTy::I16 => format!("erminea_ashr_i16({lc}, (uint32_t)({rc}))"),
                     HostScalarTy::I32 => format!("erminea_ashr_i32({lc}, (uint32_t)({rc}))"),
+                    HostScalarTy::I64 => format!("erminea_ashr_i64({lc}, (uint32_t)({rc}))"),
                     HostScalarTy::U64 => {
                         format!("((uint64_t)({lc}) >> ((uint64_t)({rc}) & {mask}u))")
                     }
@@ -433,7 +476,7 @@ fn emit_proc_expr_c_env(
                 ProcBinOp::Div => "/",
                 ProcBinOp::Rem | ProcBinOp::Shl | ProcBinOp::Shr => unreachable!(),
             };
-            if *ty == HostScalarTy::F32 {
+            if ty.is_float() {
                 format!("(({lc}) {sym} ({rc}))")
             } else {
                 format!("(({})(({lc}) {sym} ({rc})))", ty.c_type())
@@ -447,6 +490,7 @@ fn emit_proc_expr_c_env(
                 HostScalarTy::I32 => format!("erminea_clamp_i32({xc}, {loc}, {hic})"),
                 HostScalarTy::U32 => format!("erminea_clamp_u32({xc}, {loc}, {hic})"),
                 HostScalarTy::F32 => format!("erminea_clamp_f32({xc}, {loc}, {hic})"),
+                HostScalarTy::F64 => format!("erminea_clamp_f64({xc}, {loc}, {hic})"),
                 _ => {
                     *seq += 1;
                     let id = *seq;
@@ -747,7 +791,7 @@ fn emit_proc_stmts_c(
                 let vc = emit_proc_expr_c(spec, val, mode, &mut pre, seq, &pad);
                 out.push_str(&pre);
                 let is_zero_fill = matches!(val, ProcExpr::IntLit(0, _))
-                    || matches!(val, ProcExpr::FloatLit(fv) if fv.to_bits() == 0);
+                    || matches!(val, ProcExpr::FloatLit(fv, _) if fv.to_bits() == 0);
                 let _ = writeln!(out, "{pad}{{");
                 let _ = writeln!(out, "{pad}    const uint32_t _fl_doff_{id} = {dc};");
                 let _ = writeln!(out, "{pad}    const uint32_t _fl_n_{id} = {lc};");
@@ -1139,20 +1183,35 @@ pub fn emit_host_procs_c11(
     out.push_str("static inline int32_t erminea_rem_i32(int32_t a, int32_t b) { return b == 0 ? 0 : ((a == INT32_MIN && b == -1) ? 0 : (a % b)); }\n");
     out.push_str("static inline uint64_t erminea_div_u64(uint64_t a, uint64_t b) { return b == 0u ? 0u : (a / b); }\n");
     out.push_str("static inline uint64_t erminea_rem_u64(uint64_t a, uint64_t b) { return b == 0u ? 0u : (a % b); }\n");
+    out.push_str("static inline int64_t erminea_div_i64(int64_t a, int64_t b) { return b == 0 ? 0 : ((a == INT64_MIN && b == -1LL) ? INT64_MIN : (a / b)); }\n");
+    out.push_str("static inline int64_t erminea_rem_i64(int64_t a, int64_t b) { return b == 0 ? 0 : ((a == INT64_MIN && b == -1LL) ? 0 : (a % b)); }\n");
     out.push_str("static inline int32_t erminea_ashr_i32(int32_t x, uint32_t s) { uint32_t ux = (uint32_t)x; uint32_t sh = s & 31u; if (sh == 0u) return x; uint32_t r = (ux >> sh) | ((ux & 0x80000000u) ? (~0u << (32u - sh)) : 0u); return (int32_t)r; }\n");
     out.push_str("static inline int16_t erminea_ashr_i16(int16_t x, uint32_t s) { uint32_t ux = (uint32_t)(uint16_t)x; uint32_t sh = s & 15u; if (sh == 0u) return x; uint32_t r = (ux >> sh) | ((ux & 0x8000u) ? (0xFFFFu & (~0u << (16u - sh))) : 0u); return (int16_t)(uint16_t)r; }\n");
+    out.push_str("static inline int64_t erminea_ashr_i64(int64_t x, uint32_t s) { uint64_t ux = (uint64_t)x; uint32_t sh = s & 63u; if (sh == 0u) return x; uint64_t r = (ux >> sh) | ((ux & 0x8000000000000000ull) ? (~0ull << (64u - sh)) : 0ull); return (int64_t)r; }\n");
     out.push_str("static inline uint8_t erminea_f32_to_u8(float x) { if (!(x == x) || x < 0.0f) return 0u; if (x >= 255.0f) return 255u; return (uint8_t)x; }\n");
     out.push_str("static inline uint16_t erminea_f32_to_u16(float x) { if (!(x == x) || x < 0.0f) return 0u; if (x >= 65535.0f) return 65535u; return (uint16_t)x; }\n");
     out.push_str("static inline int16_t erminea_f32_to_i16(float x) { if (!(x == x)) return 0; if (x <= -32768.0f) return (int16_t)-32768; if (x >= 32767.0f) return (int16_t)32767; return (int16_t)x; }\n");
     out.push_str("static inline uint32_t erminea_f32_to_u32(float x) { if (!(x == x) || x < 0.0f) return 0u; if (x >= 4294967040.0f) return 4294967040u; return (uint32_t)x; }\n");
     out.push_str("static inline int32_t erminea_f32_to_i32(float x) { if (!(x == x)) return 0; if (x <= -2147483648.0f) return INT32_MIN; if (x >= 2147483520.0f) return 2147483520; return (int32_t)x; }\n");
     out.push_str("static inline uint64_t erminea_f32_to_u64(float x) { if (!(x == x) || x < 0.0f) return 0u; if (x >= 18446742974197923840.0f) return 18446742974197923840ULL; return (uint64_t)x; }\n");
+    out.push_str("static inline int64_t erminea_f32_to_i64(float x) { if (!(x == x)) return 0; if (x <= -9223372036854775808.0f) return INT64_MIN; if (x >= 9223371487098961920.0f) return 9223371487098961920LL; return (int64_t)x; }\n");
+    out.push_str("static inline uint8_t erminea_f64_to_u8(double x) { if (!(x == x) || x < 0.0) return 0u; if (x >= 255.0) return 255u; return (uint8_t)x; }\n");
+    out.push_str("static inline uint16_t erminea_f64_to_u16(double x) { if (!(x == x) || x < 0.0) return 0u; if (x >= 65535.0) return 65535u; return (uint16_t)x; }\n");
+    out.push_str("static inline int16_t erminea_f64_to_i16(double x) { if (!(x == x)) return 0; if (x <= -32768.0) return (int16_t)-32768; if (x >= 32767.0) return (int16_t)32767; return (int16_t)x; }\n");
+    out.push_str("static inline uint32_t erminea_f64_to_u32(double x) { if (!(x == x) || x < 0.0) return 0u; if (x >= 4294967295.0) return 4294967295u; return (uint32_t)x; }\n");
+    out.push_str("static inline int32_t erminea_f64_to_i32(double x) { if (!(x == x)) return 0; if (x <= -2147483648.0) return INT32_MIN; if (x >= 2147483647.0) return 2147483647; return (int32_t)x; }\n");
+    out.push_str("static inline uint64_t erminea_f64_to_u64(double x) { if (!(x == x) || x < 0.0) return 0u; if (x >= 18446744073709549568.0) return 18446744073709549568ULL; return (uint64_t)x; }\n");
+    out.push_str("static inline int64_t erminea_f64_to_i64(double x) { if (!(x == x)) return 0; if (x <= -9223372036854775808.0) return INT64_MIN; if (x >= 9223372036854774784.0) return 9223372036854774784LL; return (int64_t)x; }\n");
+    out.push_str("static inline float erminea_f64_to_f32(double x) { if (!(x == x)) return 0.0f; if (x <= -3.40282346638528859812e+38) return -3.402823466e+38f; if (x >= 3.40282346638528859812e+38) return 3.402823466e+38f; return (float)x; }\n");
     out.push_str("static inline int16_t erminea_abs_i16(int16_t v) { return (int16_t)(uint16_t)((v < 0) ? (0u - (uint32_t)(uint16_t)v) : (uint32_t)(uint16_t)v); }\n");
     out.push_str("static inline int32_t erminea_abs_i32(int32_t v) { return (int32_t)((v < 0) ? (0u - (uint32_t)v) : (uint32_t)v); }\n");
+    out.push_str("static inline int64_t erminea_abs_i64(int64_t v) { return (int64_t)((v < 0) ? (0ull - (uint64_t)v) : (uint64_t)v); }\n");
     out.push_str("static inline float erminea_abs_f32(float v) { union { float f; uint32_t u; } _u = { v }; _u.u &= 0x7FFFFFFFu; return _u.f; }\n");
+    out.push_str("static inline double erminea_abs_f64(double v) { union { double d; uint64_t u; } _u = { v }; _u.u &= 0x7FFFFFFFFFFFFFFFull; return _u.d; }\n");
     out.push_str("static inline int32_t erminea_clamp_i32(int32_t x, int32_t lo, int32_t hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n");
     out.push_str("static inline uint32_t erminea_clamp_u32(uint32_t x, uint32_t lo, uint32_t hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n");
     out.push_str("static inline float erminea_clamp_f32(float x, float lo, float hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n");
+    out.push_str("static inline double erminea_clamp_f64(double x, double lo, double hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n");
     out.push_str("static inline bool erminea_eq_bytes(const uint8_t *s, uint32_t off, uint32_t n, const void *pat, uint32_t pat_len) { return (n == pat_len) && (pat_len == 0u || memcmp(s + off, pat, pat_len) == 0); }\n");
     out.push_str("static inline bool erminea_eq_ascii_ci(const uint8_t *s, uint32_t off, uint32_t n, const uint8_t *pat_low, uint32_t pat_len) { if (n != pat_len) return false; for (uint32_t i = 0u; i < pat_len; ++i) { uint8_t b = s[off + i]; if (b >= (uint8_t)'A' && b <= (uint8_t)'Z') b = (uint8_t)(b + 32u); if (b != pat_low[i]) return false; } return true; }\n");
     out.push_str("static inline bool erminea_starts_with(const uint8_t *s, uint32_t s_len, uint32_t off, const void *pat, uint32_t pat_len) { return (off <= s_len) && ((s_len - off) >= pat_len) && (pat_len == 0u || memcmp(s + off, pat, pat_len) == 0); }\n");
@@ -1230,6 +1289,12 @@ pub fn emit_host_procs_c11(
                 let _ = writeln!(
                     out,
                     "    if (!((_v_{pnm} - _v_{pnm}) == 0.0f)) return false;"
+                );
+            } else if matches!(p.ty, ProcParamTy::Scalar(HostScalarTy::F64)) {
+                let pnm = &p.name;
+                let _ = writeln!(
+                    out,
+                    "    if (!((_v_{pnm} - _v_{pnm}) == 0.0)) return false;"
                 );
             } else if let ProcParamTy::Slice { elem, len_param }
             | ProcParamTy::MutSlice { elem, len_param } = &p.ty
