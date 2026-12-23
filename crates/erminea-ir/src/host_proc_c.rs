@@ -1524,7 +1524,66 @@ pub fn emit_host_procs_c11(
                 }
             }
         }
-        out.push_str("}\n");
-        out.push('\n');
+        out.push_str("}\n\n");
+
+        // 3. Emit fail-closed wrapper `<prefix>_try_<name>(...)` returning `false`
+        //    on NULL `(out ...)` pointers or failed `<prefix>_req_<name>(...)` without aborting.
+        let mut try_sig_params = sig_params.clone();
+        let mut proc_call_args = Vec::new();
+        if has_tbl {
+            proc_call_args.push("_t".to_string());
+        }
+        for (ft, _) in &touched_fts {
+            proc_call_args.push(format!("_fk_tbl_{}", ft.name));
+        }
+        for p in &pr.params {
+            match &p.ty {
+                ProcParamTy::OutScalar(_) => proc_call_args.push(format!("_out_{}", p.name)),
+                _ => proc_call_args.push(format!("_v_{}", p.name)),
+            }
+        }
+        if let ProcRetTy::Scalar(s) = pr.ret_ty {
+            try_sig_params.push(format!("{} * restrict _ret_out", s.c_type()));
+        }
+        let try_sig_str = if try_sig_params.is_empty() {
+            "void".to_string()
+        } else {
+            try_sig_params.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "static inline bool {prefix}_try_{}({try_sig_str}) {{",
+            pr.name,
+        );
+        for p in &pr.params {
+            if matches!(p.ty, ProcParamTy::OutScalar(_)) {
+                let _ = writeln!(out, "    if (_out_{} == NULL) return false;", p.name);
+            }
+        }
+        let _ = writeln!(
+            out,
+            "    if (!{prefix}_req_{}({})) return false;",
+            pr.name,
+            req_call_args.join(", ")
+        );
+        match pr.ret_ty {
+            ProcRetTy::Void => {
+                let _ = writeln!(
+                    out,
+                    "    {prefix}_proc_{}({});\n    return true;",
+                    pr.name,
+                    proc_call_args.join(", ")
+                );
+            }
+            ProcRetTy::Scalar(_) => {
+                let _ = writeln!(
+                    out,
+                    "    const {ret_c} _ret_val = {prefix}_proc_{}({});\n    if (_ret_out != NULL) *_ret_out = _ret_val;\n    return true;",
+                    pr.name,
+                    proc_call_args.join(", ")
+                );
+            }
+        }
+        out.push_str("}\n\n");
     }
 }

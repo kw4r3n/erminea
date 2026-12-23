@@ -99,6 +99,11 @@ fn ubsan_c11_arithmetic_casts_enum_bitflags_let_match_and_starts_with() {
             assert(!ubsan_edge_demo_req_edge_ops(&tbl, 2u, 0, 0, -16, 1, NAN));
             assert(!ubsan_edge_demo_req_edge_ops(&tbl, 2u, 0, 0, -16, 1, INFINITY));
             assert(ubsan_edge_demo_req_edge_ops(&tbl, 2u, 0, 0, -16, 1, -0.0f));
+            int32_t edge_out = 777;
+            assert(!ubsan_edge_demo_try_edge_ops(&tbl, 2u, 0, 0, -16, 1, NAN, &edge_out) && edge_out == 777);
+            assert(!ubsan_edge_demo_try_edge_ops(&tbl, 2u, 0, 0, -16, 1, INFINITY, &edge_out) && edge_out == 777);
+            assert(ubsan_edge_demo_try_edge_ops(&tbl, 2u, 0, 0, -16, 1, -0.0f, &edge_out));
+            assert(ubsan_edge_demo_try_edge_ops(&tbl, 2u, 0, 0, -16, 1, 1.0f, NULL));
             (void)ubsan_edge_demo_proc_edge_ops(&tbl, 2u, 0, 0, -16, 1, -0.0f);
             (void)ubsan_edge_demo_proc_edge_ops(&tbl, 2u, 0, 0, -16, 1, 1e20f);
             (void)ubsan_edge_demo_proc_edge_ops(&tbl, 2u, 0, 0, -16, 1, -1e20f);
@@ -2095,4 +2100,177 @@ int main(void) {
     );
     let run = Command::new(&bin_driver).output().unwrap();
     assert!(run.status.success());
+}
+
+#[test]
+fn host_proc_try_wrappers_fail_closed_under_asan_ubsan() {
+    let tmp = TempDir::new("erminea_try_wrappers");
+
+    // 1. Stateless: 0-arg scalar + scalar with OutScalar and Slice.
+    let pure_spec = tmp.path().join("pure_codec.spec.ermn");
+    let pure_hdr = tmp.path().join("pure_codec.h");
+    fs::write(
+        &pure_spec,
+        r#"
+(host_spec pure_codec
+  (const MAGIC_TAG u8 0xA5)
+  (context pure_parse (forbid alloc lock syscall))
+  (single_owner
+    (proc magic_tag
+      (ctx pure_parse)
+      (returns u8)
+      (ensures { result == MAGIC_TAG })
+      (return MAGIC_TAG))
+    (proc parse_tagged_u16_be
+      (ctx pure_parse)
+      (params (buf (slice u8 len)) (len u32) (out_val (out u16)))
+      (returns u8)
+      (requires { len <= 4096 })
+      (ensures { result <= 1 && (result == 0 ==> out_val == 0) })
+      (set_out out_val 0)
+      (when { len < 3 } (return 0))
+      (when { buf[0] != magic_tag() } (return 0))
+      (set_out out_val { read_u16_be(buf, 1) })
+      (return 1))))
+"#,
+    )
+    .unwrap();
+    let emit_pure = Command::new(erminea_bin())
+        .args([
+            "emit-host-c",
+            pure_spec.to_str().unwrap(),
+            pure_hdr.to_str().unwrap(),
+        ])
+        .output()
+        .expect("emit pure_codec.h");
+    assert!(
+        emit_pure.status.success(),
+        "pure emit-host-c failed:\n{}",
+        String::from_utf8_lossy(&emit_pure.stderr)
+    );
+
+    // 2. Stateful void with table + FK.
+    let fk_spec = tmp.path().join("tbl_fk.spec.ermn");
+    let fk_sched = tmp.path().join("tbl_fk.sched.ermn");
+    let fk_hdr = tmp.path().join("tbl_fk.h");
+    fs::write(
+        &fk_spec,
+        r#"
+(host_spec tbl_fk
+  (foreign_table Lut (cap 8) (field val u32))
+  (table MainTbl (cap 16) (field dst u32))
+  (context main (forbid alloc lock syscall))
+  (single_owner
+    (target MainTbl)
+    (proc copy_from_lut
+      (ctx main)
+      (write dst)
+      (fk_read (Lut val))
+      (params (slot u32) (lut_idx u32))
+      (returns void)
+      (requires { slot < table_cap && lut_idx < 8 })
+      (set_col dst slot { Lut.val[lut_idx] }))))
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &fk_sched,
+        "(host_schedule tbl_fk_soa (layout MainTbl (mode soa)))\n",
+    )
+    .unwrap();
+    let emit_fk = Command::new(erminea_bin())
+        .args([
+            "emit-host-c",
+            fk_spec.to_str().unwrap(),
+            fk_sched.to_str().unwrap(),
+            fk_hdr.to_str().unwrap(),
+        ])
+        .output()
+        .expect("emit tbl_fk.h");
+    assert!(
+        emit_fk.status.success(),
+        "tbl_fk emit-host-c failed:\n{}",
+        String::from_utf8_lossy(&emit_fk.stderr)
+    );
+
+    let c_driver = tmp.path().join("try_driver.c");
+    let bin_driver = tmp.path().join("try_driver");
+    fs::write(
+        &c_driver,
+        r#"
+#include <assert.h>
+#include <stdint.h>
+#include "pure_codec.h"
+#include "tbl_fk.h"
+
+int main(void) {
+    /* 1. 0-arg scalar return */
+    uint8_t tag = 0u;
+    assert(pure_codec_try_magic_tag(&tag) && tag == 0xA5u);
+    assert(pure_codec_try_magic_tag(NULL));
+
+    /* 2. Scalar return with OutScalar + Slice */
+    const uint8_t pkt[3] = { 0xA5u, 0x12u, 0x34u };
+    uint16_t val = 0xBEEFu;
+    uint8_t ret = 99u;
+    assert(!pure_codec_try_parse_tagged_u16_be(pkt, 3u, NULL, &ret));
+    assert(ret == 99u);
+    assert(!pure_codec_try_parse_tagged_u16_be(NULL, 3u, &val, &ret));
+    assert(val == 0xBEEFu && ret == 99u);
+    assert(!pure_codec_try_parse_tagged_u16_be(pkt, 5000u, &val, &ret));
+    assert(val == 0xBEEFu && ret == 99u);
+    assert(pure_codec_try_parse_tagged_u16_be(pkt, 3u, &val, &ret));
+    assert(ret == 1u && val == 0x1234u);
+    val = 0u;
+    assert(pure_codec_try_parse_tagged_u16_be(pkt, 3u, &val, NULL));
+    assert(val == 0x1234u);
+
+    /* 3. Void stateful table + FK */
+    MainTbl tbl;
+    Lut lut;
+    tbl_fk_init(&tbl);
+    Lut_init(&lut);
+    Lut_set_val(&lut, 2u, 42u);
+    assert(!tbl_fk_try_copy_from_lut(NULL, &lut, 3u, 2u));
+    assert(!tbl_fk_try_copy_from_lut(&tbl, NULL, 3u, 2u));
+    assert(!tbl_fk_try_copy_from_lut(&tbl, &lut, 16u, 2u));
+    assert(!tbl_fk_try_copy_from_lut(&tbl, &lut, 3u, 8u));
+    assert(MainTbl_get_dst(&tbl, 3u) == 0u);
+    assert(tbl_fk_try_copy_from_lut(&tbl, &lut, 3u, 2u));
+    assert(MainTbl_get_dst(&tbl, 3u) == 42u);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let cc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wpedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-I",
+        ])
+        .arg(tmp.path())
+        .arg(&c_driver)
+        .arg("-o")
+        .arg(&bin_driver)
+        .output()
+        .expect("compile try wrapper driver");
+    assert!(
+        cc.status.success(),
+        "clang -Wpedantic ASan/UBSan failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin_driver).output().expect("run try wrapper driver");
+    assert!(
+        run.status.success(),
+        "try wrapper driver failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 }
