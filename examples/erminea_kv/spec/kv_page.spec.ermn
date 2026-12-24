@@ -57,6 +57,32 @@
         (when { read_u8(page, rec_off + i) != read_u8(key, i) } (return false)))
       (return true))
 
+    (proc page_header_ok
+      (ctx storage_core)
+      (params (page (slice u8 page_len)) (page_len u32))
+      (returns bool)
+      (requires { page_len == PAGE_BYTES })
+      (ensures
+        {
+        result == (
+          read_u32_le(page, 0) == PAGE_MAGIC
+            && to_u32(read_u16_le(page, 4)) <= MAX_SLOTS
+            && to_u32(read_u16_le(page, 6)) <= PAGE_BYTES
+            && to_u32(read_u16_le(page, 6)) >= HDR_BYTES + to_u32(read_u16_le(page, 4)) * 8
+            && to_u32(read_u16_le(page, 8)) <= PAGE_BYTES - to_u32(read_u16_le(page, 6))
+            && read_u16_le(page, 10) == 0
+        )
+      })
+      (when { read_u32_le(page, 0) != PAGE_MAGIC } (return false))
+      (let slot_count u32 { to_u32(read_u16_le(page, 4)) })
+      (let free_end u32 { to_u32(read_u16_le(page, 6)) })
+      (let dead_bytes u32 { to_u32(read_u16_le(page, 8)) })
+      (let flags u16 { read_u16_le(page, 10) })
+      (when { slot_count > MAX_SLOTS || free_end > PAGE_BYTES || flags != 0 } (return false))
+      (let dir_end u32 { HDR_BYTES + slot_count * 8 })
+      (when { free_end < dir_end || dead_bytes > PAGE_BYTES - free_end } (return false))
+      (return true))
+
     (proc page_init
       (ctx storage_core)
       (params (page (mut_slice u8 page_len)) (page_len u32) (lsn u32))
@@ -83,25 +109,11 @@
       (params (page (slice u8 page_len)) (page_len u32))
       (returns bool)
       (requires { page_len == PAGE_BYTES })
-      (ensures
-        {
-        result ==> (
-          read_u32_le(page, 0) == PAGE_MAGIC
-            && to_u32(read_u16_le(page, 4)) <= MAX_SLOTS
-            && to_u32(read_u16_le(page, 6)) <= PAGE_BYTES
-            && to_u32(read_u16_le(page, 6)) >= HDR_BYTES + to_u32(read_u16_le(page, 4)) * 8
-            && to_u32(read_u16_le(page, 8)) <= PAGE_BYTES - to_u32(read_u16_le(page, 6))
-            && read_u16_le(page, 10) == 0
-        )
-      })
-      (when { read_u32_le(page, 0) != PAGE_MAGIC } (return false))
+      (ensures { result ==> page_header_ok(page, page_len) })
+      (let hdr_ok bool { page_header_ok(page, page_len) })
+      (when { !hdr_ok } (return false))
       (let slot_count u32 { to_u32(read_u16_le(page, 4)) })
       (let free_end u32 { to_u32(read_u16_le(page, 6)) })
-      (let dead_bytes u32 { to_u32(read_u16_le(page, 8)) })
-      (let flags u16 { read_u16_le(page, 10) })
-      (when { slot_count > MAX_SLOTS || free_end > PAGE_BYTES || flags != 0 } (return false))
-      (let dir_end u32 { HDR_BYTES + slot_count * 8 })
-      (when { free_end < dir_end || dead_bytes > PAGE_BYTES - free_end } (return false))
       (for i
         0
         slot_count
@@ -135,7 +147,7 @@
       (set_out out_idx 0)
       (set_out out_val_off 0)
       (set_out out_val_len 0)
-      (let ok bool { page_validate(page, page_len) })
+      (let ok bool { page_header_ok(page, page_len) })
       (when { !ok } (return ST_CORRUPT))
       (let slot_count u32 { to_u32(read_u16_le(page, 4)) })
       (let free_end u32 { to_u32(read_u16_le(page, 6)) })
@@ -177,8 +189,12 @@
       (returns u8)
       (requires
         { page_len == PAGE_BYTES && key_len >= 1 && key_len <= MAX_KEY_LEN && val_len <= MAX_VAL_LEN })
-      (ensures { result == 0 || result == 2 || result == 3 || result == 4 })
-      (let ok bool { page_validate(page, page_len) })
+      (ensures
+        {
+        (result == 0 || result == 2 || result == 3 || result == 4)
+          && (result == 0 ==> (page_header_ok(page, page_len) && read_u32_le(page, 12) == lsn))
+      })
+      (let ok bool { page_header_ok(page, page_len) })
       (when { !ok } (return ST_CORRUPT))
       (let slot_count u32 { to_u32(read_u16_le(page, 4)) })
       (let free_end u32 { to_u32(read_u16_le(page, 6)) })
@@ -222,15 +238,19 @@
         (if_stmt
           { val_len <= old_vlen }
           (then
+            (let new_dead u32 { dead_bytes + (old_vlen - val_len) })
+            (when { new_dead > PAGE_BYTES - free_end } (return ST_CORRUPT))
             (copy_slice page { old_off + key_len } val 0 val_len)
             (write_u16_le page { target_soff + 4 } { to_u16(val_len) })
-            (write_u16_le page 8 { to_u16(dead_bytes + (old_vlen - val_len)) })
+            (write_u16_le page 8 { to_u16(new_dead) })
             (write_u32_le page 12 lsn)
             (return ST_OK))
           (else
             (when
               { avail >= rec_len }
               (let new_off u32 { free_end - rec_len })
+              (let new_dead u32 { dead_bytes + key_len + old_vlen })
+              (when { new_dead > PAGE_BYTES - new_off } (return ST_CORRUPT))
               (copy_slice page new_off key 0 key_len)
               (copy_slice page { new_off + key_len } val 0 val_len)
               (write_u16_le page target_soff { to_u16(new_off) })
@@ -238,7 +258,7 @@
               (write_u16_le page { target_soff + 4 } { to_u16(val_len) })
               (write_u16_le page { target_soff + 6 } h16)
               (write_u16_le page 6 { to_u16(new_off) })
-              (write_u16_le page 8 { to_u16(dead_bytes + key_len + old_vlen) })
+              (write_u16_le page 8 { to_u16(new_dead) })
               (write_u32_le page 12 lsn)
               (return ST_OK))
             (when
@@ -273,8 +293,12 @@
         (lsn u32))
       (returns u8)
       (requires { page_len == PAGE_BYTES && key_len >= 1 && key_len <= MAX_KEY_LEN })
-      (ensures { result == 0 || result == 1 || result == 4 })
-      (let ok bool { page_validate(page, page_len) })
+      (ensures
+        {
+        (result == 0 || result == 1 || result == 4)
+          && (result == 0 ==> (page_header_ok(page, page_len) && read_u32_le(page, 12) == lsn))
+      })
+      (let ok bool { page_header_ok(page, page_len) })
       (when { !ok } (return ST_CORRUPT))
       (let slot_count u32 { to_u32(read_u16_le(page, 4)) })
       (let free_end u32 { to_u32(read_u16_le(page, 6)) })
@@ -305,12 +329,19 @@
           (when { matched } (set_var found_idx i) (set_var old_vlen vlen) (break))))
       (when { found_idx >= slot_count } (return ST_NOT_FOUND))
       (let new_dead u32 { dead_bytes + key_len + old_vlen })
-      (when { new_dead > PAGE_BYTES } (return ST_CORRUPT))
+      (when { new_dead > PAGE_BYTES - free_end } (return ST_CORRUPT))
       (let tail_cnt u32 { (slot_count - found_idx) - 1 })
       (for s
         0
         tail_cnt
-        (invariant { s <= tail_cnt })
+        (invariant
+          {
+          s <= tail_cnt
+            && read_u32_le(page, 0) == PAGE_MAGIC
+            && to_u32(read_u16_le(page, 4)) == slot_count
+            && to_u32(read_u16_le(page, 6)) == free_end
+            && read_u16_le(page, 10) == 0
+        })
         (let dst_off u32 { HDR_BYTES + (found_idx + s) * 8 })
         (let src_off u32 { dst_off + 8 })
         (let w0 u32 { read_u32_le(page, src_off) })
@@ -332,8 +363,16 @@
         (lsn u32))
       (returns u8)
       (requires { src_len == PAGE_BYTES && dst_len == PAGE_BYTES })
-      (ensures { result == 0 || result == 4 })
-      (let ok bool { page_validate(src_page, src_len) })
+      (ensures
+        {
+        (result == 0 || result == 4)
+          && (result == 0 ==> (
+            page_header_ok(dst_page, dst_len)
+              && read_u16_le(dst_page, 8) == 0
+              && read_u32_le(dst_page, 12) == lsn
+          ))
+      })
+      (let ok bool { page_header_ok(src_page, src_len) })
       (when { !ok } (return ST_CORRUPT))
       (call page_init dst_page dst_len lsn)
       (let slot_count u32 { to_u32(read_u16_le(src_page, 4)) })
@@ -349,6 +388,8 @@
             && dst_slots <= i
             && dst_free <= PAGE_BYTES
             && dst_free >= HDR_BYTES + dst_slots * 8
+            && read_u32_le(dst_page, 0) == PAGE_MAGIC
+            && read_u16_le(dst_page, 10) == 0
         })
         (let soff u32 { HDR_BYTES + i * 8 })
         (let rec_off u32 { to_u32(read_u16_le(src_page, soff)) })
@@ -370,6 +411,8 @@
         (write_u16_le dst_page { dst_dir_end + 6 } sh16)
         (set_var dst_free new_off)
         (set_var dst_slots { dst_slots + 1 }))
+      (let final_dir_end u32 { HDR_BYTES + dst_slots * 8 })
+      (fill_slice dst_page final_dir_end { dst_free - final_dir_end } 0)
       (write_u16_le dst_page 4 { to_u16(dst_slots) })
       (write_u16_le dst_page 6 { to_u16(dst_free) })
       (write_u16_le dst_page 8 0)

@@ -98,6 +98,9 @@ typedef struct ErmineaKv {
     uint32_t wal_len;
     uint32_t tx_saved_wal_len;
     uint64_t tx_saved_next_lsn;
+    uint32_t pending_off[ERMINEA_KV_MAX_TX_OPS];
+    uint32_t pending_len[ERMINEA_KV_MAX_TX_OPS];
+    uint8_t compact_scratch[KV_PAGE_PAGE_BYTES];
     uint8_t disk[ERMINEA_KV_SB_BYTES + ERMINEA_KV_MAX_PAGES * KV_PAGE_PAGE_BYTES];
     uint8_t stage[ERMINEA_KV_MAX_PAGES * KV_PAGE_PAGE_BYTES];
     uint8_t wal[ERMINEA_KV_WAL_CAP];
@@ -183,22 +186,15 @@ static inline ErmineaKvStatus erminea_kv_apply_put_to_page(
     uint8_t *pg = erminea_kv_page_ptr(kv, page_id);
     uint8_t st = kv_page_proc_page_put(pg, KV_PAGE_PAGE_BYTES, key, key_len, val, val_len, lsn32);
     if (st == KV_PAGE_ST_NEED_COMPACT) {
-        uint8_t scratch[KV_PAGE_PAGE_BYTES];
-        uint8_t cst = kv_page_proc_page_compact(pg, KV_PAGE_PAGE_BYTES, scratch, KV_PAGE_PAGE_BYTES, lsn32);
+        uint8_t cst = kv_page_proc_page_compact(pg, KV_PAGE_PAGE_BYTES, kv->compact_scratch, KV_PAGE_PAGE_BYTES, lsn32);
         if (cst != KV_PAGE_ST_OK) return ERMINEA_KV_CORRUPT;
-        memcpy(pg, scratch, KV_PAGE_PAGE_BYTES);
+        memcpy(pg, kv->compact_scratch, KV_PAGE_PAGE_BYTES);
         st = kv_page_proc_page_put(pg, KV_PAGE_PAGE_BYTES, key, key_len, val, val_len, lsn32);
     }
     if (st == KV_PAGE_ST_OK) return ERMINEA_KV_OK;
     if (st == KV_PAGE_ST_FULL || st == KV_PAGE_ST_NEED_COMPACT) return ERMINEA_KV_FULL;
     return ERMINEA_KV_CORRUPT;
 }
-
-typedef struct ErmineaKvPendingOp {
-    KvWireWalRecord rec;
-    uint32_t frame_off;
-    uint32_t frame_len;
-} ErmineaKvPendingOp;
 
 static inline ErmineaKvStatus erminea_kv_mount(ErmineaKv *kv, uint32_t *out_replayed_ops, uint32_t *out_truncated_bytes) {
     if (out_replayed_ops != NULL) *out_replayed_ops = 0u;
@@ -239,9 +235,9 @@ static inline ErmineaKvStatus erminea_kv_mount(ErmineaKv *kv, uint32_t *out_repl
         }
     }
 
-    ErmineaKvPendingOp pending[ERMINEA_KV_MAX_TX_OPS];
     uint32_t pending_cnt = 0u;
     uint32_t pending_tx = 0u;
+    bool has_pending_tx = false;
     uint32_t pos = 0u;
     uint32_t committed_end = 0u;
     uint32_t replayed = 0u;
@@ -258,16 +254,17 @@ static inline ErmineaKvStatus erminea_kv_mount(ErmineaKv *kv, uint32_t *out_repl
         if (calc_crc != rec.crc32) break;
         if (kv_wire_wal_record_canon_in_place(frame, consumed, NULL) != KV_WIRE_LENS_OK) break;
 
-        if (rec.tx_id >= kv->next_tx_id) kv->next_tx_id = rec.tx_id + 1u;
         if (rec.lsn <= kv->checkpoint_lsn) {
+            if (rec.op.tag == KV_WIRE_WAL_OP_COMMIT && rec.tx_id >= kv->next_tx_id) {
+                kv->next_tx_id = rec.tx_id + 1u;
+            }
             pos += consumed;
             committed_end = pos;
             continue;
         }
 
         if (rec.op.tag == KV_WIRE_WAL_OP_CHECKPOINT) {
-            pending_cnt = 0u;
-            pending_tx = 0u;
+            if (has_pending_tx) break;
             if (rec.op.as.checkpoint.safe_lsn > kv->checkpoint_lsn) {
                 kv->checkpoint_lsn = rec.op.as.checkpoint.safe_lsn;
             }
@@ -278,68 +275,96 @@ static inline ErmineaKvStatus erminea_kv_mount(ErmineaKv *kv, uint32_t *out_repl
         }
 
         if (rec.op.tag == KV_WIRE_WAL_OP_PUT || rec.op.tag == KV_WIRE_WAL_OP_DELETE) {
-            if (pending_cnt == 0u) {
+            if (rec.tx_id == 0u) break;
+            if (!has_pending_tx) {
+                has_pending_tx = true;
                 pending_tx = rec.tx_id;
             } else if (rec.tx_id != pending_tx) {
-                pending_cnt = 0u;
-                pending_tx = rec.tx_id;
+                break;
             }
             if (pending_cnt >= ERMINEA_KV_MAX_TX_OPS) break;
-            pending[pending_cnt].rec = rec;
-            pending[pending_cnt].frame_off = pos;
-            pending[pending_cnt].frame_len = consumed;
+            kv->pending_off[pending_cnt] = pos;
+            kv->pending_len[pending_cnt] = consumed;
             pending_cnt++;
             pos += consumed;
             continue;
         }
 
         if (rec.op.tag == KV_WIRE_WAL_OP_COMMIT) {
-            if (rec.tx_id == pending_tx && rec.op.as.commit.committed_ops == pending_cnt) {
-                for (uint32_t i = 0u; i < pending_cnt; ++i) {
-                    const KvWireWalRecord *pr = &pending[i].rec;
-                    uint32_t lsn32 = (uint32_t)(pr->lsn & 0xffffffffull);
-                    if (pr->op.tag == KV_WIRE_WAL_OP_PUT) {
-                        uint32_t pid = pr->op.as.put.page_id;
-                        if (pid < kv->page_count) {
-                            ErmineaKvStatus ast = erminea_kv_apply_put_to_page(
-                                kv,
-                                pid,
-                                pr->op.as.put.key.ptr,
-                                pr->op.as.put.key.len,
-                                pr->op.as.put.val.ptr,
-                                pr->op.as.put.val.len,
-                                lsn32
-                            );
-                            if (ast != ERMINEA_KV_OK && ast != ERMINEA_KV_FULL) {
-                                kv->env.io_fault = true;
-                                kv_tx_reconcile(&kv->ctrl, &kv->env);
-                                return ERMINEA_KV_CORRUPT;
-                            }
-                        }
-                    } else if (pr->op.tag == KV_WIRE_WAL_OP_DELETE) {
-                        uint32_t pid = pr->op.as.delete_.page_id;
-                        if (pid < kv->page_count) {
-                            (void)kv_page_proc_page_delete(
-                                erminea_kv_page_ptr(kv, pid),
-                                KV_PAGE_PAGE_BYTES,
-                                pr->op.as.delete_.key.ptr,
-                                pr->op.as.delete_.key.len,
-                                lsn32
-                            );
+            uint32_t expected_ops = rec.op.as.commit.committed_ops;
+            bool valid_commit = rec.tx_id != 0u &&
+                ((expected_ops == 0u)
+                    ? (!has_pending_tx)
+                    : (has_pending_tx && rec.tx_id == pending_tx && expected_ops == pending_cnt));
+            if (!valid_commit) break;
+
+            for (uint32_t i = 0u; i < pending_cnt; ++i) {
+                KvWireWalRecord pr;
+                if (kv_wire_wal_record_parse_exact(
+                        kv->wal + kv->pending_off[i], kv->pending_len[i], &pr) != KV_WIRE_LENS_OK) {
+                    kv->env.io_fault = true;
+                    kv_tx_reconcile(&kv->ctrl, &kv->env);
+                    return ERMINEA_KV_CORRUPT;
+                }
+                uint32_t lsn32 = (uint32_t)(pr.lsn & 0xffffffffull);
+                if (pr.op.tag == KV_WIRE_WAL_OP_PUT) {
+                    uint32_t pid = pr.op.as.put.page_id;
+                    if (pid >= kv->page_count ||
+                        pid != erminea_kv_route_page(kv, pr.op.as.put.key.ptr, pr.op.as.put.key.len)) {
+                        kv->env.io_fault = true;
+                        kv_tx_reconcile(&kv->ctrl, &kv->env);
+                        return ERMINEA_KV_CORRUPT;
+                    }
+                    uint32_t page_lsn = kv_wire_lens_read_u32_le(erminea_kv_page_cptr(kv, pid) + 12u);
+                    if (pr.lsn > (uint64_t)page_lsn) {
+                        ErmineaKvStatus ast = erminea_kv_apply_put_to_page(
+                            kv,
+                            pid,
+                            pr.op.as.put.key.ptr,
+                            pr.op.as.put.key.len,
+                            pr.op.as.put.val.ptr,
+                            pr.op.as.put.val.len,
+                            lsn32
+                        );
+                        if (ast != ERMINEA_KV_OK) {
+                            kv->env.io_fault = true;
+                            kv_tx_reconcile(&kv->ctrl, &kv->env);
+                            return ERMINEA_KV_CORRUPT;
                         }
                     }
-                    replayed++;
+                } else if (pr.op.tag == KV_WIRE_WAL_OP_DELETE) {
+                    uint32_t pid = pr.op.as.delete_.page_id;
+                    if (pid >= kv->page_count ||
+                        pid != erminea_kv_route_page(kv, pr.op.as.delete_.key.ptr, pr.op.as.delete_.key.len)) {
+                        kv->env.io_fault = true;
+                        kv_tx_reconcile(&kv->ctrl, &kv->env);
+                        return ERMINEA_KV_CORRUPT;
+                    }
+                    uint32_t page_lsn = kv_wire_lens_read_u32_le(erminea_kv_page_cptr(kv, pid) + 12u);
+                    if (pr.lsn > (uint64_t)page_lsn) {
+                        uint8_t dst = kv_page_proc_page_delete(
+                            erminea_kv_page_ptr(kv, pid),
+                            KV_PAGE_PAGE_BYTES,
+                            pr.op.as.delete_.key.ptr,
+                            pr.op.as.delete_.key.len,
+                            lsn32
+                        );
+                        if (dst != KV_PAGE_ST_OK && dst != KV_PAGE_ST_NOT_FOUND) {
+                            kv->env.io_fault = true;
+                            kv_tx_reconcile(&kv->ctrl, &kv->env);
+                            return ERMINEA_KV_CORRUPT;
+                        }
+                    }
                 }
-                if (rec.lsn >= kv->next_lsn) kv->next_lsn = rec.lsn + 1ull;
-                pending_cnt = 0u;
-                pending_tx = 0u;
-                pos += consumed;
-                committed_end = pos;
-                continue;
+                replayed++;
             }
+            if (rec.tx_id >= kv->next_tx_id) kv->next_tx_id = rec.tx_id + 1u;
+            if (rec.lsn >= kv->next_lsn) kv->next_lsn = rec.lsn + 1ull;
             pending_cnt = 0u;
             pending_tx = 0u;
+            has_pending_tx = false;
             pos += consumed;
+            committed_end = pos;
             continue;
         }
         break;

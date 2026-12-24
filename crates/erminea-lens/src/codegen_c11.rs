@@ -68,7 +68,7 @@ fn to_pascal(s: &str) -> String {
     }
 }
 
-fn to_snake(s: &str) -> String {
+pub(crate) fn to_snake(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     let chars: Vec<char> = s.chars().collect();
     for (i, &ch) in chars.iter().enumerate() {
@@ -209,7 +209,7 @@ fn is_c_or_cxx_keyword(s: &str) -> bool {
     )
 }
 
-fn c_member_ident(raw: &str) -> String {
+pub(crate) fn c_member_ident(raw: &str) -> String {
     if is_c_or_cxx_keyword(raw) {
         format!("{raw}_")
     } else {

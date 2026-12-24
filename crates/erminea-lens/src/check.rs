@@ -452,6 +452,7 @@ fn validate_expr(ctx: &CheckedLensModule, lens_name: &str, expr: &LensExpr) -> R
         }
         LensExpr::Ref(_) => Ok(()),
         LensExpr::Seq(fields) => {
+            let mut seen_c_members: BTreeMap<String, String> = BTreeMap::new();
             for f in fields {
                 validate_expr(ctx, lens_name, &f.lens)?;
                 let fm = compute_metrics(ctx, &f.lens)?;
@@ -467,6 +468,15 @@ fn validate_expr(ctx: &CheckedLensModule, lens_name: &str, expr: &LensExpr) -> R
                         "in lens `{lens_name}`: value-carrying field `{}` must not start with `_`",
                         f.name
                     ));
+                }
+                if !fm.is_unit {
+                    let cm = crate::codegen_c11::c_member_ident(&f.name);
+                    if let Some(prev) = seen_c_members.insert(cm.clone(), f.name.clone()) {
+                        return Err(format!(
+                            "in lens `{lens_name}`: fields `{prev}` and `{}` collide on C11 member name `{cm}`",
+                            f.name
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -531,8 +541,16 @@ fn validate_expr(ctx: &CheckedLensModule, lens_name: &str, expr: &LensExpr) -> R
             Ok(())
         }
         LensExpr::Alt(branches) => {
+            let mut seen_c_branches: BTreeMap<String, String> = BTreeMap::new();
             for b in branches {
                 validate_expr(ctx, lens_name, &b.lens)?;
+                let cm = crate::codegen_c11::c_member_ident(&crate::codegen_c11::to_snake(&b.name));
+                if let Some(prev) = seen_c_branches.insert(cm.clone(), b.name.clone()) {
+                    return Err(format!(
+                        "in lens `{lens_name}`: `alt` branches `{prev}` and `{}` collide on C11 identifier `{cm}`",
+                        b.name
+                    ));
+                }
             }
             Ok(())
         }

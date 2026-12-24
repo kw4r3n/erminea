@@ -247,6 +247,117 @@ static void verify_ctrl_holds_and_preempt(void) {
     printf("[KV CTRL+FAULT] OK | fail_lock/fail_stage unwind exact | IoFault preempts & locks ERR_PREEMPTED\n");
 }
 
+static void verify_glue_regressions(void) {
+    /* 1. Compaction must zero-fill [dir_end, free_end) with zero leaked scratch bytes */
+    static ErmineaKv kv_cmp;
+    CHECK(erminea_kv_format(&kv_cmp, 1u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_mount(&kv_cmp, NULL, NULL) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_begin_write(&kv_cmp) == ERMINEA_KV_OK);
+    uint8_t big[1000];
+    memset(big, 0x11, sizeof(big));
+    CHECK(erminea_kv_put(&kv_cmp, (const uint8_t *)"k1", 2u, big, 1000u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_cmp, (const uint8_t *)"k2", 2u, big, 1000u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_cmp, (const uint8_t *)"k3", 2u, big, 1000u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_delete(&kv_cmp, (const uint8_t *)"k2", 2u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_delete(&kv_cmp, (const uint8_t *)"k3", 2u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_cmp, (const uint8_t *)"k4", 2u, big, 1000u) == ERMINEA_KV_OK);
+    memset(kv_cmp.compact_scratch, 0xA5, sizeof(kv_cmp.compact_scratch));
+    CHECK(erminea_kv_put(&kv_cmp, (const uint8_t *)"k5", 2u, big, 500u) == ERMINEA_KV_OK);
+    const uint8_t *pg = erminea_kv_page_cptr(&kv_cmp, 0u);
+    uint16_t slots = kv_wire_lens_read_u16_le(pg + 4u);
+    uint16_t free_end = kv_wire_lens_read_u16_le(pg + 6u);
+    uint32_t dir_end = 16u + (uint32_t)slots * 8u;
+    for (uint32_t off = dir_end; off < free_end; ++off) {
+        CHECK(pg[off] == 0u);
+    }
+
+    /* 2. Empty committed transaction must survive close+mount without LSN rollback */
+    static ErmineaKv kv_empty;
+    CHECK(erminea_kv_format(&kv_empty, 1u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_mount(&kv_empty, NULL, NULL) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_begin_write(&kv_empty) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_commit_write(&kv_empty) == ERMINEA_KV_OK);
+    uint32_t wal_before = kv_empty.wal_len;
+    uint64_t lsn_before = kv_empty.next_lsn;
+    CHECK(erminea_kv_close(&kv_empty) == ERMINEA_KV_OK);
+    uint32_t rep_e = 0u, tr_e = 0u;
+    CHECK(erminea_kv_mount(&kv_empty, &rep_e, &tr_e) == ERMINEA_KV_OK);
+    CHECK(kv_empty.wal_len == wal_before && tr_e == 0u && kv_empty.next_lsn == lsn_before);
+
+    /* 3. Uncheckpointed 3-tx close+mount must not revert committed victim value */
+    static ErmineaKv kv_idemp;
+    CHECK(erminea_kv_format(&kv_idemp, 1u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_mount(&kv_idemp, NULL, NULL) == ERMINEA_KV_OK);
+    uint8_t r1000[1000];
+    memset(r1000, 'R', sizeof(r1000));
+    CHECK(erminea_kv_begin_write(&kv_idemp) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_idemp, (const uint8_t *)"victim", 6u, (const uint8_t *)"WRONG_10B!", 10u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_idemp, (const uint8_t *)"early1", 6u, r1000, 1000u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_commit_write(&kv_idemp) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_begin_write(&kv_idemp) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_idemp, (const uint8_t *)"victim", 6u, r1000, 1000u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_commit_write(&kv_idemp) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_begin_write(&kv_idemp) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_delete(&kv_idemp, (const uint8_t *)"early1", 6u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_idemp, (const uint8_t *)"f1", 2u, r1000, 1000u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_idemp, (const uint8_t *)"f2", 2u, r1000, 1000u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_idemp, (const uint8_t *)"f3", 2u, r1000, 1000u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_commit_write(&kv_idemp) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_close(&kv_idemp) == ERMINEA_KV_OK);
+    uint32_t rep_i = 0u, tr_i = 0u;
+    CHECK(erminea_kv_mount(&kv_idemp, &rep_i, &tr_i) == ERMINEA_KV_OK);
+    CHECK(tr_i == 0u);
+    CHECK(erminea_kv_begin_read(&kv_idemp) == ERMINEA_KV_OK);
+    KvWireSlice got_v;
+    CHECK(erminea_kv_get(&kv_idemp, (const uint8_t *)"victim", 6u, &got_v) == ERMINEA_KV_OK);
+    CHECK(got_v.len == 1000u && memcmp(got_v.ptr, r1000, 1000u) == 0);
+    CHECK(erminea_kv_end_read(&kv_idemp) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_close(&kv_idemp) == ERMINEA_KV_OK);
+
+    /* 4. Out-of-range page_id in committed WAL must trigger CORRUPT + IoFault */
+    static ErmineaKv kv_badpid;
+    CHECK(erminea_kv_format(&kv_badpid, 2u) == ERMINEA_KV_OK);
+    KvWireWalRecord bad_put;
+    memset(&bad_put, 0, sizeof(bad_put));
+    bad_put.lsn = 1ull;
+    bad_put.tx_id = 1u;
+    bad_put.op.tag = KV_WIRE_WAL_OP_PUT;
+    bad_put.op.as.put.page_id = 5u;
+    bad_put.op.as.put.key.ptr = (const uint8_t *)"k";
+    bad_put.op.as.put.key.len = 1u;
+    bad_put.op.as.put.val.ptr = (const uint8_t *)"v";
+    bad_put.op.as.put.val.len = 1u;
+    CHECK(erminea_kv_append_wal(&kv_badpid, &bad_put, NULL) == ERMINEA_KV_OK);
+    KvWireWalRecord bad_cmt;
+    memset(&bad_cmt, 0, sizeof(bad_cmt));
+    bad_cmt.lsn = 2ull;
+    bad_cmt.tx_id = 1u;
+    bad_cmt.op.tag = KV_WIRE_WAL_OP_COMMIT;
+    bad_cmt.op.as.commit.committed_ops = 1u;
+    CHECK(erminea_kv_append_wal(&kv_badpid, &bad_cmt, NULL) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_mount(&kv_badpid, NULL, NULL) == ERMINEA_KV_CORRUPT);
+    CHECK(kv_tx_lifecycle(&kv_badpid.ctrl, &kv_badpid.env) == KV_TX_LIFECYCLE_IO_FAULT);
+
+    /* 5. Interleaved tx_id and stray COMMIT must fail closed (truncate at last valid commit) */
+    static ErmineaKv kv_interleave;
+    CHECK(erminea_kv_format(&kv_interleave, 2u) == ERMINEA_KV_OK);
+    KvWireWalRecord p1 = bad_put;
+    p1.lsn = 1ull;
+    p1.tx_id = 1u;
+    p1.op.as.put.page_id = 0u;
+    CHECK(erminea_kv_append_wal(&kv_interleave, &p1, NULL) == ERMINEA_KV_OK);
+    KvWireWalRecord c99 = bad_cmt;
+    c99.lsn = 2ull;
+    c99.tx_id = 99u;
+    c99.op.as.commit.committed_ops = 1u;
+    CHECK(erminea_kv_append_wal(&kv_interleave, &c99, NULL) == ERMINEA_KV_OK);
+    uint32_t tr_bad = 0u, rep_bad = 0u;
+    CHECK(erminea_kv_mount(&kv_interleave, &rep_bad, &tr_bad) == ERMINEA_KV_OK);
+    CHECK(rep_bad == 0u && kv_interleave.wal_len == 0u && tr_bad > 0u && kv_interleave.next_tx_id == 1u);
+
+    printf("[KV REGRESS]    OK | zero-fill compact | empty-tx | 3-tx idempotent replay | bad-pid CORRUPT | stray-commit truncated\n");
+}
+
 static void bench_kv(void) {
 #ifdef KV_BENCH_ENABLE
     static ErmineaKv kv;
@@ -255,10 +366,11 @@ static void bench_kv(void) {
     CHECK(erminea_kv_begin_write(&kv) == ERMINEA_KV_OK);
     uint8_t val[32];
     make_val(7u, 32u, val);
+    uint8_t keys[40][16];
+    uint32_t klens[40];
     for (uint32_t i = 0u; i < 40u; ++i) {
-        uint8_t kbuf[16];
-        uint32_t klen = make_key(i, kbuf);
-        CHECK(erminea_kv_put(&kv, kbuf, klen, val, 32u) == ERMINEA_KV_OK);
+        klens[i] = make_key(i, keys[i]);
+        CHECK(erminea_kv_put(&kv, keys[i], klens[i], val, 32u) == ERMINEA_KV_OK);
     }
     CHECK(erminea_kv_commit_write(&kv) == ERMINEA_KV_OK);
 
@@ -283,10 +395,9 @@ static void bench_kv(void) {
         CHECK(erminea_kv_begin_read(&kv) == ERMINEA_KV_OK);
         uint64_t s0 = now_ns();
         for (uint32_t i = 0u; i < N_GET; ++i) {
-            uint8_t kbuf[16];
-            uint32_t klen = make_key(i % 40u, kbuf);
+            uint32_t ki = i % 40u;
             KvWireSlice got;
-            errs += (erminea_kv_get(&kv, kbuf, klen, &got) != ERMINEA_KV_OK);
+            errs += (erminea_kv_get(&kv, keys[ki], klens[ki], &got) != ERMINEA_KV_OK);
             sink += got.len + (got.len ? got.ptr[0] : 0u);
         }
         t_get[t] = now_ns() - s0;
@@ -296,11 +407,10 @@ static void bench_kv(void) {
         uint32_t saved_wal = kv.wal_len;
         uint64_t s1 = now_ns();
         for (uint32_t i = 0u; i < N_PUT; ++i) {
-            uint8_t kbuf[16];
-            uint32_t klen = make_key(i % 40u, kbuf);
+            uint32_t ki = i % 40u;
             val[0] = (uint8_t)(i & 0xFFu);
             if (kv.wal_len > ERMINEA_KV_WAL_CAP - 256u) kv.wal_len = saved_wal;
-            errs += (erminea_kv_put(&kv, kbuf, klen, val, 32u) != ERMINEA_KV_OK);
+            errs += (erminea_kv_put(&kv, keys[ki], klens[ki], val, 32u) != ERMINEA_KV_OK);
             sink += kv.active_tx_ops;
             kv.active_tx_ops = 0u;
         }
@@ -346,6 +456,7 @@ static void bench_kv(void) {
 int main(void) {
     verify_fuzz_and_recovery();
     verify_ctrl_holds_and_preempt();
+    verify_glue_regressions();
     bench_kv();
     return 0;
 }

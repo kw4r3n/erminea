@@ -3960,3 +3960,126 @@ int main() {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn lens_member_collision_and_lazy_slice_range_framing() {
+    let tmp = TempDir::new("erminea_lens_coll_slice_frame");
+
+    // 1. Lens post-escape C member collision must fail check for both seq and alt.
+    let seq_coll = tmp.path().join("seq_coll.lens.ermn");
+    fs::write(
+        &seq_coll,
+        "(lens_module seq_coll (lens Box (seq (delete u8) (delete_ u8))))\n",
+    )
+    .unwrap();
+    let seq_out = Command::new(erminea_bin())
+        .args(["check"])
+        .arg(&seq_coll)
+        .output()
+        .expect("check seq_coll");
+    assert!(
+        !seq_out.status.success(),
+        "expected lens seq collision to fail:\n{}",
+        String::from_utf8_lossy(&seq_out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&seq_out.stdout).contains("collide on C11 member name `delete_`")
+    );
+
+    let alt_coll = tmp.path().join("alt_coll.lens.ermn");
+    fs::write(
+        &alt_coll,
+        "(lens_module alt_coll (lens Cmd (alt (branch Delete u8) (branch Delete_ u16_le))))\n",
+    )
+    .unwrap();
+    let alt_out = Command::new(erminea_bin())
+        .args(["check"])
+        .arg(&alt_coll)
+        .output()
+        .expect("check alt_coll");
+    assert!(
+        !alt_out.status.success(),
+        "expected lens alt collision to fail:\n{}",
+        String::from_utf8_lossy(&alt_out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&alt_out.stdout).contains("collide on C11 identifier `delete_`")
+    );
+
+    // 2. Lazy QF_ABV range framing proves copy_slice & fill_slice for n > 16 and symbolic n.
+    let frame_ok = tmp.path().join("slice_frame_ok.spec.ermn");
+    fs::write(
+        &frame_ok,
+        r#"(host_spec sl_frame
+  (context rt (forbid alloc lock syscall))
+  (single_owner
+    (proc copy64_preserves_and_reads
+      (ctx rt)
+      (params (dst (mut_slice u8 dlen)) (dlen u32) (src (slice u8 slen)) (slen u32))
+      (returns void)
+      (requires { dlen == 128 && slen == 64 })
+      (ensures { read_u8(dst, 100) == 0x55 && read_u8(dst, 17) == read_u8(src, 17) })
+      (write_u8 dst 100 0x55)
+      (copy_slice dst 0 src 0 64))
+
+    (proc copy_sym_preserves_outside
+      (ctx rt)
+      (params (dst (mut_slice u8 dlen)) (dlen u32) (src (slice u8 slen)) (slen u32) (n u32))
+      (returns void)
+      (requires { dlen == 128 && slen == 128 && n <= 64 })
+      (ensures { read_u8(dst, 100) == 0x77 && (n > 20 ==> read_u8(dst, 20) == read_u8(src, 20)) })
+      (write_u8 dst 100 0x77)
+      (copy_slice dst 0 src 0 n))
+
+    (proc fill64_preserves_and_zeroes
+      (ctx rt)
+      (params (dst (mut_slice u8 dlen)) (dlen u32))
+      (returns void)
+      (requires { dlen == 128 })
+      (ensures { read_u8(dst, 100) == 0xaa && read_u8(dst, 32) == 0 })
+      (write_u8 dst 100 0xaa)
+      (fill_slice dst 0 64 0))))
+"#,
+    )
+    .unwrap();
+    let ok_out = Command::new(erminea_bin())
+        .args(["prove-host", "--json"])
+        .arg(&frame_ok)
+        .output()
+        .expect("prove-host slice_frame_ok");
+    assert!(
+        ok_out.status.success(),
+        "expected lazy slice range framing to prove n=64 and symbolic n:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    // 3. Negative soundness check: overwritten byte must NOT keep its old value.
+    let frame_bad = tmp.path().join("slice_frame_bad.spec.ermn");
+    fs::write(
+        &frame_bad,
+        r#"(host_spec sl_frame_bad
+  (context rt (forbid alloc lock syscall))
+  (single_owner
+    (proc overwritten_fails
+      (ctx rt)
+      (params (dst (mut_slice u8 dlen)) (dlen u32))
+      (returns void)
+      (requires { dlen == 128 })
+      (ensures { read_u8(dst, 20) == 0xaa })
+      (write_u8 dst 20 0xaa)
+      (fill_slice dst 0 64 0))))
+"#,
+    )
+    .unwrap();
+    let bad_out = Command::new(erminea_bin())
+        .args(["prove-host", "--json"])
+        .arg(&frame_bad)
+        .output()
+        .expect("prove-host slice_frame_bad");
+    assert!(
+        !bad_out.status.success(),
+        "expected overwritten byte assertion to fail:\n{}",
+        String::from_utf8_lossy(&bad_out.stdout)
+    );
+}

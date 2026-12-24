@@ -197,6 +197,20 @@ pub(super) enum ProbeWriteSite {
     },
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum SliceRangeKind {
+    Fill { val_sym: String },
+    Copy { src_arr: String, src_off: String },
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SliceRangeDef {
+    prev_arr: String,
+    dst_off: String,
+    len_sym: String,
+    kind: SliceRangeKind,
+}
+
 pub(super) struct VcBuilder<'a> {
     pub(super) spec: &'a HostSpecModule,
     pub(super) proc_def: &'a HostProcDef,
@@ -210,6 +224,9 @@ pub(super) struct VcBuilder<'a> {
     pub(super) assume_finite_pure_float_ret: bool,
     pub(super) pure_call_log: Vec<(String, Vec<String>, String)>,
     pub(super) arr_bases: BTreeMap<String, BTreeSet<String>>,
+    pub(super) slice_range_defs: BTreeMap<String, SliceRangeDef>,
+    pub(super) slice_range_deps: BTreeMap<String, Vec<String>>,
+    pub(super) instantiated_slice_reads: BTreeSet<(String, String)>,
     pub(super) trusted_fk_bases: BTreeSet<String>,
     pub(super) trusted_domain_bases: BTreeSet<String>,
     pub(super) trusted_range_bases: BTreeSet<String>,
@@ -446,6 +463,53 @@ impl<'a> VcBuilder<'a> {
         entry_st
     }
 
+    fn propagate_slice_deps(&mut self, old_arr: &str, new_arr: &str) {
+        if let Some(deps) = self.slice_range_deps.get(old_arr).cloned() {
+            self.slice_range_deps.insert(new_arr.to_string(), deps);
+        }
+    }
+
+    fn instantiate_slice_read(&mut self, arr_sym: &str, idx_expr: &str) {
+        let Some(roots) = self.slice_range_deps.get(arr_sym).cloned() else {
+            return;
+        };
+        for ha in roots {
+            if !self
+                .instantiated_slice_reads
+                .insert((ha.clone(), idx_expr.to_string()))
+            {
+                continue;
+            }
+            let def = self.slice_range_defs[&ha].clone();
+            let rel = format!("(bvsub {idx_expr} {})", def.dst_off);
+            let in_rng = format!(
+                "(and (bvuge {idx_expr} {}) (bvult {rel} {}))",
+                def.dst_off, def.len_sym
+            );
+            match def.kind {
+                SliceRangeKind::Fill { val_sym } => {
+                    let _ = writeln!(
+                        self.decls,
+                        "(assert (= (select {ha} {idx_expr}) (ite {in_rng} {val_sym} (select {} {idx_expr}))))",
+                        def.prev_arr
+                    );
+                    self.instantiate_slice_read(&def.prev_arr, idx_expr);
+                }
+                SliceRangeKind::Copy { src_arr, src_off } => {
+                    let src_idx = format!("(bvadd {src_off} {rel})");
+                    let _ = writeln!(
+                        self.decls,
+                        "(assert (= (select {ha} {idx_expr}) (ite {in_rng} (select {src_arr} {src_idx}) (select {} {idx_expr}))))",
+                        def.prev_arr
+                    );
+                    self.instantiate_slice_read(&def.prev_arr, idx_expr);
+                    self.instantiate_slice_read(&src_arr, &src_idx);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn write_bounded_slice(
         &mut self,
         st: &mut SymState,
@@ -453,13 +517,16 @@ impl<'a> VcBuilder<'a> {
         elem_ty: HostScalarTy,
         d_off: &str,
         len_expr: &ProcExpr,
+        len_sym: &str,
+        range_kind: SliceRangeKind,
         def_tag: &str,
         havoc_tag: &str,
         mut rhs_at: impl FnMut(u32) -> String,
     ) {
         if let ProcExpr::IntLit(n, _) = len_expr {
             if *n >= 0 && *n <= 16 {
-                let (mut d_arr, _) = st.slices[dst_param].clone();
+                let (prev_d_arr, _) = st.slices[dst_param].clone();
+                let mut d_arr = prev_d_arr.clone();
                 let sort = format!("(Array (_ BitVec 32) {})", smt_sort(elem_ty));
                 for k in 0..(*n as u32) {
                     let d_idx = if k == 0 {
@@ -467,15 +534,40 @@ impl<'a> VcBuilder<'a> {
                     } else {
                         format!("(bvadd {d_off} #x{k:08x})")
                     };
+                    if let SliceRangeKind::Copy {
+                        ref src_arr,
+                        ref src_off,
+                    } = range_kind
+                    {
+                        let s_idx = if k == 0 {
+                            src_off.clone()
+                        } else {
+                            format!("(bvadd {src_off} #x{k:08x})")
+                        };
+                        self.instantiate_slice_read(src_arr, &s_idx);
+                    }
                     let rhs = rhs_at(k);
                     d_arr =
                         self.bind_def(def_tag, &sort, &format!("(store {d_arr} {d_idx} {rhs})"));
                 }
+                self.propagate_slice_deps(&prev_d_arr, &d_arr);
                 st.slices.insert(dst_param.to_string(), (d_arr, elem_ty));
                 return;
             }
         }
+        let prev_arr = st.slices[dst_param].0.clone();
         let ha = self.declare_sym_array(&format!("{havoc_tag}_{dst_param}"), elem_ty);
+        self.slice_range_defs.insert(
+            ha.clone(),
+            SliceRangeDef {
+                prev_arr,
+                dst_off: d_off.to_string(),
+                len_sym: len_sym.to_string(),
+                kind: range_kind,
+            },
+        );
+        self.slice_range_deps
+            .insert(ha.clone(), vec![ha.clone()]);
         st.slices.insert(dst_param.to_string(), (ha, elem_ty));
     }
 
@@ -665,7 +757,8 @@ impl<'a> VcBuilder<'a> {
                     format!("slice_index_bounds:{slice_param}"),
                     &format!("(not (bvult {idx_s} {len_s}))"),
                 );
-                let (arr_s, _) = &st.slices[slice_param];
+                let arr_s = st.slices[slice_param].0.clone();
+                self.instantiate_slice_read(&arr_s, &idx_s);
                 let sel = self.bind_def(
                     "sl_at",
                     smt_sort(*elem_ty),
@@ -714,6 +807,14 @@ impl<'a> VcBuilder<'a> {
                     &format!("(not {safe_cond})"),
                 );
                 let (arr, _) = st.slices[slice_param].clone();
+                for k in 0..w {
+                    let idx_k = if k == 0 {
+                        pos_s.clone()
+                    } else {
+                        format!("(bvadd {pos_s} #x{k:08x})")
+                    };
+                    self.instantiate_slice_read(&arr, &idx_k);
+                }
                 let byte_at = |k: u32| -> String {
                     if k == 0 {
                         format!("(select {arr} {pos_s})")
@@ -778,6 +879,7 @@ impl<'a> VcBuilder<'a> {
                     } else {
                         format!("(bvadd {off_s} #x{:08x})", k as u32)
                     };
+                    self.instantiate_slice_read(&arr_s, &idx_e);
                     let sel_e = format!("(select {arr_s} {idx_e})");
                     let byte_eq = if *ascii_ci && pb.is_ascii_alphabetic() {
                         format!("(= (bvor {sel_e} #x20) #x{:02x})", pb.to_ascii_lowercase())
@@ -1237,6 +1339,17 @@ impl<'a> VcBuilder<'a> {
             } else {
                 let sort = format!("(Array (_ BitVec 32) {})", smt_sort(*ty));
                 let ms = self.bind_def("phi_sl", &sort, &format!("(ite {cond_s} {ts} {es})"));
+                let mut merged_deps = self.slice_range_deps.get(ts).cloned().unwrap_or_default();
+                if let Some(ed) = self.slice_range_deps.get(es) {
+                    for d in ed {
+                        if !merged_deps.contains(d) {
+                            merged_deps.push(d.clone());
+                        }
+                    }
+                }
+                if !merged_deps.is_empty() {
+                    self.slice_range_deps.insert(ms.clone(), merged_deps);
+                }
                 slices.insert(k.clone(), (ms, *ty));
             }
         }
@@ -1373,10 +1486,11 @@ impl<'a> VcBuilder<'a> {
                     format!("slice_write_bounds:{slice_param}"),
                     &format!("(not (bvult {idx_s} {len_s}))"),
                 );
-                let (old_arr, _) = &st.slices[slice_param];
+                let old_arr = st.slices[slice_param].0.clone();
                 let sort = format!("(Array (_ BitVec 32) {})", smt_sort(*elem_ty));
                 let new_arr =
                     self.bind_def("sl_wr", &sort, &format!("(store {old_arr} {idx_s} {val_s})"));
+                self.propagate_slice_deps(&old_arr, &new_arr);
                 st.slices.insert(slice_param.clone(), (new_arr, *elem_ty));
                 if cur_pc != "false" {
                     self.record_probe_write(ProbeWriteSite::Point {
@@ -1406,7 +1520,8 @@ impl<'a> VcBuilder<'a> {
                     format!("slice_write_bounds:{slice_param}({w}B)"),
                     &format!("(not {safe_cond})"),
                 );
-                let (mut cur_arr, _) = st.slices[slice_param].clone();
+                let (prev_arr, _) = st.slices[slice_param].clone();
+                let mut cur_arr = prev_arr.clone();
                 let sort = "(Array (_ BitVec 32) (_ BitVec 8))";
                 if w == 1 {
                     cur_arr =
@@ -1426,6 +1541,7 @@ impl<'a> VcBuilder<'a> {
                             self.bind_def("bw", sort, &format!("(store {cur_arr} {off_e} {byte_e})"));
                     }
                 }
+                self.propagate_slice_deps(&prev_arr, &cur_arr);
                 st.slices
                     .insert(slice_param.clone(), (cur_arr, HostScalarTy::U8));
                 if cur_pc != "false" {
@@ -1478,12 +1594,18 @@ impl<'a> VcBuilder<'a> {
                 );
 
                 let s_arr = st.slices[src_param].0.clone();
+                let range_kind = SliceRangeKind::Copy {
+                    src_arr: s_arr.clone(),
+                    src_off: s_off.clone(),
+                };
                 self.write_bounded_slice(
                     st,
                     dst_param,
                     *elem_ty,
                     &d_off,
                     copy_len,
+                    &c_len,
+                    range_kind,
                     "cp_el",
                     "copy_sl",
                     |k| {
@@ -1550,12 +1672,17 @@ impl<'a> VcBuilder<'a> {
                     &format!("(not {dst_ok})"),
                 );
 
+                let range_kind = SliceRangeKind::Fill {
+                    val_sym: v_s.clone(),
+                };
                 self.write_bounded_slice(
                     st,
                     dst_param,
                     *elem_ty,
                     &d_off,
                     fill_len,
+                    &f_len,
+                    range_kind,
                     "fl_el",
                     "fill_sl",
                     |_| v_s.clone(),
@@ -2224,6 +2351,9 @@ pub(super) fn init_proc_vc<'a>(
         assume_finite_pure_float_ret: false,
         pure_call_log: Vec::new(),
         arr_bases: BTreeMap::new(),
+        slice_range_defs: BTreeMap::new(),
+        slice_range_deps: BTreeMap::new(),
+        instantiated_slice_reads: BTreeSet::new(),
         trusted_fk_bases: BTreeSet::new(),
         trusted_domain_bases: BTreeSet::new(),
         trusted_range_bases: BTreeSet::new(),
