@@ -350,13 +350,13 @@ impl HostForeignTableDef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcRetTy {
     Void,
-    Scalar(HostScalarTy),
+    Scalar(ProcValTy),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcParamTy {
-    Scalar(HostScalarTy),
-    OutScalar(HostScalarTy),
+    Scalar(ProcValTy),
+    OutScalar(ProcValTy),
     Slice {
         elem: HostScalarTy,
         len_param: String,
@@ -377,6 +377,45 @@ pub struct ProcParamDef {
 pub enum ProcValTy {
     Bool,
     Scalar(HostScalarTy),
+}
+
+impl ProcValTy {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        if s == "bool" {
+            Ok(Self::Bool)
+        } else {
+            Ok(Self::Scalar(HostScalarTy::parse(s)?))
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::Scalar(s) => s.as_str(),
+        }
+    }
+
+    pub fn c_type(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::Scalar(s) => s.c_type(),
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::Scalar(s) if s.is_float())
+    }
+
+    pub fn is_signed_int(self) -> bool {
+        matches!(self, Self::Scalar(s) if s.is_signed_int())
+    }
+
+    pub fn scalar(self) -> Option<HostScalarTy> {
+        match self {
+            Self::Bool => None,
+            Self::Scalar(s) => Some(s),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,7 +505,7 @@ pub enum ProcCallArg {
     Expr(ProcExpr),
     OutTarget {
         name: String,
-        ty: HostScalarTy,
+        ty: ProcValTy,
         is_caller_out: bool,
     },
     SliceVar {
@@ -482,8 +521,8 @@ pub enum ProcExpr {
     BoolLit(bool),
     IntLit(i128, HostScalarTy),
     FloatLit(f64, HostScalarTy),
-    Var(String, HostScalarTy),
-    OutRead(String, HostScalarTy),
+    Var(String, ProcValTy),
+    OutRead(String, ProcValTy),
     ColAt {
         col: String,
         idx: Box<ProcExpr>,
@@ -520,7 +559,7 @@ pub enum ProcExpr {
     PureProcCall {
         callee: String,
         args: Vec<ProcCallArg>,
-        ret_ty: HostScalarTy,
+        ret_ty: ProcValTy,
     },
     Cast {
         src: Box<ProcExpr>,
@@ -544,7 +583,7 @@ pub enum ProcExpr {
         rhs: Box<ProcExpr>,
         ty: HostScalarTy,
     },
-    Cmp(RelOp, Box<ProcExpr>, Box<ProcExpr>, HostScalarTy),
+    Cmp(RelOp, Box<ProcExpr>, Box<ProcExpr>, ProcValTy),
     Logic(ProcLogicOp, Box<ProcExpr>, Box<ProcExpr>),
     Select {
         cond: Box<ProcExpr>,
@@ -552,7 +591,7 @@ pub enum ProcExpr {
         else_e: Box<ProcExpr>,
         ty: ProcValTy,
     },
-    Let(Vec<(String, ProcExpr, HostScalarTy)>, Box<ProcExpr>, ProcValTy),
+    Let(Vec<(String, ProcExpr, ProcValTy)>, Box<ProcExpr>, ProcValTy),
 }
 
 impl ProcExpr {
@@ -560,13 +599,10 @@ impl ProcExpr {
         match self {
             Self::BoolLit(_) | Self::Not(_) | Self::Cmp(..) | Self::Logic(..) | Self::SliceEqLit { .. } => ProcValTy::Bool,
             Self::IntLit(_, t)
-            | Self::Var(_, t)
-            | Self::OutRead(_, t)
             | Self::ColAt { ty: t, .. }
             | Self::SliceAt { elem_ty: t, .. }
             | Self::FkAt { ty: t, .. }
             | Self::ByteRead { ty: t, .. }
-            | Self::PureProcCall { ret_ty: t, .. }
             | Self::Cast { dst_ty: t, .. }
             | Self::Neg(_, t)
             | Self::Abs(_, t)
@@ -575,7 +611,11 @@ impl ProcExpr {
             | Self::Clamp { ty: t, .. }
             | Self::MinMax { ty: t, .. } => ProcValTy::Scalar(*t),
             Self::FloatLit(_, t) => ProcValTy::Scalar(*t),
-            Self::Select { ty, .. } | Self::Let(_, _, ty) => *ty,
+            Self::Var(_, ty)
+            | Self::OutRead(_, ty)
+            | Self::PureProcCall { ret_ty: ty, .. }
+            | Self::Select { ty, .. }
+            | Self::Let(_, _, ty) => *ty,
         }
     }
 
@@ -596,33 +636,33 @@ impl ProcExpr {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallAssignKind {
-    Let { name: String, ty: HostScalarTy },
-    VarDecl { name: String, ty: HostScalarTy },
-    SetVar { name: String, ty: HostScalarTy },
-    SetOut { name: String, ty: HostScalarTy },
-    ReturnScalar(HostScalarTy),
+    Let { name: String, ty: ProcValTy },
+    VarDecl { name: String, ty: ProcValTy },
+    SetVar { name: String, ty: ProcValTy },
+    SetOut { name: String, ty: ProcValTy },
+    ReturnScalar(ProcValTy),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProcStmt {
     Let {
         name: String,
-        ty: HostScalarTy,
+        ty: ProcValTy,
         init: ProcExpr,
     },
     VarDecl {
         name: String,
-        ty: HostScalarTy,
+        ty: ProcValTy,
         init: ProcExpr,
     },
     SetVar {
         name: String,
-        ty: HostScalarTy,
+        ty: ProcValTy,
         val: ProcExpr,
     },
     SetOut {
         name: String,
-        ty: HostScalarTy,
+        ty: ProcValTy,
         val: ProcExpr,
     },
     SetCol {
@@ -848,8 +888,8 @@ struct TypeScope<'a> {
     fk_reads: &'a [(String, String)],
     fk_writes: &'a [(String, String)],
     slices: BTreeMap<String, SliceInfo>,
-    outs: BTreeMap<String, HostScalarTy>,
-    vars: BTreeMap<String, (HostScalarTy, bool)>,
+    outs: BTreeMap<String, ProcValTy>,
+    vars: BTreeMap<String, (ProcValTy, bool)>,
     ret_ty: ProcRetTy,
     loop_depth: usize,
 }
@@ -1011,17 +1051,17 @@ pub fn parse_host_proc(
                         ));
                     }
                     let pty = if let Ok(at) = pl[1].as_atom() {
-                        ProcParamTy::Scalar(HostScalarTy::parse(at)?)
+                        ProcParamTy::Scalar(ProcValTy::parse(at)?)
                     } else {
                         let sl = pl[1].as_list()?;
                         let tag = sl.first().ok_or("empty param type")?.as_atom()?;
                         if tag == "out" {
                             if sl.len() != 2 {
                                 return Err(format!(
-                                    "expected `(out <scalar_ty>)` for `{pname}` in `{name}`"
+                                    "expected `(out <val_ty>)` for `{pname}` in `{name}`"
                                 ));
                             }
-                            ProcParamTy::OutScalar(HostScalarTy::parse(sl[1].as_atom()?)?)
+                            ProcParamTy::OutScalar(ProcValTy::parse(sl[1].as_atom()?)?)
                         } else if (tag == "slice" || tag == "mut_slice") && sl.len() == 3 {
                             let elem = HostScalarTy::parse(sl[1].as_atom()?)?;
                             let len_param = sl[2].as_atom()?.to_string();
@@ -1050,7 +1090,7 @@ pub fn parse_host_proc(
                 ret_ty = Some(if r_atom == "void" {
                     ProcRetTy::Void
                 } else {
-                    ProcRetTy::Scalar(HostScalarTy::parse(r_atom)?)
+                    ProcRetTy::Scalar(ProcValTy::parse(r_atom)?)
                 });
             }
             "requires" => {
@@ -1126,9 +1166,10 @@ pub fn parse_host_proc(
         loop_depth: 0,
     };
     if !table.name.is_empty() {
-        scope
-            .vars
-            .insert("table_cap".to_string(), (HostScalarTy::U32, false));
+        scope.vars.insert(
+            "table_cap".to_string(),
+            (ProcValTy::Scalar(HostScalarTy::U32), false),
+        );
     }
 
     for p in &params {
@@ -1163,7 +1204,7 @@ pub fn parse_host_proc(
     }
     for (sl_nm, info) in &scope.slices {
         match scope.vars.get(&info.len_param) {
-            Some((HostScalarTy::U32, _)) => {}
+            Some((ProcValTy::Scalar(HostScalarTy::U32), _)) => {}
             _ => {
                 return Err(format!(
                     "slice parameter `{sl_nm}` in proc `{name}` requires input length/capacity parameter `{}` of type `u32`",
@@ -1286,8 +1327,8 @@ fn validate_proc_call<'a>(
     for (pdef, rarg) in callee.params.iter().zip(raw_args.iter()) {
         match &pdef.ty {
             ProcParamTy::Scalar(pty) => {
-                let e = parse_proc_expr(rarg, scope, Some(*pty))?;
-                let got = e.expect_scalar()?;
+                let e = parse_proc_expr(rarg, scope, pty.scalar())?;
+                let got = e.val_ty();
                 if got != *pty {
                     return Err(format!(
                         "argument `{}` in call to `{callee_nm}`: expected {:?}, got {:?}",
@@ -1409,7 +1450,7 @@ fn validate_proc_call<'a>(
 
 fn try_parse_mutating_call_rhs(
     rhs: &Sexp,
-    expected_ty: HostScalarTy,
+    expected_ty: ProcValTy,
     assign: CallAssignKind,
     scope: &TypeScope<'_>,
     proc_name: &str,
@@ -1498,7 +1539,7 @@ fn parse_stmt_block(
                 }
                 let vname = l[1].as_atom()?.to_string();
                 check_binding_name(&vname, scope, head, proc_name)?;
-                let vty = HostScalarTy::parse(l[2].as_atom()?)?;
+                let vty = ProcValTy::parse(l[2].as_atom()?)?;
                 let kind = if is_mut {
                     CallAssignKind::VarDecl {
                         name: vname.clone(),
@@ -1517,8 +1558,8 @@ fn parse_stmt_block(
                     out.push(call_st);
                     continue;
                 }
-                let init = parse_proc_expr(&l[3], scope, Some(vty))?;
-                let got = init.expect_scalar()?;
+                let init = parse_proc_expr(&l[3], scope, vty.scalar())?;
+                let got = init.val_ty();
                 if got != vty {
                     return Err(format!(
                         "type mismatch in `({head} {vname} ...)`: expected {:?}, got {:?}",
@@ -1566,8 +1607,8 @@ fn parse_stmt_block(
                     out.push(call_st);
                     continue;
                 }
-                let val = parse_proc_expr(&l[2], scope, Some(vty))?;
-                let got = val.expect_scalar()?;
+                let val = parse_proc_expr(&l[2], scope, vty.scalar())?;
+                let got = val.val_ty();
                 if got != vty {
                     return Err(format!(
                         "type mismatch in `(set_var {vname} ...)`: expected {:?}, got {:?}",
@@ -1605,8 +1646,8 @@ fn parse_stmt_block(
                     out.push(call_st);
                     continue;
                 }
-                let val = parse_proc_expr(&l[2], scope, Some(oty))?;
-                let got = val.expect_scalar()?;
+                let val = parse_proc_expr(&l[2], scope, oty.scalar())?;
+                let got = val.val_ty();
                 if got != oty {
                     return Err(format!(
                         "type mismatch in `(set_out {oname} ...)`: expected {:?}, got {:?}",
@@ -1914,10 +1955,10 @@ fn parse_stmt_block(
                             *match_seq += 1;
                             out.push(ProcStmt::Let {
                                 name: tmp_name.clone(),
-                                ty: scrut_ty,
+                                ty: ProcValTy::Scalar(scrut_ty),
                                 init: scrutinee,
                             });
-                            ProcExpr::Var(tmp_name, scrut_ty)
+                            ProcExpr::Var(tmp_name, ProcValTy::Scalar(scrut_ty))
                         }
                     };
                     Some((scrut_ref, scrut_ty))
@@ -1984,7 +2025,7 @@ fn parse_stmt_block(
                             RelOp::Eq,
                             Box::new(scrut_ref.clone()),
                             Box::new(ProcExpr::IntLit(pat_val, scrut_ty)),
-                            scrut_ty,
+                            ProcValTy::Scalar(scrut_ty),
                         )
                     } else {
                         let c = parse_proc_expr(&clause[0], scope, None)?;
@@ -2026,7 +2067,7 @@ fn parse_stmt_block(
                 loop_scope.loop_depth += 1;
                 loop_scope
                     .vars
-                    .insert(ivar.clone(), (HostScalarTy::U32, false));
+                    .insert(ivar.clone(), (ProcValTy::Scalar(HostScalarTy::U32), false));
 
                 let mut max_iters = None;
                 let mut invariants = Vec::new();
@@ -2113,8 +2154,8 @@ fn parse_stmt_block(
                         out.push(call_st);
                         continue;
                     }
-                    let e = parse_proc_expr(&l[1], scope, Some(rty))?;
-                    let got = e.expect_scalar()?;
+                    let e = parse_proc_expr(&l[1], scope, rty.scalar())?;
+                    let got = e.val_ty();
                     if got != rty {
                         return Err(format!(
                             "return type mismatch in `{proc_name}`: expected {:?}, got {:?}",
@@ -2376,7 +2417,7 @@ fn parse_proc_expr(
                 check_binding_name(&vname, &let_scope, "let", "expr")
                     .map_err(|e| pair[0].err(e))?;
                 let ve = parse_proc_expr(&pair[1], &let_scope, None)?;
-                let vty = ve.expect_scalar().map_err(|e| pair[1].err(e))?;
+                let vty = ve.val_ty();
                 let_scope.vars.insert(vname.clone(), (vty, false));
                 bindings.push((vname, ve, vty));
             }
@@ -2508,7 +2549,29 @@ fn parse_proc_expr(
                 ">" => RelOp::Gt,
                 _ => RelOp::Ge,
             };
-            let (lhs, rhs, ty) = parse_typed_scalar_pair(&args[0], &args[1], scope, None)?;
+            let (lhs, rhs, ty) = if (is_bare_int_lit(&args[0]) && !is_bare_int_lit(&args[1]))
+                || (is_bare_float_lit(&args[0]) && !is_bare_float_lit(&args[1]))
+            {
+                let rhs = parse_proc_expr(&args[1], scope, None)?;
+                let rty = rhs.val_ty();
+                let lhs = parse_proc_expr(&args[0], scope, rty.scalar())?;
+                (lhs, rhs, rty)
+            } else {
+                let lhs = parse_proc_expr(&args[0], scope, None)?;
+                let lty = lhs.val_ty();
+                let rhs = parse_proc_expr(&args[1], scope, lty.scalar())?;
+                (lhs, rhs, lty)
+            };
+            if lhs.val_ty() != rhs.val_ty() {
+                return Err(format!(
+                    "comparison type mismatch between operands: {:?} vs {:?} (use explicit `to_*` cast)",
+                    lhs.val_ty(),
+                    rhs.val_ty()
+                ));
+            }
+            if ty == ProcValTy::Bool && !matches!(rop, RelOp::Eq | RelOp::Ne) {
+                return Err(format!("operator `{head}` is not valid on `bool`"));
+            }
             Ok(ProcExpr::Cmp(rop, Box::new(lhs), Box::new(rhs), ty))
         }
         "and" | "or" | "=>" | "implies" => {

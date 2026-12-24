@@ -134,8 +134,8 @@ pub(super) fn smt_domain_pred(val_s: &str, ty: HostScalarTy, domain: &ColDomain)
 #[derive(Clone)]
 pub(super) struct SymState {
     pub(super) pc: String,
-    pub(super) vars: BTreeMap<String, (String, HostScalarTy)>,
-    outs: BTreeMap<String, (String, HostScalarTy, String)>, // name -> (val_sym, ty, init_bool_sym)
+    pub(super) vars: BTreeMap<String, (String, ProcValTy)>,
+    outs: BTreeMap<String, (String, ProcValTy, String)>, // name -> (val_sym, ty, init_bool_sym)
     cols: BTreeMap<String, (String, HostScalarTy)>,
     fks: BTreeMap<(String, String), (String, HostScalarTy)>,
     slices: BTreeMap<String, (String, HostScalarTy)>,
@@ -207,7 +207,7 @@ pub(super) struct VcBuilder<'a> {
     pub(super) probe_return_paths: Option<Vec<(String, String)>>,
     pub(super) probe_writes: Option<Vec<ProbeWriteSite>>,
     pub(super) inductive_loop_depth: usize,
-    pub(super) congruent_pure_calls: bool,
+    pub(super) assume_finite_pure_float_ret: bool,
     pub(super) pure_call_log: Vec<(String, Vec<String>, String)>,
     pub(super) arr_bases: BTreeMap<String, BTreeSet<String>>,
     pub(super) trusted_fk_bases: BTreeSet<String>,
@@ -242,6 +242,16 @@ impl<'a> VcBuilder<'a> {
         }
         let nm = self.fresh_id(prefix);
         let sort = smt_sort(ty);
+        let _ = writeln!(self.decls, "(declare-const {nm} {sort})");
+        nm
+    }
+
+    pub(super) fn declare_sym_val(&mut self, prefix: &str, ty: ProcValTy) -> String {
+        if ty.is_float() {
+            self.uses_fp = true;
+        }
+        let nm = self.fresh_id(prefix);
+        let sort = smt_val_sort(ty);
         let _ = writeln!(self.decls, "(declare-const {nm} {sort})");
         nm
     }
@@ -298,6 +308,74 @@ impl<'a> VcBuilder<'a> {
             .expect("validated callee must exist in single_owner.procs")
     }
 
+    fn register_pure_call_congruence(
+        &mut self,
+        callee: &str,
+        callee_def: &HostProcDef,
+        entry_st: &SymState,
+        ret_sym: &str,
+    ) {
+        if !callee_def.is_pure_readonly() {
+            return;
+        }
+        let mut arg_syms = Vec::with_capacity(
+            callee_def.params.len() + callee_def.reads.len() + callee_def.fk_reads.len(),
+        );
+        for cp in &callee_def.params {
+            match cp.ty {
+                ProcParamTy::Scalar(_) => {
+                    if let Some((s, _)) = entry_st.vars.get(&cp.name) {
+                        arg_syms.push(s.clone());
+                    }
+                }
+                ProcParamTy::Slice { .. } => {
+                    if let Some((s, _)) = entry_st.slices.get(&cp.name) {
+                        arg_syms.push(s.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for col in &callee_def.reads {
+            if let Some((s, _)) = entry_st.cols.get(col) {
+                arg_syms.push(s.clone());
+            }
+        }
+        for fk in &callee_def.fk_reads {
+            if let Some((s, _)) = entry_st.fks.get(fk) {
+                arg_syms.push(s.clone());
+            }
+        }
+        for (prev_callee, prev_args, prev_ret) in &self.pure_call_log {
+            if prev_callee == callee && prev_args.len() == arg_syms.len() {
+                let eq_args = if arg_syms.is_empty() {
+                    "true".to_string()
+                } else {
+                    let parts: Vec<String> = arg_syms
+                        .iter()
+                        .zip(prev_args.iter())
+                        .map(|(a, b)| format!("(= {a} {b})"))
+                        .collect();
+                    if parts.len() == 1 {
+                        parts[0].clone()
+                    } else {
+                        format!("(and {})", parts.join(" "))
+                    }
+                };
+                if eq_args == "true" {
+                    let _ = writeln!(self.decls, "(assert (= {ret_sym} {prev_ret}))");
+                } else {
+                    let _ = writeln!(
+                        self.decls,
+                        "(assert (=> {eq_args} (= {ret_sym} {prev_ret})))"
+                    );
+                }
+            }
+        }
+        self.pure_call_log
+            .push((callee.to_string(), arg_syms, ret_sym.to_string()));
+    }
+
     fn build_call_entry_state(
         &mut self,
         callee: &str,
@@ -316,7 +394,7 @@ impl<'a> VcBuilder<'a> {
         };
         entry_st.vars.insert(
             "table_cap".to_string(),
-            ("sym_table_cap".to_string(), HostScalarTy::U32),
+            ("sym_table_cap".to_string(), ProcValTy::Scalar(HostScalarTy::U32)),
         );
         for (cp, arg) in callee_def.params.iter().zip(args.iter()) {
             match (&cp.ty, arg) {
@@ -414,13 +492,13 @@ impl<'a> VcBuilder<'a> {
     ) {
         for mv in mut_vars {
             if let Some(ty) = st.vars.get(mv).map(|(_, t)| *t) {
-                let hv = self.declare_sym_scalar(&format!("{tag}_v_{mv}"), ty);
+                let hv = self.declare_sym_val(&format!("{tag}_v_{mv}"), ty);
                 st.vars.insert(mv.clone(), (hv, ty));
             }
         }
         for mo in mut_outs {
             if let Some((_, ty, pre_init)) = st.outs.get(mo).cloned() {
-                let hv = self.declare_sym_scalar(&format!("{tag}_out_{mo}"), ty);
+                let hv = self.declare_sym_val(&format!("{tag}_out_{mo}"), ty);
                 st.outs.insert(mo.clone(), (hv, ty, pre_init));
             }
         }
@@ -727,13 +805,13 @@ impl<'a> VcBuilder<'a> {
                     );
                     req_guard = req_ok;
                 }
-                let ret_sym = self.declare_sym_scalar(&format!("pure_ret_{callee}"), *ret_ty);
+                let ret_sym = self.declare_sym_val(&format!("pure_ret_{callee}"), *ret_ty);
                 let assume_guard = if active_pc != "false" {
                     smt_and(active_pc, &req_guard)
                 } else {
                     "false".to_string()
                 };
-                if ret_ty.is_float() && self.congruent_pure_calls {
+                if ret_ty.is_float() && self.assume_finite_pure_float_ret {
                     let fin = format!("(and (not (fp.isNaN {ret_sym})) (not (fp.isInfinite {ret_sym})))");
                     let _ = writeln!(self.decls, "(assert {fin})");
                 }
@@ -746,52 +824,7 @@ impl<'a> VcBuilder<'a> {
                         let _ = writeln!(self.decls, "(assert (=> {assume_guard} {ens_s}))");
                     }
                 }
-                if self.congruent_pure_calls {
-                    let mut arg_syms = Vec::with_capacity(callee_def.params.len());
-                    for cp in &callee_def.params {
-                        match cp.ty {
-                            ProcParamTy::Scalar(_) => {
-                                if let Some((s, _)) = entry_st.vars.get(&cp.name) {
-                                    arg_syms.push(s.clone());
-                                }
-                            }
-                            ProcParamTy::Slice { .. } => {
-                                if let Some((s, _)) = entry_st.slices.get(&cp.name) {
-                                    arg_syms.push(s.clone());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    for (prev_callee, prev_args, prev_ret) in &self.pure_call_log {
-                        if prev_callee == callee && prev_args.len() == arg_syms.len() {
-                            let eq_args = if arg_syms.is_empty() {
-                                "true".to_string()
-                            } else {
-                                let parts: Vec<String> = arg_syms
-                                    .iter()
-                                    .zip(prev_args.iter())
-                                    .map(|(a, b)| format!("(= {a} {b})"))
-                                    .collect();
-                                if parts.len() == 1 {
-                                    parts[0].clone()
-                                } else {
-                                    format!("(and {})", parts.join(" "))
-                                }
-                            };
-                            if eq_args == "true" {
-                                let _ = writeln!(self.decls, "(assert (= {ret_sym} {prev_ret}))");
-                            } else {
-                                let _ = writeln!(
-                                    self.decls,
-                                    "(assert (=> {eq_args} (= {ret_sym} {prev_ret})))"
-                                );
-                            }
-                        }
-                    }
-                    self.pure_call_log
-                        .push((callee.clone(), arg_syms, ret_sym.clone()));
-                }
+                self.register_pure_call_congruence(callee, callee_def, &entry_st, &ret_sym);
                 ret_sym
             }
             ProcExpr::Cast {
@@ -1063,33 +1096,36 @@ impl<'a> VcBuilder<'a> {
                 }
                 let l = self.eval_expr(lhs, st, active_pc);
                 let r = self.eval_expr(rhs, st, active_pc);
-                let c_e = if ty.is_float() {
-                    match rop {
+                let c_e = match ty {
+                    ProcValTy::Bool => match rop {
+                        erminea_spec::RelOp::Eq => format!("(= {l} {r})"),
+                        erminea_spec::RelOp::Ne => format!("(not (= {l} {r}))"),
+                        _ => unreachable!("relational ordering on Bool rejected by parser"),
+                    },
+                    ProcValTy::Scalar(sty) if sty.is_float() => match rop {
                         erminea_spec::RelOp::Eq => format!("(fp.eq {l} {r})"),
                         erminea_spec::RelOp::Ne => format!("(not (fp.eq {l} {r}))"),
                         erminea_spec::RelOp::Lt => format!("(fp.lt {l} {r})"),
                         erminea_spec::RelOp::Le => format!("(fp.leq {l} {r})"),
                         erminea_spec::RelOp::Gt => format!("(fp.gt {l} {r})"),
                         erminea_spec::RelOp::Ge => format!("(fp.geq {l} {r})"),
-                    }
-                } else if ty.is_signed_int() {
-                    match rop {
+                    },
+                    ProcValTy::Scalar(sty) if sty.is_signed_int() => match rop {
                         erminea_spec::RelOp::Eq => format!("(= {l} {r})"),
                         erminea_spec::RelOp::Ne => format!("(not (= {l} {r}))"),
                         erminea_spec::RelOp::Lt => format!("(bvslt {l} {r})"),
                         erminea_spec::RelOp::Le => format!("(bvsle {l} {r})"),
                         erminea_spec::RelOp::Gt => format!("(bvsgt {l} {r})"),
                         erminea_spec::RelOp::Ge => format!("(bvsge {l} {r})"),
-                    }
-                } else {
-                    match rop {
+                    },
+                    ProcValTy::Scalar(_) => match rop {
                         erminea_spec::RelOp::Eq => format!("(= {l} {r})"),
                         erminea_spec::RelOp::Ne => format!("(not (= {l} {r}))"),
                         erminea_spec::RelOp::Lt => format!("(bvult {l} {r})"),
                         erminea_spec::RelOp::Le => format!("(bvule {l} {r})"),
                         erminea_spec::RelOp::Gt => format!("(bvugt {l} {r})"),
                         erminea_spec::RelOp::Ge => format!("(bvuge {l} {r})"),
-                    }
+                    },
                 };
                 self.bind_def("cmp", "Bool", &c_e)
             }
@@ -1146,7 +1182,7 @@ impl<'a> VcBuilder<'a> {
                     vars.insert(k.clone(), (tv.clone(), *ty));
                 } else {
                     let mv =
-                        self.bind_def("phi_v", smt_sort(*ty), &format!("(ite {cond_s} {tv} {ev})"));
+                        self.bind_def("phi_v", smt_val_sort(*ty), &format!("(ite {cond_s} {tv} {ev})"));
                     vars.insert(k.clone(), (mv, *ty));
                 }
             }
@@ -1157,7 +1193,7 @@ impl<'a> VcBuilder<'a> {
             let mv = if tv == ev {
                 tv.clone()
             } else {
-                self.bind_def("phi_out", smt_sort(*ty), &format!("(ite {cond_s} {tv} {ev})"))
+                self.bind_def("phi_out", smt_val_sort(*ty), &format!("(ite {cond_s} {tv} {ev})"))
             };
             let mi = if ti == ei {
                 ti.clone()
@@ -1645,7 +1681,7 @@ impl<'a> VcBuilder<'a> {
                             },
                         ) => {
                             let out_sym = self
-                                .declare_sym_scalar(&format!("call_out_{}_{}", callee, cp.name), *pty);
+                                .declare_sym_val(&format!("call_out_{}_{}", callee, cp.name), *pty);
                             post_st.outs.insert(
                                 cp.name.clone(),
                                 (out_sym.clone(), *pty, "true".to_string()),
@@ -1666,7 +1702,8 @@ impl<'a> VcBuilder<'a> {
                 match callee_def.ret_ty {
                     ProcRetTy::Scalar(rty) => {
                         let ret_sym =
-                            self.declare_sym_scalar(&format!("call_ret_{callee}"), rty);
+                            self.declare_sym_val(&format!("call_ret_{callee}"), rty);
+                        self.register_pure_call_congruence(callee, callee_def, &post_st, &ret_sym);
                         if let Some(ens) = &callee_def.ensures {
                             post_st
                                 .vars
@@ -1791,7 +1828,8 @@ impl<'a> VcBuilder<'a> {
                         );
                         let mut t_st = st.clone();
                         t_st.pc = self.bind_def("pc_lp", "Bool", &smt_and(&step_pc, &in_loop));
-                        t_st.vars.insert(ivar.clone(), (cur_i, HostScalarTy::U32));
+                        t_st.vars
+                            .insert(ivar.clone(), (cur_i, ProcValTy::Scalar(HostScalarTy::U32)));
                         self.loop_stack.push(LoopFrame {
                             keep_vars: outer_keep.clone(),
                             breaks: Vec::new(),
@@ -1827,9 +1865,10 @@ impl<'a> VcBuilder<'a> {
                 // 1. Base case
                 {
                     let mut init_st = st.clone();
-                    init_st
-                        .vars
-                        .insert(ivar.clone(), (s_s.clone(), HostScalarTy::U32));
+                    init_st.vars.insert(
+                        ivar.clone(),
+                        (s_s.clone(), ProcValTy::Scalar(HostScalarTy::U32)),
+                    );
                     for (ii, inv) in invariants.iter().enumerate() {
                         let ok = self.eval_expr(inv, &init_st, &cur_pc);
                         self.record_violation(
@@ -1863,9 +1902,10 @@ impl<'a> VcBuilder<'a> {
 
                     let ivar_sym =
                         self.declare_sym_scalar(&format!("ind_{ivar}"), HostScalarTy::U32);
-                    step_st
-                        .vars
-                        .insert(ivar.clone(), (ivar_sym.clone(), HostScalarTy::U32));
+                    step_st.vars.insert(
+                        ivar.clone(),
+                        (ivar_sym.clone(), ProcValTy::Scalar(HostScalarTy::U32)),
+                    );
                     let ind_keep: BTreeSet<String> = step_st.vars.keys().cloned().collect();
                     let in_rng = self.bind_def(
                         "ind_rng",
@@ -1901,9 +1941,10 @@ impl<'a> VcBuilder<'a> {
                             "(_ BitVec 32)",
                             &format!("(bvadd {ivar_sym} #x00000001)"),
                         );
-                        step_st
-                            .vars
-                            .insert(ivar.clone(), (next_i, HostScalarTy::U32));
+                        step_st.vars.insert(
+                            ivar.clone(),
+                            (next_i, ProcValTy::Scalar(HostScalarTy::U32)),
+                        );
                         let cont_pc = step_st.pc.clone();
                         for (ii, inv) in invariants.iter().enumerate() {
                             let ok = self.eval_expr(inv, &step_st, &cont_pc);
@@ -1986,12 +2027,16 @@ impl<'a> VcBuilder<'a> {
                         "Bool",
                         &format!("(and (bvuge {exit_ivar} {s_s}) (bvule {exit_ivar} {eff_end}))"),
                     );
-                    st.vars
-                        .insert(ivar.clone(), (exit_ivar, HostScalarTy::U32));
+                    st.vars.insert(
+                        ivar.clone(),
+                        (exit_ivar, ProcValTy::Scalar(HostScalarTy::U32)),
+                    );
                     exit_rng
                 } else {
-                    st.vars
-                        .insert(ivar.clone(), (eff_end, HostScalarTy::U32));
+                    st.vars.insert(
+                        ivar.clone(),
+                        (eff_end, ProcValTy::Scalar(HostScalarTy::U32)),
+                    );
                     "true".to_string()
                 };
                 for inv in invariants {
@@ -2176,7 +2221,7 @@ pub(super) fn init_proc_vc<'a>(
         probe_return_paths: None,
         probe_writes: None,
         inductive_loop_depth: 0,
-        congruent_pure_calls: false,
+        assume_finite_pure_float_ret: false,
         pure_call_log: Vec::new(),
         arr_bases: BTreeMap::new(),
         trusted_fk_bases: BTreeSet::new(),
@@ -2211,7 +2256,7 @@ pub(super) fn init_proc_vc<'a>(
     };
     st.vars.insert(
         "table_cap".to_string(),
-        ("sym_table_cap".to_string(), HostScalarTy::U32),
+        ("sym_table_cap".to_string(), ProcValTy::Scalar(HostScalarTy::U32)),
     );
 
     let mut model_vars = vec!["sym_table_cap".to_string()];
@@ -2223,7 +2268,7 @@ pub(super) fn init_proc_vc<'a>(
                     vc.uses_fp = true;
                 }
                 let sym = format!("param_{}", p.name);
-                let _ = writeln!(vc.decls, "(declare-const {sym} {})", smt_sort(*ty));
+                let _ = writeln!(vc.decls, "(declare-const {sym} {})", smt_val_sort(*ty));
                 if ty.is_float() {
                     let _ = writeln!(
                         vc.decls,
@@ -2234,7 +2279,7 @@ pub(super) fn init_proc_vc<'a>(
                 st.vars.insert(p.name.clone(), (sym, *ty));
             }
             ProcParamTy::OutScalar(ty) => {
-                let uninit = vc.declare_sym_scalar(&format!("uninit_out_{}", p.name), *ty);
+                let uninit = vc.declare_sym_val(&format!("uninit_out_{}", p.name), *ty);
                 st.outs
                     .insert(p.name.clone(), (uninit, *ty, "false".to_string()));
             }

@@ -14,7 +14,7 @@ use erminea_ir::host_proc_c::proc_touched_foreign_tables;
 use erminea_ir::host_proto_c::emit_host_protocol_c11_header;
 use crate::prove_host_protocol_smt;
 use erminea_spec::ast::ColDomain;
-use erminea_spec::host_proc::{ProcParamTy, ProcRetTy};
+use erminea_spec::host_proc::{ProcParamTy, ProcRetTy, ProcValTy};
 use erminea_spec::host_proto::{
     load_host_spec_from_path, synthesize_candidate_host_schedules,
     synthesize_proc_loop_schedule_variants, validate_host_spec_and_schedule, HostFieldDef,
@@ -781,11 +781,25 @@ fn c_cast_from_u32(s: HostScalarTy, expr: &str) -> String {
     }
 }
 
+fn c_val_from_u32(v: ProcValTy, expr: &str) -> String {
+    match v {
+        ProcValTy::Bool => format!("((({expr}) & 1u) != 0u)"),
+        ProcValTy::Scalar(s) => c_cast_from_u32(s, expr),
+    }
+}
+
 fn c_cast_to_u64(s: HostScalarTy, expr: &str) -> String {
     match s {
         HostScalarTy::F32 => format!("erminea_f32_bits_u64({expr})"),
         HostScalarTy::F64 => format!("erminea_f64_bits_u64({expr})"),
         _ => format!("(uint64_t)({expr})"),
+    }
+}
+
+fn c_val_to_u64(v: ProcValTy, expr: &str) -> String {
+    match v {
+        ProcValTy::Bool => format!("((uint64_t)(({expr}) ? 1u : 0u))"),
+        ProcValTy::Scalar(s) => c_cast_to_u64(s, expr),
     }
 }
 
@@ -1062,7 +1076,7 @@ fn generate_single_owner_synthetic_c(
             call_args.push(format!("&g_fk_{}", ft.name));
             req_args.push(format!("&g_fk_{}", ft.name));
         }
-        let mut out_vars: Vec<(String, HostScalarTy)> = Vec::new();
+        let mut out_vars: Vec<(String, ProcValTy)> = Vec::new();
         let mut slice_vars: Vec<(String, HostScalarTy)> = Vec::new();
         for (ai, p) in pr.params.iter().enumerate() {
             match &p.ty {
@@ -1070,7 +1084,7 @@ fn generate_single_owner_synthetic_c(
                     let arg_expr = if len_param_names.contains(p.name.as_str()) {
                         "64u".to_string()
                     } else {
-                        c_cast_from_u32(*s, &format!("it + {}u", ai + 1))
+                        c_val_from_u32(*s, &format!("it + {}u", ai + 1))
                     };
                     call_args.push(arg_expr.clone());
                     req_args.push(arg_expr);
@@ -1081,7 +1095,7 @@ fn generate_single_owner_synthetic_c(
                         c,
                         "            {} {ov} = {};",
                         s.c_type(),
-                        c_cast_from_u32(*s, "0u")
+                        c_val_from_u32(*s, "0u")
                     );
                     call_args.push(format!("&{ov}"));
                     out_vars.push((ov, *s));
@@ -1111,14 +1125,14 @@ fn generate_single_owner_synthetic_c(
         let _ = writeln!(c, "            if ({req_call}) {{");
         match pr.ret_ty {
             ProcRetTy::Scalar(rty) => {
-                let _ = writeln!(c, "                acc += {};", c_cast_to_u64(rty, &call));
+                let _ = writeln!(c, "                acc += {};", c_val_to_u64(rty, &call));
             }
             ProcRetTy::Void => {
                 let _ = writeln!(c, "                {call};");
             }
         }
         for (ov, s) in out_vars {
-            let _ = writeln!(c, "                acc += {};", c_cast_to_u64(s, &ov));
+            let _ = writeln!(c, "                acc += {};", c_val_to_u64(s, &ov));
         }
         for (sv, elem) in slice_vars {
             let _ = writeln!(c, "                acc += {};", c_cast_to_u64(elem, &format!("{sv}[0]")));

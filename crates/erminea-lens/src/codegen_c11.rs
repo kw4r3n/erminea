@@ -95,6 +95,128 @@ fn to_upper_snake(s: &str) -> String {
     to_snake(s).to_ascii_uppercase()
 }
 
+fn is_c_or_cxx_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        // C11 keywords
+        "auto"
+            | "break"
+            | "case"
+            | "char"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extern"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "register"
+            | "restrict"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "struct"
+            | "switch"
+            | "typedef"
+            | "union"
+            | "unsigned"
+            | "void"
+            | "volatile"
+            | "while"
+            | "_Alignas"
+            | "_Alignof"
+            | "_Atomic"
+            | "_Bool"
+            | "_Complex"
+            | "_Generic"
+            | "_Imaginary"
+            | "_Noreturn"
+            | "_Static_assert"
+            | "_Thread_local"
+            // C23 keywords
+            | "alignas"
+            | "alignof"
+            | "bool"
+            | "constexpr"
+            | "false"
+            | "nullptr"
+            | "static_assert"
+            | "thread_local"
+            | "true"
+            | "typeof"
+            | "typeof_unqual"
+            // C++17/20 keywords & alternative tokens
+            | "and"
+            | "and_eq"
+            | "asm"
+            | "bitand"
+            | "bitor"
+            | "catch"
+            | "class"
+            | "co_await"
+            | "co_return"
+            | "co_yield"
+            | "compl"
+            | "concept"
+            | "const_cast"
+            | "consteval"
+            | "constinit"
+            | "decltype"
+            | "delete"
+            | "dynamic_cast"
+            | "explicit"
+            | "export"
+            | "friend"
+            | "mutable"
+            | "namespace"
+            | "new"
+            | "noexcept"
+            | "not"
+            | "not_eq"
+            | "operator"
+            | "or"
+            | "or_eq"
+            | "private"
+            | "protected"
+            | "public"
+            | "reinterpret_cast"
+            | "requires"
+            | "static_cast"
+            | "template"
+            | "this"
+            | "throw"
+            | "try"
+            | "typeid"
+            | "typename"
+            | "using"
+            | "virtual"
+            | "wchar_t"
+            | "xor"
+            | "xor_eq"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+    )
+}
+
+fn c_member_ident(raw: &str) -> String {
+    if is_c_or_cxx_keyword(raw) {
+        format!("{raw}_")
+    } else {
+        raw.to_string()
+    }
+}
+
 fn uint_lit_c(val: u64, repr: UIntRepr) -> String {
     match repr {
         UIntRepr::U8 => format!("((uint8_t){val}u)"),
@@ -768,10 +890,11 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     let (ft, f_arr, f_unit) =
                         self.declare_type(&f.lens, &format!("{hint}{}", to_pascal(&f.name)), false);
                     if !f_unit {
+                        let fm = c_member_ident(&f.name);
                         if let Some(n) = f_arr {
-                            members.push(format!("    {ft} {}[{n}];", f.name));
+                            members.push(format!("    {ft} {fm}[{n}];"));
                         } else {
-                            members.push(format!("    {ft} {};", f.name));
+                            members.push(format!("    {ft} {fm};"));
                         }
                     }
                 }
@@ -813,7 +936,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     let bu = to_upper_snake(&b.name);
                     meta_branches.push((format!("{upper_ty}_{bu}"), bt.clone(), b_arr, b_unit));
                     if !b_unit {
-                        let mname = to_snake(&b.name);
+                        let mname = c_member_ident(&to_snake(&b.name));
                         if let Some(n) = b_arr {
                             u_members.push(format!("        {bt} {mname}[{n}];"));
                         } else {
@@ -1073,7 +1196,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     if fm.is_unit {
                         self.emit_parse_body(out, indent, &f.lens, &fh, "_unused", cur, end, f_pre);
                     } else {
-                        let fd = format!("({dst}).{}", f.name);
+                        let fd = format!("({dst}).{}", c_member_ident(&f.name));
                         self.emit_parse_body(out, indent, &f.lens, &fh, &fd, cur, end, f_pre);
                     }
                 }
@@ -1196,7 +1319,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                         let b_dst = if b_unit {
                             "_unused".to_string()
                         } else {
-                            format!("({dst}).as.{}", to_snake(&b.name))
+                            format!("({dst}).as.{}", c_member_ident(&to_snake(&b.name)))
                         };
                         let _ = writeln!(out, "{indent}case 0x{key:x}u: {{");
                         let inner_ind = format!("{indent}    ");
@@ -1225,7 +1348,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                             try_arg = if b_unit {
                                 "NULL".to_string()
                             } else {
-                                format!("&({dst}).as.{}", to_snake(&b.name))
+                                format!("&({dst}).as.{}", c_member_ident(&to_snake(&b.name)))
                             }
                         );
                         let _ = writeln!(out, "{indent}    if ({bst} == {ok_st}) {{");
@@ -1797,7 +1920,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     if fm.is_unit {
                         self.emit_measure_body(out, indent, &f.lens, "_unused", cur);
                     } else {
-                        let fs = format!("({src}).{}", f.name);
+                        let fs = format!("({src}).{}", c_member_ident(&f.name));
                         self.emit_measure_body(out, indent, &f.lens, &fs, cur);
                     }
                 }
@@ -1890,7 +2013,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     let bs = if bm.is_unit {
                         "_unused".to_string()
                     } else {
-                        format!("({src}).as.{}", to_snake(&b.name))
+                        format!("({src}).as.{}", c_member_ident(&to_snake(&b.name)))
                     };
                     self.emit_measure_body(out, &inner_ind, &b.lens, &bs, cur);
                     let _ = writeln!(out, "{indent}    break;\n{indent}}}");
@@ -1980,7 +2103,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     if fm.is_unit {
                         self.emit_write_body(out, indent, &f.lens, "_unused", cur, mark_offsets);
                     } else {
-                        let fs = format!("({src}).{}", f.name);
+                        let fs = format!("({src}).{}", c_member_ident(&f.name));
                         self.emit_write_body(out, indent, &f.lens, &fs, cur, mark_offsets);
                     }
                 }
@@ -2074,7 +2197,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     let bs = if bm.is_unit {
                         "_unused".to_string()
                     } else {
-                        format!("({src}).as.{}", to_snake(&b.name))
+                        format!("({src}).as.{}", c_member_ident(&to_snake(&b.name)))
                     };
                     self.emit_write_body(out, &inner_ind, &b.lens, &bs, cur, mark_offsets);
                     let _ = writeln!(out, "{indent}    break;\n{indent}}}");
@@ -2131,8 +2254,9 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 for f in fields {
                     let fm = self.ctx.expr_metrics(&f.lens).unwrap();
                     if !fm.is_unit {
-                        let fa = format!("({a}).{}", f.name);
-                        let fb = format!("({b}).{}", f.name);
+                        let fnm = c_member_ident(&f.name);
+                        let fa = format!("({a}).{fnm}");
+                        let fb = format!("({b}).{fnm}");
                         self.emit_eq_body(out, indent, &f.lens, &fa, &fb);
                     }
                 }
@@ -2188,7 +2312,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     let _ = writeln!(out, "{indent}case {i}: {{");
                     if !bm.is_unit {
                         let inner_ind = format!("{indent}    ");
-                        let m = to_snake(&br.name);
+                        let m = c_member_ident(&to_snake(&br.name));
                         let ba = format!("({a}).as.{m}");
                         let bb = format!("({b}).as.{m}");
                         self.emit_eq_body(out, &inner_ind, &br.lens, &ba, &bb);

@@ -6,8 +6,8 @@
 
 use crate::host_c_common::{emit_c11_domains, find_group_for_field, strip_outer_parens};
 use erminea_spec::host_proc::{
-    ByteCodecOp, CallAssignKind, HostConstVal, HostForeignTableDef, HostProcDef, ProcBinOp, ProcCallArg,
-    ProcExpr, ProcLogicOp, ProcParamTy, ProcRetTy, ProcStmt,
+    ByteCodecOp, CallAssignKind, HostConstVal, HostForeignTableDef, HostProcDef, ProcBinOp,
+    ProcCallArg, ProcExpr, ProcLogicOp, ProcParamTy, ProcRetTy, ProcStmt, ProcValTy,
 };
 use erminea_spec::host_proto::{
     HostFieldTy, HostLayoutMode, HostProcSchedule, HostScalarTy, HostScheduleDef,
@@ -42,6 +42,13 @@ fn proc_col_lval(mode: &HostLayoutMode, col: &str, idx_c: &str) -> String {
                 format!("_grp_{}[{idx_c}]._f_{col}", g.name)
             }
         }
+    }
+}
+
+fn c_val_zero(ty: ProcValTy) -> String {
+    match ty {
+        ProcValTy::Bool => "false".to_string(),
+        ProcValTy::Scalar(s) => format!("({})0", s.c_type()),
     }
 }
 
@@ -1284,13 +1291,13 @@ pub fn emit_host_procs_c11(
             let _ = writeln!(out, "    if (_fk_tbl_{} == NULL) return false;", ft.name);
         }
         for p in &pr.params {
-            if matches!(p.ty, ProcParamTy::Scalar(HostScalarTy::F32)) {
+            if matches!(p.ty, ProcParamTy::Scalar(ProcValTy::Scalar(HostScalarTy::F32))) {
                 let pnm = &p.name;
                 let _ = writeln!(
                     out,
                     "    if (!((_v_{pnm} - _v_{pnm}) == 0.0f)) return false;"
                 );
-            } else if matches!(p.ty, ProcParamTy::Scalar(HostScalarTy::F64)) {
+            } else if matches!(p.ty, ProcParamTy::Scalar(ProcValTy::Scalar(HostScalarTy::F64))) {
                 let pnm = &p.name;
                 let _ = writeln!(
                     out,
@@ -1450,10 +1457,11 @@ pub fn emit_host_procs_c11(
             match &p.ty {
                 ProcParamTy::OutScalar(s) => {
                     let cty = s.c_type();
+                    let zero = c_val_zero(*s);
                     let pnm = &p.name;
                     let _ = writeln!(
                         out,
-                        "    assert(_out_{pnm} != NULL);\n    {cty} _v_{pnm} = ({cty})0;\n    (void)_v_{pnm};"
+                        "    assert(_out_{pnm} != NULL);\n    {cty} _v_{pnm} = {zero};\n    (void)_v_{pnm};"
                     );
                 }
                 _ => {
@@ -1585,7 +1593,7 @@ pub fn emit_host_procs_c11(
                     )
                 );
                 if !ends_with_ret {
-                    let _ = writeln!(out, "    return ({})0;", rty.c_type());
+                    let _ = writeln!(out, "    return {};", c_val_zero(rty));
                 }
             }
         }

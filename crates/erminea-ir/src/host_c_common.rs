@@ -98,3 +98,29 @@ pub(crate) fn emit_c11_domains(
     }
     let _ = writeln!(out, "#endif /* ERMINEA_{guard_kind}_{prefix_up}_DEFINED */\n");
 }
+
+pub(crate) fn emit_cxx_compat_open(out: &mut String, need_restrict: bool) {
+    out.push_str("#ifdef __cplusplus\n");
+    if need_restrict {
+        out.push_str("#ifndef restrict\n");
+        out.push_str("#if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)\n");
+        out.push_str("#define restrict __restrict\n");
+        out.push_str("#else\n");
+        out.push_str("#define restrict\n");
+        out.push_str("#endif\n");
+        out.push_str("#define ERMINEA_PRIV_UNDEF_RESTRICT 1\n");
+        out.push_str("#endif\n");
+    }
+    out.push_str("extern \"C\" {\n#endif\n\n");
+}
+
+pub(crate) fn emit_cxx_compat_close(out: &mut String, need_restrict: bool) {
+    out.push_str("#ifdef __cplusplus\n}\n");
+    if need_restrict {
+        out.push_str("#ifdef ERMINEA_PRIV_UNDEF_RESTRICT\n");
+        out.push_str("#undef restrict\n");
+        out.push_str("#undef ERMINEA_PRIV_UNDEF_RESTRICT\n");
+        out.push_str("#endif\n");
+    }
+    out.push_str("#endif\n");
+}

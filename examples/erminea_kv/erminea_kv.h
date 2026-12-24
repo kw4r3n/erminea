@@ -232,7 +232,7 @@ static inline ErmineaKvStatus erminea_kv_mount(ErmineaKv *kv, uint32_t *out_repl
     kv->next_tx_id = 1u;
 
     for (uint32_t p = 0u; p < kv->page_count; ++p) {
-        if (kv_page_proc_page_validate(erminea_kv_page_cptr(kv, p), KV_PAGE_PAGE_BYTES) != 1u) {
+        if (!kv_page_proc_page_validate(erminea_kv_page_cptr(kv, p), KV_PAGE_PAGE_BYTES)) {
             kv->env.io_fault = true;
             kv_tx_reconcile(&kv->ctrl, &kv->env);
             return ERMINEA_KV_CORRUPT;
@@ -277,7 +277,7 @@ static inline ErmineaKvStatus erminea_kv_mount(ErmineaKv *kv, uint32_t *out_repl
             continue;
         }
 
-        if (rec.op.tag == KV_WIRE_WAL_OP_PUT || rec.op.tag == KV_WIRE_WAL_OP_DEL) {
+        if (rec.op.tag == KV_WIRE_WAL_OP_PUT || rec.op.tag == KV_WIRE_WAL_OP_DELETE) {
             if (pending_cnt == 0u) {
                 pending_tx = rec.tx_id;
             } else if (rec.tx_id != pending_tx) {
@@ -316,14 +316,14 @@ static inline ErmineaKvStatus erminea_kv_mount(ErmineaKv *kv, uint32_t *out_repl
                                 return ERMINEA_KV_CORRUPT;
                             }
                         }
-                    } else if (pr->op.tag == KV_WIRE_WAL_OP_DEL) {
-                        uint32_t pid = pr->op.as.del.page_id;
+                    } else if (pr->op.tag == KV_WIRE_WAL_OP_DELETE) {
+                        uint32_t pid = pr->op.as.delete_.page_id;
                         if (pid < kv->page_count) {
                             (void)kv_page_proc_page_delete(
                                 erminea_kv_page_ptr(kv, pid),
                                 KV_PAGE_PAGE_BYTES,
-                                pr->op.as.del.key.ptr,
-                                pr->op.as.del.key.len,
+                                pr->op.as.delete_.key.ptr,
+                                pr->op.as.delete_.key.len,
                                 lsn32
                             );
                         }
@@ -470,10 +470,10 @@ static inline ErmineaKvStatus erminea_kv_delete(
     memset(&rec, 0, sizeof(rec));
     rec.lsn = lsn;
     rec.tx_id = kv->active_tx_id;
-    rec.op.tag = KV_WIRE_WAL_OP_DEL;
-    rec.op.as.del.page_id = (uint16_t)pid;
-    rec.op.as.del.key.ptr = key;
-    rec.op.as.del.key.len = key_len;
+    rec.op.tag = KV_WIRE_WAL_OP_DELETE;
+    rec.op.as.delete_.page_id = (uint16_t)pid;
+    rec.op.as.delete_.key.ptr = key;
+    rec.op.as.delete_.key.len = key_len;
     ErmineaKvStatus wst = erminea_kv_append_wal(kv, &rec, NULL);
     if (wst != ERMINEA_KV_OK) return wst;
 

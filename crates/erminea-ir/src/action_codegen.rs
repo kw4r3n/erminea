@@ -697,6 +697,7 @@ pub fn emit_c11_state_and_actions(stem: &str, spec: &SpecModule, table: &TableSp
     h.push_str("static inline int32_t erminea_act_f32_to_i32(float x) { if (!(x == x)) return 0; if (x <= -2147483648.0f) return (-2147483647 - 1); if (x >= 2147483648.0f) return 2147483647; return (int32_t)x; }\n");
     h.push_str("static inline float erminea_act_abs_f32(float v) { union { float f; uint32_t u; } _u = { v }; _u.u &= 0x7FFFFFFFu; return _u.f; }\n");
     h.push_str("#endif /* ERMINEA_ACT_HELPERS_DEFINED */\n\n");
+    crate::host_c_common::emit_cxx_compat_open(&mut h, true);
     let _ = writeln!(h, "typedef struct {stem}_state {{");
     if spec.states.is_empty() {
         let _ = writeln!(h, "    uint8_t _reserved;");
@@ -891,6 +892,7 @@ pub fn emit_c11_state_and_actions(stem: &str, spec: &SpecModule, table: &TableSp
         let _ = writeln!(h, "    return true;");
         let _ = writeln!(h, "}}\n");
     }
+    crate::host_c_common::emit_cxx_compat_close(&mut h, true);
     h
 }
 

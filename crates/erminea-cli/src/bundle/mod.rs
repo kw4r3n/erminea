@@ -510,6 +510,7 @@ pub(crate) fn emit_bundle_to_dir(
     let _ = writeln!(h, "#define ERMINEA_BUNDLE_{upper}_H\n");
     let _ = writeln!(h, "#include \"erminea_rt.h\"");
     let _ = writeln!(h, "#include <stdbool.h>\n");
+    h.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
     for cp in &cpu_plans {
         let csym = format!("_mlir_ciface_{}", cp.entry_symbol);
         let _ = writeln!(h, "extern void {csym}({ciface_params});");
@@ -856,6 +857,7 @@ pub(crate) fn emit_bundle_to_dir(
             let _ = writeln!(h, "}}\n");
         }
     }
+    h.push_str("#ifdef __cplusplus\n}\n#endif\n\n");
     h.push_str(&emit_c11_state_and_actions(stem, &spec, table));
     let _ = writeln!(h, "#endif /* ERMINEA_BUNDLE_{upper}_H */");
 

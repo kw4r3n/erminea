@@ -3652,3 +3652,311 @@ int main(void) {
         String::from_utf8_lossy(&mrun.stderr)
     );
 }
+
+#[test]
+fn compiler_fixes_pure_congruence_bool_keywords_and_cxx17_headers() {
+    let tmp = TempDir::new("erminea_compiler_fixes_cxx17");
+
+    // 1. host_spec with bool params/locals/out/returns + pure helper congruence in ensures.
+    let host_spec_path = tmp.path().join("fixes.spec.ermn");
+    let host_hdr_path = tmp.path().join("fixes_host.h");
+    fs::write(
+        &host_spec_path,
+        r#"(host_spec fx_host
+  (table FxTbl (cap 16) (field val u32))
+  (context rt (forbid alloc lock syscall))
+  (single_owner (target FxTbl)
+    (proc hash_u32
+      (ctx rt)
+      (params (x u32))
+      (returns u32)
+      (return { ((x ^ 0x9e3779b9) * 0x01000193) >> 16 }))
+
+    (proc is_even_flag
+      (ctx rt)
+      (params (x u32) (flag bool) (out_flip (out bool)))
+      (returns bool)
+      (ensures { result == (((x & 1) == 0) == flag) && out_flip == (!result) })
+      (let even bool { (x & 1) == 0 })
+      (var eq bool { even == flag })
+      (set_out out_flip { !eq })
+      (return eq))
+
+    (proc hash_tag
+      (ctx rt)
+      (params (x u32))
+      (returns u16)
+      (ensures { result == to_u16(hash_u32(x) & 0xffff) })
+      (let h u32 { hash_u32(x) })
+      (return { to_u16(h & 0xffff) }))
+
+    (proc check_and_hash
+      (ctx rt)
+      (params (x u32) (flag bool) (out_ok (out bool)))
+      (returns u16)
+      (ensures { result == hash_tag(x) })
+      (var tmp bool false)
+      (let ok bool { is_even_flag(x, flag, tmp) })
+      (set_out out_ok { ok && !tmp })
+      (return { hash_tag(x) }))))
+"#,
+    )
+    .unwrap();
+
+    let prove_out = Command::new(erminea_bin())
+        .args(["prove-host", "--json"])
+        .arg(&host_spec_path)
+        .output()
+        .expect("prove-host bool+congruence");
+    assert!(
+        prove_out.status.success(),
+        "prove-host failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&prove_out.stdout),
+        String::from_utf8_lossy(&prove_out.stderr)
+    );
+
+    let probe_out = Command::new(erminea_bin())
+        .args(["probe", "--json"])
+        .arg(&host_spec_path)
+        .output()
+        .expect("probe bool+congruence");
+    assert!(
+        probe_out.status.success(),
+        "probe failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&probe_out.stdout),
+        String::from_utf8_lossy(&probe_out.stderr)
+    );
+    let probe_json = String::from_utf8_lossy(&probe_out.stdout);
+    assert!(
+        probe_json.contains("hash_tag") && !probe_json.contains("underconstrained"),
+        "expected deterministic probe results for hash_tag/is_even_flag:\n{probe_json}"
+    );
+
+    let emit_host = Command::new(erminea_bin())
+        .args(["emit-host-c"])
+        .arg(&host_spec_path)
+        .arg(&host_hdr_path)
+        .output()
+        .expect("emit-host-c");
+    assert!(
+        emit_host.status.success(),
+        "emit-host-c failed:\n{}",
+        String::from_utf8_lossy(&emit_host.stderr)
+    );
+
+    // 2. Soundness test: mutating a column read by a pure helper MUST break congruence.
+    let unsound_path = tmp.path().join("unsound_col_pure.spec.ermn");
+    fs::write(
+        &unsound_path,
+        r#"(host_spec bad_cong
+  (table T (cap 8) (field a u32))
+  (context rt (forbid alloc lock syscall))
+  (single_owner (target T)
+    (proc read_a
+      (ctx rt)
+      (read a)
+      (params (i u32))
+      (returns u32)
+      (requires { i < 8 })
+      (return { a[i] }))
+
+    (proc mutate_after_read
+      (ctx rt)
+      (write a)
+      (params (i u32))
+      (returns u32)
+      (requires { i < 8 && a[i] < 100 })
+      (ensures { result == read_a(i) })
+      (let before u32 { read_a(i) })
+      (set_col a i { before + 1 })
+      (return before))))
+"#,
+    )
+    .unwrap();
+    let bad_out = Command::new(erminea_bin())
+        .args(["prove-host", "--json"])
+        .arg(&unsound_path)
+        .output()
+        .expect("prove-host unsound congruence");
+    assert!(
+        !bad_out.status.success(),
+        "expected prove-host to reject stale pure column read after mutation:\n{}",
+        String::from_utf8_lossy(&bad_out.stdout)
+    );
+
+    // 3. lens_module with C/C++ reserved keyword branch and field names.
+    let lens_path = tmp.path().join("kw.lens.ermn");
+    let lens_hdr_path = tmp.path().join("kw_lens.h");
+    fs::write(
+        &lens_path,
+        r#"(lens_module kw_wire
+  (lens KwCmd
+    (alt
+      (branch Delete
+        (seq
+          (_tag (const_u8 1))
+          (class u16_le)
+          (default u8)))
+      (branch New
+        (seq
+          (_tag (const_u8 2))
+          (xor u32_le))))))
+"#,
+    )
+    .unwrap();
+    let emit_lens = Command::new(erminea_bin())
+        .args(["emit-lens-c"])
+        .arg(&lens_path)
+        .arg(&lens_hdr_path)
+        .output()
+        .expect("emit-lens-c");
+    assert!(
+        emit_lens.status.success(),
+        "emit-lens-c failed:\n{}",
+        String::from_utf8_lossy(&emit_lens.stderr)
+    );
+
+    // 4. ctrl module.
+    let ctrl_path = tmp.path().join("fx.ctrl.ermn");
+    let ctrl_hdr_path = tmp.path().join("fx_ctrl.h");
+    fs::write(
+        &ctrl_path,
+        r#"(ctrl fx_fsm
+  (env fx_env)
+  (region mode (initial Idle)
+    (state Idle)
+    (state Running)
+    (transitions
+      (trans start (from Idle) (to Running))
+      (trans stop (from Running) (to Idle)))))
+"#,
+    )
+    .unwrap();
+    let emit_ctrl = Command::new(erminea_bin())
+        .args(["emit-ctrl-c"])
+        .arg(&ctrl_path)
+        .arg(&ctrl_hdr_path)
+        .output()
+        .expect("emit-ctrl-c");
+    assert!(
+        emit_ctrl.status.success(),
+        "emit-ctrl-c failed:\n{}",
+        String::from_utf8_lossy(&emit_ctrl.stderr)
+    );
+
+    // 5. spec discrete actions header.
+    let act_path = tmp.path().join("fx_act.spec.ermn");
+    let act_hdr_path = tmp.path().join("fx_act.h");
+    fs::write(
+        &act_path,
+        r#"(spec fx_act
+  (table ActTbl (key id u32) (capacity 8) (col val u32 (range 0 100)))
+  (state cnt u32 (init 0) (range 0 8))
+  (invariant cnt_ok (<= cnt 8))
+  (action bump (table ActTbl)
+    (params (slot u32 (range 0 7)))
+    (requires (and (< cnt 8) (< slot capacity)))
+    (set_col val slot 7)
+    (set_state cnt (+ cnt 1))
+    (verify proved)))
+"#,
+    )
+    .unwrap();
+    let emit_act = Command::new(erminea_bin())
+        .args(["emit-actions-c"])
+        .arg(&act_path)
+        .arg(&act_hdr_path)
+        .output()
+        .expect("emit-actions-c");
+    assert!(
+        emit_act.status.success(),
+        "emit-actions-c failed:\n{}",
+        String::from_utf8_lossy(&emit_act.stderr)
+    );
+
+    // 6. Compile and run all 4 headers together as C++17 with ZERO -D workarounds.
+    let cpp_path = tmp.path().join("all_cxx17.cpp");
+    let cpp_bin = tmp.path().join("all_cxx17");
+    fs::write(
+        &cpp_path,
+        r#"#include <cassert>
+#include <cstdint>
+#include "fixes_host.h"
+#ifdef restrict
+#error "restrict macro leaked out of fixes_host.h"
+#endif
+#include "kw_lens.h"
+struct fx_env { int dummy; };
+#include "fx_ctrl.h"
+#include "fx_act.h"
+#ifdef restrict
+#error "restrict macro leaked out of fx_act.h"
+#endif
+
+int main() {
+    bool ok = false;
+    uint16_t tag = fx_host_proc_check_and_hash(nullptr, 42u, true, &ok);
+    assert(ok);
+    assert(tag == fx_host_proc_hash_tag(nullptr, 42u));
+    bool flip = false;
+    assert(!fx_host_proc_is_even_flag(nullptr, 42u, false, &flip));
+    assert(flip);
+
+    KwWireCmd cmd{};
+    cmd.tag = KW_WIRE_CMD_DELETE;
+    cmd.as.delete_.class_ = 0x1234u;
+    cmd.as.delete_.default_ = 0x7fu;
+    uint8_t wire[16]{};
+    uint32_t w = 0u, n = 0u;
+    assert(kw_wire_kw_cmd_emit(&cmd, wire, sizeof(wire), &w, &n) == KW_WIRE_LENS_OK);
+    KwWireCmd parsed{};
+    assert(kw_wire_kw_cmd_parse_exact(wire, w, &parsed) == KW_WIRE_LENS_OK);
+    assert(kw_wire_kw_cmd_eq(&cmd, &parsed));
+
+    fx_env env{0};
+    FxFsmCtrl ctrl{};
+    fx_fsm_init(&ctrl, &env);
+    assert(fx_fsm_mode(&ctrl, &env) == FX_FSM_MODE_IDLE);
+    assert(fx_fsm_start(&ctrl, &env) == FX_FSM_OK);
+    assert(fx_fsm_mode(&ctrl, &env) == FX_FSM_MODE_RUNNING);
+
+    uint32_t vals[8]{};
+    fx_act_columns cols{vals};
+    fx_act_state st = fx_act_state_init();
+    assert(fx_act_action_bump(&st, &cols, 8u, 2u));
+    assert(st.cnt == 1u && vals[2] == 7u);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let cxx = Command::new("clang++")
+        .args([
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined,enum",
+            "-I",
+        ])
+        .arg(tmp.path())
+        .arg(&cpp_path)
+        .arg("-o")
+        .arg(&cpp_bin)
+        .output()
+        .expect("compile C++17 combined headers test");
+    assert!(
+        cxx.status.success(),
+        "clang++ C++17 compile failed:\n{}",
+        String::from_utf8_lossy(&cxx.stderr)
+    );
+    let run = Command::new(&cpp_bin)
+        .output()
+        .expect("run C++17 combined headers test");
+    assert!(
+        run.status.success(),
+        "C++17 combined headers test failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

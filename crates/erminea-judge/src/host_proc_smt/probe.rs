@@ -2,7 +2,9 @@ use super::{
     init_proc_vc, smt_domain_pred, smt_field_range_pred, smt_sort, ProbeTargetKey, ProbeWriteSite,
     VcBuilder,
 };
-use erminea_spec::host_proc::{HostProcDef, ProcCallArg, ProcExpr, ProcParamTy, ProcRetTy};
+use erminea_spec::host_proc::{
+    HostProcDef, ProcCallArg, ProcExpr, ProcParamTy, ProcRetTy, ProcValTy,
+};
 use erminea_spec::host_proto::{HostFieldTy, HostScalarTy, HostSpecModule};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -101,8 +103,8 @@ fn decl_constrained_cand(
     sym
 }
 
-fn push_neq(terms: &mut Vec<String>, a: &str, b: &str, ty: HostScalarTy) {
-    if ty == HostScalarTy::F32 || ty == HostScalarTy::F64 {
+fn push_neq(terms: &mut Vec<String>, a: &str, b: &str, ty: ProcValTy) {
+    if ty.is_float() {
         terms.push(format!("(not (fp.eq {a} {b}))"));
     } else {
         terms.push(format!("(not (= {a} {b}))"));
@@ -138,7 +140,7 @@ pub(crate) fn build_proc_probe_vc(spec: &HostSpecModule, proc_def: &HostProcDef)
     }
     let write_sites = vc.probe_writes.take().unwrap_or_default();
 
-    let out_params: Vec<(&str, HostScalarTy)> = proc_def
+    let out_params: Vec<(&str, ProcValTy)> = proc_def
         .params
         .iter()
         .filter_map(|p| match p.ty {
@@ -176,7 +178,7 @@ pub(crate) fn build_proc_probe_vc(spec: &HostSpecModule, proc_def: &HostProcDef)
                     probe_return_paths: None,
                     probe_writes: None,
                     inductive_loop_depth: 0,
-                    congruent_pure_calls: true,
+                    assume_finite_pure_float_ret: true,
                     pure_call_log: Vec::new(),
                     arr_bases: vc.arr_bases.clone(),
                     trusted_fk_bases: vc.trusted_fk_bases.clone(),
@@ -189,8 +191,8 @@ pub(crate) fn build_proc_probe_vc(spec: &HostSpecModule, proc_def: &HostProcDef)
                 let mut det_vals = model_vars.clone();
                 let mut diff_terms = Vec::new();
                 if let ProcRetTy::Scalar(rty) = proc_def.ret_ty {
-                    let r1 = det_vc.declare_sym_scalar("probe_ret1", rty);
-                    let r2 = det_vc.declare_sym_scalar("probe_ret2", rty);
+                    let r1 = det_vc.declare_sym_val("probe_ret1", rty);
+                    let r2 = det_vc.declare_sym_val("probe_ret2", rty);
                     if rty.is_float() {
                         let _ = writeln!(
                             det_vc.decls,
@@ -208,8 +210,8 @@ pub(crate) fn build_proc_probe_vc(spec: &HostSpecModule, proc_def: &HostProcDef)
                     det_vals.push(r2);
                 }
                 for &(oname, oty) in &out_params {
-                    let o1 = det_vc.declare_sym_scalar(&format!("probe_out1_{oname}"), oty);
-                    let o2 = det_vc.declare_sym_scalar(&format!("probe_out2_{oname}"), oty);
+                    let o1 = det_vc.declare_sym_val(&format!("probe_out1_{oname}"), oty);
+                    let o2 = det_vc.declare_sym_val(&format!("probe_out2_{oname}"), oty);
                     if oty.is_float() {
                         let _ = writeln!(
                             det_vc.decls,

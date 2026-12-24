@@ -22,25 +22,11 @@ clang -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -I"
 /tmp/verify_erminea_kv_c11
 
 echo ""
-echo "=== [3/4] C++17 ASan + UBSan + enum (kv_wire.h, -Wall -Wextra -Werror) ==="
-clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined,enum -I"$DIR" -x c++ - \
-  -o /tmp/verify_erminea_kv_wire_cpp17 <<'EOF'
-#include <cstring>
-#include "generated/kv_wire.h"
-int main() {
-    KvWireSuperblock sb{};
-    sb.version = 1u;
-    sb.page_count = 4u;
-    uint8_t buf[64]{};
-    uint32_t w = 0u, n = 0u;
-    if (kv_wire_superblock_emit_marked(&sb, buf, sizeof(buf), &w, &n) != KV_WIRE_LENS_OK) return 1;
-    KvWireSuperblock got{};
-    if (kv_wire_superblock_parse_exact(buf, w, &got) != KV_WIRE_LENS_OK) return 2;
-    return kv_wire_superblock_eq(&sb, &got) ? 0 : 3;
-}
-EOF
-/tmp/verify_erminea_kv_wire_cpp17
-rm -f /tmp/verify_erminea_kv_wire_cpp17
+echo "=== [3/4] C++17 ASan + UBSan + enum (full verify_and_bench_kv.c, -Wall -Wextra -Werror) ==="
+clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined,enum -I"$DIR" -x c++ \
+  "$DIR/verify_and_bench_kv.c" -o /tmp/verify_erminea_kv_cpp17
+/tmp/verify_erminea_kv_cpp17
+rm -f /tmp/verify_erminea_kv_cpp17
 
 echo ""
 echo "=== [4/4] Benchmark (-O3 -march=native -DNDEBUG, 7 trials) ==="

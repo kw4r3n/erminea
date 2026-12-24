@@ -339,6 +339,7 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
     let _ = writeln!(out, "#ifndef ERMINEA_CTRL_{pu}_GENERATED_H");
     let _ = writeln!(out, "#define ERMINEA_CTRL_{pu}_GENERATED_H\n");
     out.push_str("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n");
+    out.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
 
     // 1. Status enum.
     let _ = writeln!(
@@ -835,7 +836,10 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
         out,
         "static inline void {prefix}_init({ctrl_ty} *c, {env_ty} *env) {{"
     );
-    let _ = writeln!(out, "    *c = ({ctrl_ty}){{0}};");
+    let _ = writeln!(
+        out,
+        "#ifdef __cplusplus\n    *c = {ctrl_ty}{{}};\n#else\n    *c = ({ctrl_ty}){{0}};\n#endif"
+    );
     out.push_str("    c->_priv_init = true;\n");
     for (ridx, reg) in ctrl.regions.iter().enumerate() {
         let empty_p = HashMap::new();
@@ -875,6 +879,7 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
         out,
         "static inline {prefix}_status_t {prefix}_shutdown({ctrl_ty} *c, {env_ty} *env) {{"
     );
+    out.push_str("    (void)env;\n");
     let _ = writeln!(out, "    if (c->_priv_busy) return {pu}_ERR_REENTRANT;");
     let _ = writeln!(out, "    if (!c->_priv_init) return {pu}_OK;");
     out.push_str("    c->_priv_busy = true;\n");
@@ -1080,6 +1085,7 @@ pub fn emit_ctrl_c11_header(ctrl: &CheckedCtrl) -> String {
         }
     }
 
+    out.push_str("#ifdef __cplusplus\n}\n#endif\n\n");
     let _ = writeln!(out, "#endif /* ERMINEA_CTRL_{pu}_GENERATED_H */");
     out
 }

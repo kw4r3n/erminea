@@ -1,7 +1,9 @@
 //! Zero-overhead C11 single-header emitter (`<stdatomic.h>` + `alignas(64)` + `restrict` views & procs)
 //! for `HostSpecModule` + `HostScheduleDef` (`aos` <-> `soa` <-> `(groups ...)` physical layout switching).
 
-use crate::host_c_common::find_group_for_field;
+use crate::host_c_common::{
+    emit_cxx_compat_close, emit_cxx_compat_open, find_group_for_field,
+};
 use crate::host_proc_c::{
     emit_foreign_tables_c11, emit_host_consts_c11, emit_host_domains_c11, emit_host_procs_c11,
     proc_touched_foreign_tables,
@@ -240,6 +242,7 @@ fn emit_kernel_bridges_c11(
         let _ = writeln!(out, "#if defined(__has_include)");
         let _ = writeln!(out, "#if __has_include(\"{header}\")");
         let _ = writeln!(out, "#include \"{header}\"");
+        emit_cxx_compat_open(out, false);
         if let Some(tbl) = owning_tbl {
             let tname = &tbl.name;
             let tmode = mode_for(tname);
@@ -298,6 +301,7 @@ fn emit_kernel_bridges_c11(
             );
             out.push_str("}\n");
         }
+        emit_cxx_compat_close(out, false);
         out.push_str("#endif\n#endif\n\n");
     }
 }
@@ -697,7 +701,8 @@ fn emit_c11_header_preamble(
     let _ = writeln!(out, "/* {label} | spec={} | schedule={} */", spec.name, sched.name);
     let _ = writeln!(out, "#ifndef {guard}");
     let _ = writeln!(out, "#define {guard}\n");
-    out.push_str("#include <assert.h>\n#include <stdalign.h>\n");
+    out.push_str("#include <assert.h>\n");
+    out.push_str("#ifndef __cplusplus\n#include <stdalign.h>\n#endif\n");
     if atomic {
         out.push_str("#include <stdatomic.h>\n");
     }
@@ -706,6 +711,7 @@ fn emit_c11_header_preamble(
         out.push_str("#include <stdlib.h>\n");
     }
     out.push_str("#include <string.h>\n\n");
+    emit_cxx_compat_open(out, true);
 }
 
 fn emit_field_c_assert_guard(
@@ -999,6 +1005,7 @@ fn emit_single_owner_c11_header(
         emit_foreign_tables_c11(&mut out, spec);
         emit_unemitted_bridge_tables_c11(&mut out, spec, sched, &[]);
         emit_host_procs_c11(&mut out, spec, so, sched);
+        emit_cxx_compat_close(&mut out, true);
         emit_kernel_bridges_c11(&mut out, spec, sched);
         let _ = writeln!(out, "#endif /* {guard} */");
         return out;
@@ -1024,6 +1031,7 @@ fn emit_single_owner_c11_header(
     emit_single_owner_table_and_passes(&mut out, spec, tbl, so, mode, prefix, false);
     emit_unemitted_bridge_tables_c11(&mut out, spec, sched, &[tbl.name.as_str()]);
     emit_host_procs_c11(&mut out, spec, so, sched);
+    emit_cxx_compat_close(&mut out, true);
     emit_kernel_bridges_c11(&mut out, spec, sched);
 
     let _ = writeln!(out, "#endif /* {guard} */");
@@ -1084,6 +1092,7 @@ fn emit_coexisting_c11_header(
     }
     emit_unemitted_bridge_tables_c11(&mut out, spec, sched, &emitted_tbls);
     emit_host_procs_c11(&mut out, spec, so, sched);
+    emit_cxx_compat_close(&mut out, true);
     emit_kernel_bridges_c11(&mut out, spec, sched);
 
     let _ = writeln!(out, "#endif /* {guard} */");
@@ -1119,6 +1128,7 @@ fn emit_concurrent_protocol_c11_header(
     emit_foreign_tables_c11(&mut out, spec);
     emit_concurrent_protocol_body(&mut out, spec, tbl, proto, mode);
     emit_unemitted_bridge_tables_c11(&mut out, spec, sched, &[tbl.name.as_str()]);
+    emit_cxx_compat_close(&mut out, true);
     emit_kernel_bridges_c11(&mut out, spec, sched);
 
     let _ = writeln!(out, "#endif /* {guard} */");

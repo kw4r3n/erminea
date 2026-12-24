@@ -183,11 +183,11 @@ Procedures inside `(single_owner ...)` compile to two `static inline` C11 functi
 
 ### 5.1 Parameters, Return Types & Contracts
 
-- Value scalars: `(x u32)`, `(gain f32)`
+- Value parameters: `(x u32)`, `(gain f32)`, `(flag bool)`
 - Read-only borrowed slices: `(pkt (slice u8 pkt_len))` paired with `(pkt_len u32)` -> `const uint8_t * restrict _v_pkt`
 - Mutable borrowed slices: `(out_buf (mut_slice u8 out_cap))` paired with `(out_cap u32)` -> `uint8_t * restrict _v_out_buf`
-- Multi-output scalar pointers: `(next_pos (out u32))` -> `uint32_t * restrict _out_next_pos`
-- Return types: `(returns <scalar_ty>)` or `(returns void)`
+- Multi-output scalar pointers: `(next_pos (out u32))` -> `uint32_t * restrict _out_next_pos`, `(ok (out bool))` -> `bool * restrict _out_ok`
+- Return types: `(returns <scalar_ty>)`, `(returns bool)`, or `(returns void)` (`bool` is supported for `proc` value params, `(out bool)`, `(returns bool)`, and `let`/`var` bindings, while table columns and `slice`/`mut_slice` elements remain fixed-width numeric scalars)
 - Contracts: `(requires { ... })` and `(ensures { ... })` (in non-void procedures, `result` refers to the return value).
 
 ### 5.2 Statements & Expressions

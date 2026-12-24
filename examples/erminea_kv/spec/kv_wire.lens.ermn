@@ -20,7 +20,7 @@
           (page_id (u16_le_in 0 63))
           (key (dep_slice (u16_le_in 1 64) (max_len 64)))
           (val (dep_slice (u16_le_in 0 1024) (max_len 1024)))))
-      (branch Del
+      (branch Delete
         (seq
           (_tag (const_u8 2))
           (_pad (pad_bytes 1 (fill 0)))
