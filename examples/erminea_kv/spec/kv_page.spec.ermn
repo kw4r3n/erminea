@@ -417,4 +417,202 @@
       (write_u16_le dst_page 6 { to_u16(dst_free) })
       (write_u16_le dst_page 8 0)
       (write_u32_le dst_page 12 lsn)
-      (return ST_OK))))
+      (return ST_OK))
+
+    (law law_put_find_and_negative_lookup
+      (unroll 2)
+      (params
+        (k1 (slice u8 k1_len))
+        (k1_len u32)
+        (v1 (slice u8 v1_len))
+        (v1_len u32)
+        (k2 (slice u8 k2_len))
+        (k2_len u32)
+        (lsn u32))
+      (slice_buf page u8 PAGE_BYTES)
+      (requires
+        {
+        k1_len >= 1
+          && k1_len <= 2
+          && v1_len >= 1
+          && v1_len <= 2
+          && k2_len >= 1
+          && k2_len <= 2
+          && (
+            k1_len != k2_len
+              || read_u8(k1, 0) != read_u8(k2, 0)
+              || (k1_len == 2 && read_u8(k1, 1) != read_u8(k2, 1))
+          )
+      })
+      (call page_init page PAGE_BYTES 0)
+      (let st_put u8 { page_put(page, PAGE_BYTES, k1, k1_len, v1, v1_len, lsn) })
+      (assert { st_put == ST_OK })
+      (var idx1 u32 0)
+      (var voff1 u32 0)
+      (var vlen1 u32 0)
+      (let st_f1 u8 { page_find_slot(page, PAGE_BYTES, k1, k1_len, idx1, voff1, vlen1) })
+      (assert
+        {
+        st_f1 == ST_OK
+          && vlen1 == v1_len
+          && read_u8(page, voff1) == read_u8(v1, 0)
+          && read_u8(page, voff1 + vlen1 - 1) == read_u8(v1, v1_len - 1)
+      })
+      (var idx2 u32 0)
+      (var voff2 u32 0)
+      (var vlen2 u32 0)
+      (let st_f2 u8 { page_find_slot(page, PAGE_BYTES, k2, k2_len, idx2, voff2, vlen2) })
+      (assert { st_f2 == ST_NOT_FOUND }))
+
+    (law law_put_two_keys_and_overwrite
+      (unroll 2)
+      (params
+        (k1 (slice u8 k1_len))
+        (k1_len u32)
+        (v1 (slice u8 v1_len))
+        (v1_len u32)
+        (k2 (slice u8 k2_len))
+        (k2_len u32)
+        (v2 (slice u8 v2_len))
+        (v2_len u32)
+        (v1n (slice u8 v1n_len))
+        (v1n_len u32)
+        (lsn1 u32)
+        (lsn2 u32)
+        (lsn3 u32))
+      (slice_buf page u8 PAGE_BYTES)
+      (requires
+        {
+        k1_len == 1
+          && k2_len == 1
+          && v1_len == 2
+          && v2_len == 2
+          && v1n_len >= 1
+          && v1n_len <= 3
+          && read_u8(k1, 0) != read_u8(k2, 0)
+      })
+      (call page_init page PAGE_BYTES 0)
+      (let p1 u8 { page_put(page, PAGE_BYTES, k1, k1_len, v1, v1_len, lsn1) })
+      (let p2 u8 { page_put(page, PAGE_BYTES, k2, k2_len, v2, v2_len, lsn2) })
+      (assert { p1 == ST_OK && p2 == ST_OK })
+      (let p3 u8 { page_put(page, PAGE_BYTES, k1, k1_len, v1n, v1n_len, lsn3) })
+      (assert { p3 == ST_OK })
+      (var i1 u32 0)
+      (var o1 u32 0)
+      (var l1 u32 0)
+      (let f1 u8 { page_find_slot(page, PAGE_BYTES, k1, k1_len, i1, o1, l1) })
+      (assert
+        {
+        f1 == ST_OK
+          && l1 == v1n_len
+          && read_u8(page, o1) == read_u8(v1n, 0)
+          && read_u8(page, o1 + l1 - 1) == read_u8(v1n, v1n_len - 1)
+      })
+      (var i2 u32 0)
+      (var o2 u32 0)
+      (var l2 u32 0)
+      (let f2 u8 { page_find_slot(page, PAGE_BYTES, k2, k2_len, i2, o2, l2) })
+      (assert
+        {
+        f2 == ST_OK
+          && l2 == v2_len
+          && read_u8(page, o2) == read_u8(v2, 0)
+          && read_u8(page, o2 + l2 - 1) == read_u8(v2, v2_len - 1)
+      }))
+
+    (law law_delete_shifts_and_preserves_sibling
+      (unroll 2)
+      (params
+        (k1 (slice u8 k1_len))
+        (k1_len u32)
+        (v1 (slice u8 v1_len))
+        (v1_len u32)
+        (k2 (slice u8 k2_len))
+        (k2_len u32)
+        (v2 (slice u8 v2_len))
+        (v2_len u32)
+        (lsn1 u32)
+        (lsn2 u32)
+        (lsn3 u32))
+      (slice_buf page u8 PAGE_BYTES)
+      (requires
+        {
+        k1_len >= 1
+          && k1_len <= 2
+          && k2_len >= 1
+          && k2_len <= 2
+          && v1_len >= 1
+          && v1_len <= 2
+          && v2_len >= 1
+          && v2_len <= 2
+          && (k1_len != k2_len || read_u8(k1, 0) != read_u8(k2, 0))
+      })
+      (call page_init page PAGE_BYTES 0)
+      (let p1 u8 { page_put(page, PAGE_BYTES, k1, k1_len, v1, v1_len, lsn1) })
+      (let p2 u8 { page_put(page, PAGE_BYTES, k2, k2_len, v2, v2_len, lsn2) })
+      (assert { p1 == ST_OK && p2 == ST_OK })
+      (let d1 u8 { page_delete(page, PAGE_BYTES, k1, k1_len, lsn3) })
+      (assert { d1 == ST_OK })
+      (var i1 u32 0)
+      (var o1 u32 0)
+      (var l1 u32 0)
+      (let f1 u8 { page_find_slot(page, PAGE_BYTES, k1, k1_len, i1, o1, l1) })
+      (assert { f1 == ST_NOT_FOUND })
+      (var i2 u32 0)
+      (var o2 u32 0)
+      (var l2 u32 0)
+      (let f2 u8 { page_find_slot(page, PAGE_BYTES, k2, k2_len, i2, o2, l2) })
+      (assert
+        {
+        f2 == ST_OK
+          && l2 == v2_len
+          && read_u8(page, o2) == read_u8(v2, 0)
+          && read_u8(page, o2 + l2 - 1) == read_u8(v2, v2_len - 1)
+      }))
+
+    (law law_compact_preserves_entries
+      (unroll 2)
+      (params
+        (k1 (slice u8 k1_len))
+        (k1_len u32)
+        (v1 (slice u8 v1_len))
+        (v1_len u32)
+        (k2 (slice u8 k2_len))
+        (k2_len u32)
+        (v2 (slice u8 v2_len))
+        (v2_len u32)
+        (lsn1 u32)
+        (lsn2 u32)
+        (lsn3 u32))
+      (slice_buf page u8 PAGE_BYTES)
+      (slice_buf dst u8 PAGE_BYTES)
+      (requires
+        {
+        k1_len == 1
+          && k2_len == 1
+          && v1_len == 1
+          && v2_len == 2
+          && read_u8(k1, 0) != read_u8(k2, 0)
+      })
+      (call page_init page PAGE_BYTES 0)
+      (let p1 u8 { page_put(page, PAGE_BYTES, k1, k1_len, v1, v1_len, lsn1) })
+      (let p2 u8 { page_put(page, PAGE_BYTES, k2, k2_len, v2, v2_len, lsn2) })
+      (assert { p1 == ST_OK && p2 == ST_OK })
+      (let c1 u8 { page_compact(page, PAGE_BYTES, dst, PAGE_BYTES, lsn3) })
+      (assert { c1 == ST_OK && read_u16_le(dst, 8) == 0 && page_validate(dst, PAGE_BYTES) })
+      (var i1 u32 0)
+      (var o1 u32 0)
+      (var l1 u32 0)
+      (let f1 u8 { page_find_slot(dst, PAGE_BYTES, k1, k1_len, i1, o1, l1) })
+      (assert { f1 == ST_OK && l1 == v1_len && read_u8(dst, o1) == read_u8(v1, 0) })
+      (var i2 u32 0)
+      (var o2 u32 0)
+      (var l2 u32 0)
+      (let f2 u8 { page_find_slot(dst, PAGE_BYTES, k2, k2_len, i2, o2, l2) })
+      (assert
+        {
+        f2 == ST_OK
+          && l2 == v2_len
+          && read_u8(dst, o2) == read_u8(v2, 0)
+          && read_u8(dst, o2 + l2 - 1) == read_u8(v2, v2_len - 1)
+      }))))

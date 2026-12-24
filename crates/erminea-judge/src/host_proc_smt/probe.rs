@@ -1,9 +1,9 @@
 use super::{
-    init_proc_vc, smt_domain_pred, smt_field_range_pred, smt_sort, ProbeTargetKey, ProbeWriteSite,
-    VcBuilder,
+    init_law_vc, init_proc_vc, smt_domain_pred, smt_field_range_pred, smt_sort, ProbeTargetKey,
+    ProbeWriteSite, VcBuilder,
 };
 use erminea_spec::host_proc::{
-    HostProcDef, ProcCallArg, ProcExpr, ProcParamTy, ProcRetTy, ProcValTy,
+    HostLawDef, HostProcDef, ProcCallArg, ProcExpr, ProcParamTy, ProcRetTy, ProcValTy,
 };
 use erminea_spec::host_proto::{HostFieldTy, HostScalarTy, HostSpecModule};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,6 +62,43 @@ pub(crate) struct ProcProbeVc {
     pub(crate) ens_det_query: Option<String>,
     pub(crate) ens_status_hint: &'static str,
     pub(crate) return_path_queries: Vec<(String, String)>,
+}
+
+pub(crate) struct LawProbeVc {
+    pub(crate) logic: &'static str,
+    pub(crate) vac_query: String,
+    pub(crate) assert_reach_queries: Vec<String>,
+}
+
+pub(crate) fn build_law_probe_vc(spec: &HostSpecModule, law_def: &HostLawDef) -> LawProbeVc {
+    let (mut vc, mut st, model_vars) = init_law_vc(spec, law_def);
+    if let Some(req) = &law_def.requires {
+        let req_s = vc.eval_expr(req, &st, "true");
+        st.pc = vc.bind_def("pc_req", "Bool", &req_s);
+    }
+    let pc_req = st.pc.clone();
+    vc.law_assert_pcs = Some(Vec::new());
+    vc.exec_block(&law_def.body, &mut st);
+    let assert_pcs = vc.law_assert_pcs.take().unwrap_or_default();
+    let logic = if vc.uses_fp { "QF_ABVFP" } else { "QF_ABV" };
+    let get_vals = if model_vars.is_empty() {
+        String::new()
+    } else {
+        format!("(get-value ({}))\n", model_vars.join(" "))
+    };
+    let vac_query = format!(
+        "(set-option :produce-models true)\n(set-logic {logic})\n{}(assert {pc_req})\n(check-sat)\n{get_vals}",
+        vc.decls
+    );
+    let assert_reach_queries = assert_pcs
+        .into_iter()
+        .map(|pc| format!("(set-logic {logic})\n{}(assert {pc})\n(check-sat)\n", vc.decls))
+        .collect();
+    LawProbeVc {
+        logic,
+        vac_query,
+        assert_reach_queries,
+    }
 }
 
 fn decl_constrained_cand(
@@ -177,6 +214,7 @@ pub(crate) fn build_proc_probe_vc(spec: &HostSpecModule, proc_def: &HostProcDef)
                     obligations: Vec::new(),
                     probe_return_paths: None,
                     probe_writes: None,
+                    law_assert_pcs: None,
                     inductive_loop_depth: 0,
                     assume_finite_pure_float_ret: true,
                     pure_call_log: Vec::new(),
@@ -188,6 +226,8 @@ pub(crate) fn build_proc_probe_vc(spec: &HostSpecModule, proc_def: &HostProcDef)
                     trusted_domain_bases: vc.trusted_domain_bases.clone(),
                     trusted_range_bases: vc.trusted_range_bases.clone(),
                     loop_stack: Vec::new(),
+                    law_unroll_k: None,
+                    inline_stack: Vec::new(),
                 };
                 let mut s1 = entry_st.clone();
                 let mut s2 = entry_st.clone();

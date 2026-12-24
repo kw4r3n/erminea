@@ -14,15 +14,15 @@
 //! 7. Compositional callee `requires`, loop `max_iters` & `(invariant ...)`, exhaustive return, and `(ensures ...)`.
 
 mod probe;
-pub(crate) use probe::build_proc_probe_vc;
+pub(crate) use probe::{build_law_probe_vc, build_proc_probe_vc};
 
 use crate::host_proto_smt::HostObligationResult;
 use crate::smt_util::{flatten_model, smt_and, smt_f32_lit, smt_f64_lit, smt_not, smt_or2};
 use crate::{check_smtlib2_satisfiable, run_smtlib2_query, SmtProofOutcome};
 use erminea_spec::ast::ColDomain;
 use erminea_spec::host_proc::{
-    CallAssignKind, HostProcDef, ProcBinOp, ProcCallArg, ProcExpr, ProcLogicOp, ProcParamTy,
-    ProcRetTy, ProcStmt, ProcValTy,
+    CallAssignKind, HostLawDef, HostProcDef, ProcBinOp, ProcCallArg, ProcExpr, ProcLogicOp,
+    ProcParamTy, ProcRetTy, ProcStmt, ProcValTy,
 };
 use erminea_spec::host_proto::{
     HostFieldDef, HostFieldTy, HostScalarTy, HostSpecModule, HostTableDef,
@@ -147,6 +147,10 @@ pub(super) struct LoopFrame {
     continues: Vec<SymState>,
 }
 
+pub(super) struct InlineCallFrame {
+    returns: Vec<(SymState, Option<String>)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ProbeTargetKey {
     Col(String, HostScalarTy),
@@ -213,13 +217,14 @@ pub(super) struct SliceRangeDef {
 
 pub(super) struct VcBuilder<'a> {
     pub(super) spec: &'a HostSpecModule,
-    pub(super) proc_def: &'a HostProcDef,
+    pub(super) proc_def: Option<&'a HostProcDef>,
     pub(super) decls: String,
     pub(super) seq: usize,
     pub(super) uses_fp: bool,
     obligations: Vec<(String, String)>,
     pub(super) probe_return_paths: Option<Vec<(String, String)>>,
     pub(super) probe_writes: Option<Vec<ProbeWriteSite>>,
+    pub(super) law_assert_pcs: Option<Vec<String>>,
     pub(super) inductive_loop_depth: usize,
     pub(super) assume_finite_pure_float_ret: bool,
     pub(super) pure_call_log: Vec<(String, Vec<String>, String)>,
@@ -231,6 +236,8 @@ pub(super) struct VcBuilder<'a> {
     pub(super) trusted_domain_bases: BTreeSet<String>,
     pub(super) trusted_range_bases: BTreeSet<String>,
     pub(super) loop_stack: Vec<LoopFrame>,
+    pub(super) law_unroll_k: Option<u32>,
+    pub(super) inline_stack: Vec<InlineCallFrame>,
 }
 
 impl<'a> VcBuilder<'a> {
@@ -906,6 +913,19 @@ impl<'a> VcBuilder<'a> {
                         &smt_not(&req_ok),
                     );
                     req_guard = req_ok;
+                }
+                if self.law_unroll_k.is_some() {
+                    let call_pc = if active_pc != "false" {
+                        self.bind_def("inl_pc", "Bool", &smt_and(active_pc, &req_guard))
+                    } else {
+                        "false".to_string()
+                    };
+                    if let Some((_, Some(ret_sym))) =
+                        self.inline_callee(callee_def, entry_st, &call_pc)
+                    {
+                        return ret_sym;
+                    }
+                    return self.declare_sym_val(&format!("dead_ret_{callee}"), *ret_ty);
                 }
                 let ret_sym = self.declare_sym_val(&format!("pure_ret_{callee}"), *ret_ty);
                 let assume_guard = if active_pc != "false" {
@@ -1745,6 +1765,93 @@ impl<'a> VcBuilder<'a> {
                     "false".to_string()
                 };
 
+                if self.law_unroll_k.is_some() {
+                    let mut inl_entry = entry_st;
+                    for cp in &callee_def.params {
+                        if let ProcParamTy::OutScalar(pty) = &cp.ty {
+                            let uninit = self
+                                .declare_sym_val(&format!("inl_uninit_{}_{}", callee, cp.name), *pty);
+                            inl_entry
+                                .outs
+                                .insert(cp.name.clone(), (uninit, *pty, "false".to_string()));
+                        }
+                    }
+                    let call_pc = if assume_guard != "false" {
+                        self.bind_def("inl_pc", "Bool", &assume_guard)
+                    } else {
+                        "false".to_string()
+                    };
+                    if let Some((post_st, ret_opt)) =
+                        self.inline_callee(callee_def, inl_entry, &call_pc)
+                    {
+                        st.cols = post_st.cols;
+                        st.fks = post_st.fks;
+                        for (cp, arg) in callee_def.params.iter().zip(args.iter()) {
+                            match (&cp.ty, arg) {
+                                (
+                                    ProcParamTy::MutSlice { .. },
+                                    ProcCallArg::SliceVar { param_name, .. },
+                                ) => {
+                                    if let Some(sl_pair) = post_st.slices.get(&cp.name) {
+                                        st.slices.insert(param_name.clone(), sl_pair.clone());
+                                    }
+                                }
+                                (
+                                    ProcParamTy::OutScalar(pty),
+                                    ProcCallArg::OutTarget {
+                                        name,
+                                        is_caller_out,
+                                        ..
+                                    },
+                                ) => {
+                                    if let Some((ov, _, _)) = post_st.outs.get(&cp.name) {
+                                        if *is_caller_out {
+                                            st.outs.insert(
+                                                name.clone(),
+                                                (ov.clone(), *pty, "true".to_string()),
+                                            );
+                                        } else {
+                                            st.vars.insert(name.clone(), (ov.clone(), *pty));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let (ProcRetTy::Scalar(rty), Some(ret_sym)) =
+                            (callee_def.ret_ty, ret_opt)
+                        {
+                            match assign {
+                                Some(
+                                    CallAssignKind::Let { name, ty }
+                                    | CallAssignKind::VarDecl { name, ty }
+                                    | CallAssignKind::SetVar { name, ty },
+                                ) => {
+                                    st.vars.insert(name.clone(), (ret_sym, *ty));
+                                }
+                                Some(CallAssignKind::SetOut { name, ty }) => {
+                                    st.outs
+                                        .insert(name.clone(), (ret_sym, *ty, "true".to_string()));
+                                }
+                                Some(CallAssignKind::ReturnScalar(ty)) => {
+                                    self.handle_return_value(
+                                        st,
+                                        &cur_pc,
+                                        Some((ret_sym, *ty)),
+                                        Some(callee),
+                                    );
+                                }
+                                None => {
+                                    let _ = rty;
+                                }
+                            }
+                        }
+                    } else if matches!(assign, Some(CallAssignKind::ReturnScalar(_))) {
+                        st.pc = "false".to_string();
+                    }
+                    return;
+                }
+
                 // 2. Havoc callee write frame (columns, foreign tables, mut_slice args, and out args)
                 for wc in &callee_def.writes {
                     let cty = st.cols[wc].1;
@@ -1853,24 +1960,12 @@ impl<'a> VcBuilder<'a> {
                                     .insert(name.clone(), (ret_sym, *ty, "true".to_string()));
                             }
                             Some(CallAssignKind::ReturnScalar(ty)) => {
-                                if let Some(ref mut rps) = self.probe_return_paths {
-                                    let idx = rps.len();
-                                    rps.push((format!("return_call#{idx}:{callee}"), cur_pc.clone()));
-                                }
-                                self.check_all_outs_initialized_on_return(&cur_pc, st);
-                                if let Some(ens) = &self.proc_def.ensures {
-                                    let mut ens_st = st.clone();
-                                    ens_st
-                                        .vars
-                                        .insert("result".to_string(), (ret_sym, *ty));
-                                    let ens_ok = self.eval_expr(ens, &ens_st, &cur_pc);
-                                    self.record_violation(
-                                        &cur_pc,
-                                        "ensures_postcondition",
-                                        &smt_not(&ens_ok),
-                                    );
-                                }
-                                st.pc = "false".to_string();
+                                self.handle_return_value(
+                                    st,
+                                    &cur_pc,
+                                    Some((ret_sym, *ty)),
+                                    Some(callee),
+                                );
                             }
                             None => {}
                         }
@@ -1935,7 +2030,19 @@ impl<'a> VcBuilder<'a> {
                     );
                 }
 
-                if let Some(k) = max_iters.filter(|&k| k <= 32 && invariants.is_empty()) {
+                let unroll_k_opt = if let Some(lk) = self.law_unroll_k {
+                    let active_rng = smt_and(&cur_pc, &format!("(bvult {s_s} {e_s})"));
+                    self.record_violation(
+                        &active_rng,
+                        "law_for_unroll_bound",
+                        &format!("(not (bvule (bvsub {e_s} {s_s}) #x{lk:08x}))"),
+                    );
+                    Some(lk)
+                } else {
+                    max_iters.filter(|&k| k <= 32 && invariants.is_empty())
+                };
+
+                if let Some(k) = unroll_k_opt {
                     let outer_keep: BTreeSet<String> = st.vars.keys().cloned().collect();
                     let mut all_breaks: Vec<SymState> = Vec::new();
                     for step in 0..k {
@@ -2130,11 +2237,13 @@ impl<'a> VcBuilder<'a> {
                     }
                     for sp in &mut_slices {
                         let elem = st.slices[sp].1;
-                        if let Some(len_param) = self.proc_def.params.iter().find_map(|p| match &p.ty {
-                            ProcParamTy::MutSlice { len_param, .. } if p.name == *sp => {
-                                Some(len_param.as_str())
-                            }
-                            _ => None,
+                        if let Some(len_param) = self.proc_def.and_then(|pd| {
+                            pd.params.iter().find_map(|p| match &p.ty {
+                                ProcParamTy::MutSlice { len_param, .. } if p.name == *sp => {
+                                    Some(len_param.as_str())
+                                }
+                                _ => None,
+                            })
                         }) {
                             let len_s = st.vars[len_param].0.clone();
                             self.record_probe_write(ProbeWriteSite::Range {
@@ -2194,41 +2303,131 @@ impl<'a> VcBuilder<'a> {
                 }
                 st.pc = "false".to_string();
             }
+            ProcStmt::Assert(cond) => {
+                if let Some(ref mut pcs) = self.law_assert_pcs {
+                    pcs.push(cur_pc.clone());
+                }
+                let ok = self.eval_expr(cond, st, &cur_pc);
+                self.record_violation(&cur_pc, "law_assertion", &smt_not(&ok));
+            }
             ProcStmt::Return(ret_opt) => {
-                if let Some(ref mut rps) = self.probe_return_paths {
-                    let idx = rps.len();
-                    rps.push((format!("return#{idx}"), cur_pc.clone()));
-                }
-                self.check_all_outs_initialized_on_return(&cur_pc, st);
-                match (ret_opt, self.proc_def.ret_ty) {
-                    (Some(ret_e), ProcRetTy::Scalar(rty)) => {
-                        let r_val = self.eval_expr(ret_e, st, &cur_pc);
-                        if let Some(ens) = &self.proc_def.ensures {
-                            let mut ens_st = st.clone();
-                            ens_st.vars.insert("result".to_string(), (r_val, rty));
-                            let ens_ok = self.eval_expr(ens, &ens_st, &cur_pc);
-                            self.record_violation(
-                                &cur_pc,
-                                "ensures_postcondition",
-                                &smt_not(&ens_ok),
-                            );
-                        }
+                let ret_val = match ret_opt {
+                    Some(ret_e) => {
+                        let v = self.eval_expr(ret_e, st, &cur_pc);
+                        Some((v, ret_e.val_ty()))
                     }
-                    (None, ProcRetTy::Void) => {
-                        if let Some(ens) = &self.proc_def.ensures {
-                            let ens_ok = self.eval_expr(ens, st, &cur_pc);
-                            self.record_violation(
-                                &cur_pc,
-                                "ensures_postcondition",
-                                &smt_not(&ens_ok),
-                            );
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-                st.pc = "false".to_string();
+                    None => None,
+                };
+                self.handle_return_value(st, &cur_pc, ret_val, None);
             }
         }
+    }
+
+    fn handle_return_value(
+        &mut self,
+        st: &mut SymState,
+        cur_pc: &str,
+        ret_val: Option<(String, ProcValTy)>,
+        call_ret_callee: Option<&str>,
+    ) {
+        if !self.inline_stack.is_empty() {
+            self.check_all_outs_initialized_on_return(cur_pc, st);
+            if cur_pc != "false" {
+                let mut ret_st = st.clone();
+                ret_st.pc = cur_pc.to_string();
+                let r_sym = ret_val.map(|(s, _)| s);
+                self.inline_stack
+                    .last_mut()
+                    .expect("non-empty inline_stack")
+                    .returns
+                    .push((ret_st, r_sym));
+            }
+            st.pc = "false".to_string();
+            return;
+        }
+        if let Some(ref mut rps) = self.probe_return_paths {
+            let idx = rps.len();
+            if let Some(callee) = call_ret_callee {
+                rps.push((format!("return_call#{idx}:{callee}"), cur_pc.to_string()));
+            } else {
+                rps.push((format!("return#{idx}"), cur_pc.to_string()));
+            }
+        }
+        self.check_all_outs_initialized_on_return(cur_pc, st);
+        if let Some(proc_def) = self.proc_def {
+            match (ret_val, proc_def.ret_ty) {
+                (Some((r_val, r_ty)), ProcRetTy::Scalar(_)) => {
+                    if let Some(ens) = &proc_def.ensures {
+                        let mut ens_st = st.clone();
+                        ens_st.vars.insert("result".to_string(), (r_val, r_ty));
+                        let ens_ok = self.eval_expr(ens, &ens_st, cur_pc);
+                        self.record_violation(cur_pc, "ensures_postcondition", &smt_not(&ens_ok));
+                    }
+                }
+                (None, ProcRetTy::Void) => {
+                    if let Some(ens) = &proc_def.ensures {
+                        let ens_ok = self.eval_expr(ens, st, cur_pc);
+                        self.record_violation(cur_pc, "ensures_postcondition", &smt_not(&ens_ok));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        st.pc = "false".to_string();
+    }
+
+    fn inline_callee(
+        &mut self,
+        callee_def: &HostProcDef,
+        mut entry_st: SymState,
+        active_pc: &str,
+    ) -> Option<(SymState, Option<String>)> {
+        if active_pc == "false" {
+            return None;
+        }
+        entry_st.pc = active_pc.to_string();
+        let saved_loop_stack = std::mem::take(&mut self.loop_stack);
+        self.inline_stack.push(InlineCallFrame {
+            returns: Vec::new(),
+        });
+        self.exec_block(&callee_def.body, &mut entry_st);
+        let mut frame = self.inline_stack.pop().expect("balanced inline_stack");
+        self.loop_stack = saved_loop_stack;
+
+        if entry_st.pc != "false" {
+            match callee_def.ret_ty {
+                ProcRetTy::Void => {
+                    self.check_all_outs_initialized_on_return(&entry_st.pc, &entry_st);
+                    frame.returns.push((entry_st, None));
+                }
+                ProcRetTy::Scalar(_) => {
+                    self.record_violation(
+                        &entry_st.pc,
+                        format!("missing_return_path:{}", callee_def.name),
+                        "true",
+                    );
+                }
+            }
+        }
+
+        let mut iter = frame.returns.into_iter();
+        let (mut acc_st, mut acc_ret) = iter.next()?;
+        let ret_sort = match callee_def.ret_ty {
+            ProcRetTy::Scalar(rty) => Some(smt_val_sort(rty)),
+            ProcRetTy::Void => None,
+        };
+        for (next_st, next_ret) in iter {
+            let cond = next_st.pc.clone();
+            acc_st = self.merge_states(&cond, &next_st, &acc_st);
+            if let (Some(sort), Some(nr), Some(ar)) = (ret_sort, next_ret, acc_ret.take()) {
+                if nr == ar {
+                    acc_ret = Some(nr);
+                } else {
+                    acc_ret = Some(self.bind_def("inl_ret", sort, &format!("(ite {cond} {nr} {ar})")));
+                }
+            }
+        }
+        Some((acc_st, acc_ret))
     }
 }
 
@@ -2329,7 +2528,8 @@ fn collect_modified_targets(
             | ProcStmt::VarDecl { .. }
             | ProcStmt::Break
             | ProcStmt::Continue
-            | ProcStmt::Return(_) => {}
+            | ProcStmt::Return(_)
+            | ProcStmt::Assert(_) => {}
         }
     }
 }
@@ -2340,13 +2540,14 @@ pub(super) fn init_proc_vc<'a>(
 ) -> (VcBuilder<'a>, SymState, Vec<String>) {
     let mut vc = VcBuilder {
         spec,
-        proc_def,
+        proc_def: Some(proc_def),
         decls: String::with_capacity(4096),
         seq: 0,
         uses_fp: matches!(proc_def.ret_ty, ProcRetTy::Scalar(t) if t.is_float()),
         obligations: Vec::new(),
         probe_return_paths: None,
         probe_writes: None,
+        law_assert_pcs: None,
         inductive_loop_depth: 0,
         assume_finite_pure_float_ret: false,
         pure_call_log: Vec::new(),
@@ -2358,6 +2559,8 @@ pub(super) fn init_proc_vc<'a>(
         trusted_domain_bases: BTreeSet::new(),
         trusted_range_bases: BTreeSet::new(),
         loop_stack: Vec::new(),
+        law_unroll_k: None,
+        inline_stack: Vec::new(),
     };
 
     let target_tbl = spec
@@ -2555,7 +2758,7 @@ pub fn prove_host_proc_smt(
             ),
         }),
         SmtProofOutcome::SatCounterexample { .. } => {
-            for (label, sym) in &vc.obligations {
+            for (label, sym) in vc.obligations.iter().rev() {
                 let get_vals = if model_vars.is_empty() {
                     String::new()
                 } else {
@@ -2593,10 +2796,370 @@ pub fn prove_host_proc_smt(
     }
 }
 
+pub(super) fn init_law_vc<'a>(
+    spec: &'a HostSpecModule,
+    law_def: &'a HostLawDef,
+) -> (VcBuilder<'a>, SymState, Vec<String>) {
+    let mut vc = VcBuilder {
+        spec,
+        proc_def: None,
+        decls: String::with_capacity(8192),
+        seq: 0,
+        uses_fp: false,
+        obligations: Vec::new(),
+        probe_return_paths: None,
+        probe_writes: None,
+        law_assert_pcs: None,
+        inductive_loop_depth: 0,
+        assume_finite_pure_float_ret: false,
+        pure_call_log: Vec::new(),
+        arr_bases: BTreeMap::new(),
+        slice_range_defs: BTreeMap::new(),
+        slice_range_deps: BTreeMap::new(),
+        instantiated_slice_reads: BTreeSet::new(),
+        trusted_fk_bases: BTreeSet::new(),
+        trusted_domain_bases: BTreeSet::new(),
+        trusted_range_bases: BTreeSet::new(),
+        loop_stack: Vec::new(),
+        law_unroll_k: Some(law_def.unroll),
+        inline_stack: Vec::new(),
+    };
+
+    let target_tbl = spec
+        .single_owner
+        .as_ref()
+        .and_then(|so| spec.find_table(&so.target_table))
+        .unwrap_or(&spec.table);
+    if target_tbl.dynamic_cap {
+        vc.decls
+            .push_str("(declare-const sym_table_cap (_ BitVec 32))\n");
+    } else {
+        let _ = writeln!(
+            vc.decls,
+            "(define-fun sym_table_cap () (_ BitVec 32) #x{:08x})",
+            target_tbl.cap as u32
+        );
+    }
+
+    let mut st = SymState {
+        pc: "true".to_string(),
+        vars: BTreeMap::new(),
+        outs: BTreeMap::new(),
+        cols: BTreeMap::new(),
+        fks: BTreeMap::new(),
+        slices: BTreeMap::new(),
+    };
+    st.vars.insert(
+        "table_cap".to_string(),
+        (
+            "sym_table_cap".to_string(),
+            ProcValTy::Scalar(HostScalarTy::U32),
+        ),
+    );
+    let mut model_vars = vec!["sym_table_cap".to_string()];
+
+    for p in &law_def.params {
+        match &p.ty {
+            ProcParamTy::Scalar(ty) => {
+                if ty.is_float() {
+                    vc.uses_fp = true;
+                }
+                let sym = format!("param_{}", p.name);
+                let _ = writeln!(vc.decls, "(declare-const {sym} {})", smt_val_sort(*ty));
+                if ty.is_float() {
+                    let _ = writeln!(
+                        vc.decls,
+                        "(assert (and (not (fp.isNaN {sym})) (not (fp.isInfinite {sym}))))"
+                    );
+                }
+                model_vars.push(sym.clone());
+                st.vars.insert(p.name.clone(), (sym, *ty));
+            }
+            ProcParamTy::OutScalar(_) => unreachable!("laws cannot have out params"),
+            ProcParamTy::Slice { elem, .. } | ProcParamTy::MutSlice { elem, .. } => {
+                let sym = format!("slice0_{}", p.name);
+                let _ = writeln!(
+                    vc.decls,
+                    "(declare-const {sym} (Array (_ BitVec 32) {}))",
+                    smt_sort(*elem)
+                );
+                if elem.is_float() {
+                    vc.uses_fp = true;
+                }
+                st.slices.insert(p.name.clone(), (sym, *elem));
+            }
+        }
+    }
+
+    for sb in &law_def.slice_bufs {
+        let cap_lit = format!("#x{:08x}", sb.cap);
+        st.vars.insert(
+            sb.cap_var.clone(),
+            (cap_lit, ProcValTy::Scalar(HostScalarTy::U32)),
+        );
+        let sym = format!("buf0_{}", sb.name);
+        let _ = writeln!(
+            vc.decls,
+            "(declare-const {sym} (Array (_ BitVec 32) {}))",
+            smt_sort(sb.elem_ty)
+        );
+        if sb.elem_ty.is_float() {
+            vc.uses_fp = true;
+        }
+        st.slices.insert(sb.name.clone(), (sym, sb.elem_ty));
+    }
+
+    if !target_tbl.is_empty() {
+        for fd in &target_tbl.fields {
+            let HostFieldTy::Scalar(cty) = fd.ty else {
+                continue;
+            };
+            if cty.is_float() {
+                vc.uses_fp = true;
+            }
+            let arr = format!("col0_{}", fd.name);
+            let _ = writeln!(
+                vc.decls,
+                "(declare-const {arr} (Array (_ BitVec 32) {}))",
+                smt_sort(cty)
+            );
+            vc.arr_bases
+                .insert(arr.clone(), BTreeSet::from([arr.clone()]));
+            if fd.fk_target.is_some() {
+                vc.trusted_fk_bases.insert(arr.clone());
+            }
+            if fd.domain.is_some() {
+                vc.trusted_domain_bases.insert(arr.clone());
+            }
+            if fd.has_range() {
+                vc.trusted_range_bases.insert(arr.clone());
+            }
+            st.cols.insert(fd.name.clone(), (arr, cty));
+        }
+    }
+
+    for ft in &spec.foreign_tables {
+        for ff in &ft.fields {
+            if ff.ty.is_float() {
+                vc.uses_fp = true;
+            }
+            let arr = format!("fk0_{}_{}_{}", ft.name.len(), ft.name, ff.name);
+            let _ = writeln!(
+                vc.decls,
+                "(declare-const {arr} (Array (_ BitVec 32) {}))",
+                smt_sort(ff.ty)
+            );
+            st.fks.insert((ft.name.clone(), ff.name.clone()), (arr, ff.ty));
+        }
+    }
+
+    (vc, st, model_vars)
+}
+
+pub fn prove_host_law_smt(
+    spec: &HostSpecModule,
+    law_def: &HostLawDef,
+) -> Result<HostObligationResult, String> {
+    let t0 = Instant::now();
+    let (mut vc, mut st, model_vars) = init_law_vc(spec, law_def);
+
+    if let Some(req) = &law_def.requires {
+        let req_s = vc.eval_expr(req, &st, "true");
+        st.pc = vc.bind_def("pc_req", "Bool", &req_s);
+        let vac_logic = if vc.uses_fp { "QF_ABVFP" } else { "QF_ABV" };
+        let vac_query = format!(
+            "(set-logic {vac_logic})\n{}(assert {})\n(check-sat)\n",
+            vc.decls, st.pc
+        );
+        match check_smtlib2_satisfiable(&vac_query) {
+            SmtProofOutcome::SatCounterexample { .. } => {}
+            SmtProofOutcome::UnsatProved { .. } => {
+                return Ok(HostObligationResult {
+                    name: format!("law:{}", law_def.name),
+                    proved: false,
+                    solver_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    detail: "VACUOUS_PRECONDITION: law requires is unsatisfiable (contradictory)"
+                        .to_string(),
+                });
+            }
+            SmtProofOutcome::SolverUnavailable => {
+                return Err("vacuity check unavailable: no SMT solver found".to_string());
+            }
+            SmtProofOutcome::SolverError { solver, detail } => {
+                return Err(format!("vacuity check failed ({solver}): {detail}"));
+            }
+        }
+    }
+
+    vc.exec_block(&law_def.body, &mut st);
+
+    let logic = if vc.uses_fp { "QF_ABVFP" } else { "QF_ABV" };
+    let n_obs = vc.obligations.len();
+    if n_obs == 0 {
+        return Ok(HostObligationResult {
+            name: format!("law:{}", law_def.name),
+            proved: true,
+            solver_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            detail: format!("unsat ({logic}, 0 obligations)"),
+        });
+    }
+
+    let all_viols: Vec<String> = vc.obligations.iter().map(|(_, s)| s.clone()).collect();
+    let disj = if all_viols.len() == 1 {
+        all_viols[0].clone()
+    } else {
+        format!("(or {})", all_viols.join(" "))
+    };
+    let full_query = format!("(set-logic {logic})\n{}(assert {disj})\n(check-sat)\n", vc.decls);
+
+    match run_smtlib2_query(&full_query) {
+        SmtProofOutcome::UnsatProved { solver } => Ok(HostObligationResult {
+            name: format!("law:{}", law_def.name),
+            proved: true,
+            solver_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            detail: format!(
+                "unsat ({solver} {logic}, unroll={}, {n_obs} law/safety obligations proved)",
+                law_def.unroll
+            ),
+        }),
+        SmtProofOutcome::SatCounterexample { .. } => {
+            for (label, sym) in vc.obligations.iter().rev() {
+                let get_vals = if model_vars.is_empty() {
+                    String::new()
+                } else {
+                    format!("(get-value ({}))\n", model_vars.join(" "))
+                };
+                let pin_q = format!(
+                    "(set-option :produce-models true)\n(set-logic {logic})\n{}(assert {sym})\n(check-sat)\n{get_vals}",
+                    vc.decls
+                );
+                if let SmtProofOutcome::SatCounterexample { model, .. } = run_smtlib2_query(&pin_q)
+                {
+                    let flat_model = flatten_model(&model);
+                    return Ok(HostObligationResult {
+                        name: format!("law:{}", law_def.name),
+                        proved: false,
+                        solver_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        detail: format!("COUNTEREXAMPLE [{label}]: {flat_model}"),
+                    });
+                }
+            }
+            Ok(HostObligationResult {
+                name: format!("law:{}", law_def.name),
+                proved: false,
+                solver_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                detail: "sat (law assertion or unroll bound violated)".to_string(),
+            })
+        }
+        SmtProofOutcome::SolverUnavailable => {
+            Err("SMT solver (bitwuzla/z3) unavailable".to_string())
+        }
+        SmtProofOutcome::SolverError { solver, detail } => Err(format!(
+            "SMT solver `{solver}` error on law `{}`: {detail}",
+            law_def.name
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use erminea_spec::host_proto::load_host_spec_sexp;
+
+    #[test]
+    fn host_law_inlines_calls_and_catches_functional_bug() {
+        let make_spec = |buggy: bool| {
+            let op = if buggy { "!=" } else { "==" };
+            format!(
+                r#"
+(host_spec law_kv_mini
+  (context pure (forbid alloc lock syscall))
+  (single_owner
+    (proc put_kv
+      (ctx pure)
+      (params (buf (mut_slice u8 len)) (len u32) (k u8) (v u8))
+      (returns void)
+      (requires {{ len == 4 }})
+      (set_slice buf 0 k)
+      (set_slice buf 1 v))
+    (proc get_kv
+      (ctx pure)
+      (params (buf (slice u8 len)) (len u32) (k u8) (out_v (out u8)))
+      (returns bool)
+      (requires {{ len == 4 }})
+      (set_out out_v 0)
+      (when {{ buf[0] {op} k }}
+        (set_out out_v {{ buf[1] }})
+        (return true))
+      (return false))
+    (law put_get_roundtrip
+      (unroll 2)
+      (params (k u8) (v u8))
+      (slice_buf buf u8 4)
+      (call put_kv buf 4 k v)
+      (var got u8 0)
+      (let ok bool {{ get_kv(buf, 4, k, got) }})
+      (assert {{ ok && got == v }}))))
+"#
+            )
+        };
+        let good = load_host_spec_sexp(&make_spec(false)).expect("parse good");
+        let rep_good = crate::host_proto_smt::prove_host_protocol_smt(&good).expect("prove good");
+        assert!(rep_good.all_proved, "expected good law proved: {rep_good:?}");
+
+        let bad = load_host_spec_sexp(&make_spec(true)).expect("parse bad");
+        let rep_bad = crate::host_proto_smt::prove_host_protocol_smt(&bad).expect("prove bad");
+        assert!(!rep_bad.all_proved, "expected buggy law rejected");
+        let law_ob = rep_bad
+            .obligations
+            .iter()
+            .find(|o| o.name == "law:put_get_roundtrip")
+            .expect("law obligation");
+        assert!(!law_ob.proved);
+        assert!(law_ob.detail.contains("COUNTEREXAMPLE [law_assertion]"));
+    }
+
+    #[test]
+    fn kv_page_laws_kill_functional_mutations() {
+        let src = include_str!("../../../../examples/erminea_kv/spec/kv_page.spec.ermn");
+        let base = load_host_spec_sexp(src).expect("parse kv_page");
+        let rep = crate::host_proto_smt::prove_host_protocol_smt(&base).expect("prove kv_page");
+        assert!(rep.all_proved, "expected kv_page base spec proved: {rep:?}");
+
+        let mutations = [
+            (
+                "M1a_delete_skip_shift",
+                "      (let tail_cnt u32 { (slot_count - found_idx) - 1 })",
+                "      (let tail_cnt u32 0)",
+            ),
+            (
+                "M2_put_forget_free_end",
+                "        (write_u16_le page 6 { to_u16(new_off) })\n        (write_u32_le page 12 lsn)\n        (return ST_OK))",
+                "        (write_u32_le page 12 lsn)\n        (return ST_OK))",
+            ),
+            (
+                "M3_put_swap_key_val",
+                "        (copy_slice page new_off key 0 key_len)\n        (copy_slice page { new_off + key_len } val 0 val_len)",
+                "        (copy_slice page new_off val 0 val_len)\n        (copy_slice page { new_off + val_len } key 0 key_len)",
+            ),
+            (
+                "M4a_key_eq_drop_i",
+                "(when { read_u8(page, rec_off + i) != read_u8(key, i) } (return false))",
+                "(when { read_u8(page, rec_off) != read_u8(key, i) } (return false))",
+            ),
+        ];
+        for (name, old, new) in mutations {
+            assert_eq!(src.matches(old).count(), 1, "mutation target `{name}`");
+            let msrc = src.replace(old, new);
+            let mspec = load_host_spec_sexp(&msrc).expect("parse mutated kv_page");
+            let mrep =
+                crate::host_proto_smt::prove_host_protocol_smt(&mspec).expect("prove mutated");
+            assert!(
+                !mrep.all_proved,
+                "expected mutation `{name}` to be rejected by kv_page laws"
+            );
+        }
+    }
 
     #[test]
     fn cond_definite_assignment_and_pure_helper_in_ensures() {

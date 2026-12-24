@@ -1057,6 +1057,7 @@ fn emit_proc_stmts_c(
             ProcStmt::Continue => {
                 let _ = writeln!(out, "{pad}continue;");
             }
+            ProcStmt::Assert(_) => unreachable!("assert is law-only"),
             ProcStmt::Return(ret_opt) => match (ret_opt, proc_def.ret_ty) {
                 (Some(ret_e), ProcRetTy::Scalar(rty)) => {
                     let mut pre = String::new();

@@ -6,7 +6,7 @@
 //! 3. **Missing `ensures`, dead return paths, and tautological action guards** (advisory)
 
 use crate::action_smt::{emit_action_pre_decls, SmtTranslateCtx};
-use crate::host_proc_smt::build_proc_probe_vc;
+use crate::host_proc_smt::{build_law_probe_vc, build_proc_probe_vc};
 use crate::host_proto_smt::probe_protocol_steps_smt;
 use crate::smt_util::flatten_model;
 use crate::{check_smtlib2_satisfiable, run_smtlib2_query, SmtProofOutcome};
@@ -235,6 +235,86 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
             items.extend(p_items);
             vacuous_count += p_vac;
             advisory_count += p_adv;
+        }
+        let per_law = crate::par_map_ordered(&so.laws, |law_def| -> Result<(Vec<ProbeItemReport>, usize, usize), String> {
+            let mut local_items = Vec::new();
+            let mut local_vac = 0usize;
+            let mut local_adv = 0usize;
+            let lvc = build_law_probe_vc(spec, law_def);
+            let law_name = format!("law::{}", law_def.name);
+            match eval_probe_outcome(
+                run_smtlib2_query(&lvc.vac_query),
+                &format!("probing law `{}`", law_def.name),
+                |wit| ProbeItemReport {
+                    name: law_name.clone(),
+                    kind: "law_precondition".to_string(),
+                    status: "satisfiable".to_string(),
+                    witness: wit,
+                    detail: format!("law precondition satisfiable ({})", lvc.logic),
+                },
+                || ProbeItemReport {
+                    name: law_name.clone(),
+                    kind: "law_precondition".to_string(),
+                    status: "vacuous".to_string(),
+                    witness: None,
+                    detail: "law requires precondition is unsatisfiable (contradictory)".to_string(),
+                },
+            )? {
+                Ok(item) => local_items.push(item),
+                Err(item) => {
+                    local_vac += 1;
+                    local_items.push(item);
+                    return Ok((local_items, local_vac, local_adv));
+                }
+            }
+            let mut any_reachable = false;
+            for (ai, aq) in lvc.assert_reach_queries.iter().enumerate() {
+                match check_smtlib2_satisfiable(aq) {
+                    SmtProofOutcome::SatCounterexample { .. } => {
+                        any_reachable = true;
+                    }
+                    SmtProofOutcome::UnsatProved { .. } => {
+                        local_adv += 1;
+                        local_items.push(ProbeItemReport {
+                            name: format!("{law_name}::assert#{ai}"),
+                            kind: "law_assert".to_string(),
+                            status: "unreachable_law_assert".to_string(),
+                            witness: None,
+                            detail: format!("law assertion #{ai} is unreachable under requires"),
+                        });
+                    }
+                    SmtProofOutcome::SolverUnavailable => {
+                        return Err("SMT solver (bitwuzla/z3) unavailable".to_string());
+                    }
+                    SmtProofOutcome::SolverError { solver, detail } => {
+                        local_adv += 1;
+                        local_items.push(ProbeItemReport {
+                            name: format!("{law_name}::assert#{ai}"),
+                            kind: "law_assert".to_string(),
+                            status: "probe_error".to_string(),
+                            witness: None,
+                            detail: format!("solver `{solver}` error checking law assert #{ai}: {detail}"),
+                        });
+                    }
+                }
+            }
+            if !lvc.assert_reach_queries.is_empty() && !any_reachable {
+                local_vac += 1;
+                local_items.push(ProbeItemReport {
+                    name: law_name,
+                    kind: "law_assert".to_string(),
+                    status: "vacuous".to_string(),
+                    witness: None,
+                    detail: "no assertion site in law is reachable under requires".to_string(),
+                });
+            }
+            Ok((local_items, local_vac, local_adv))
+        });
+        for res in per_law {
+            let (l_items, l_vac, l_adv) = res?;
+            items.extend(l_items);
+            vacuous_count += l_vac;
+            advisory_count += l_adv;
         }
     }
 

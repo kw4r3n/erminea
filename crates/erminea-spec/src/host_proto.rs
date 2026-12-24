@@ -6,8 +6,8 @@
 
 use crate::ast::{parse_domain_decl, ColDomain};
 use crate::host_proc::{
-    parse_foreign_table, parse_host_const, parse_host_proc, HostConstDef, HostConstVal,
-    HostForeignTableDef, HostProcDef,
+    parse_foreign_table, parse_host_const, parse_host_law, parse_host_proc, HostConstDef,
+    HostConstVal, HostForeignTableDef, HostLawDef, HostProcDef,
 };
 use crate::sexp::{collect_spliced_decls, collect_spliced_decls_tracked, parse_sexp_single, Sexp};
 use std::collections::BTreeMap;
@@ -487,6 +487,7 @@ pub struct HostSingleOwnerDef {
     pub target_table: String,
     pub passes: Vec<HostPassDef>,
     pub procs: Vec<HostProcDef>,
+    pub laws: Vec<HostLawDef>,
 }
 
 impl HostSingleOwnerDef {
@@ -1334,6 +1335,7 @@ fn parse_host_single_owner(
     let mut target_table = None;
     let mut passes = Vec::new();
     let mut procs = Vec::new();
+    let mut laws = Vec::new();
     let tbl_opt = if table.is_empty() { None } else { Some(table) };
 
     for (item_origin, item) in clauses {
@@ -1367,7 +1369,30 @@ fn parse_host_single_owner(
             "proc" => {
                 let pr =
                     parse_host_proc(il, table, foreign_tables, consts, &procs).map_err(wrap)?;
+                if passes.iter().any(|p: &HostPassDef| p.name == pr.name)
+                    || procs.iter().any(|p: &HostProcDef| p.name == pr.name)
+                    || laws.iter().any(|l: &HostLawDef| l.name == pr.name)
+                {
+                    return Err(wrap(format!(
+                        "duplicate proc/pass/law name `{}` in `single_owner`",
+                        pr.name
+                    )));
+                }
                 procs.push(pr);
+            }
+            "law" => {
+                let lw =
+                    parse_host_law(il, table, foreign_tables, consts, &procs).map_err(wrap)?;
+                if passes.iter().any(|p: &HostPassDef| p.name == lw.name)
+                    || procs.iter().any(|p: &HostProcDef| p.name == lw.name)
+                    || laws.iter().any(|l: &HostLawDef| l.name == lw.name)
+                {
+                    return Err(wrap(format!(
+                        "duplicate law/proc/pass name `{}` in `single_owner`",
+                        lw.name
+                    )));
+                }
+                laws.push(lw);
             }
             other => {
                 return Err(wrap(format!("unknown single_owner clause `{other}`")));
@@ -1387,9 +1412,9 @@ fn parse_host_single_owner(
         ));
     }
 
-    if passes.is_empty() && procs.is_empty() {
+    if passes.is_empty() && procs.is_empty() && laws.is_empty() {
         return Err(so_head.err(
-            "`(single_owner ...)` requires at least one `(pass ...)` or `(proc ...)`",
+            "`(single_owner ...)` requires at least one `(pass ...)`, `(proc ...)`, or `(law ...)`",
         ));
     }
 
@@ -1397,6 +1422,7 @@ fn parse_host_single_owner(
         target_table: resolved_target,
         passes,
         procs,
+        laws,
     })
 }
 

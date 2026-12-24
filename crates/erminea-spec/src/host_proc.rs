@@ -737,6 +737,25 @@ pub enum ProcStmt {
     Break,
     Continue,
     Return(Option<ProcExpr>),
+    Assert(ProcExpr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostLawSliceBuf {
+    pub name: String,
+    pub elem_ty: HostScalarTy,
+    pub cap: u32,
+    pub cap_var: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostLawDef {
+    pub name: String,
+    pub unroll: u32,
+    pub params: Vec<ProcParamDef>,
+    pub slice_bufs: Vec<HostLawSliceBuf>,
+    pub requires: Option<ProcExpr>,
+    pub body: Vec<ProcStmt>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -892,24 +911,26 @@ struct TypeScope<'a> {
     vars: BTreeMap<String, (ProcValTy, bool)>,
     ret_ty: ProcRetTy,
     loop_depth: usize,
+    is_law: bool,
 }
 
 impl<'a> TypeScope<'a> {
     fn has_col_read(&self, col: &str) -> bool {
-        self.reads.iter().any(|c| c == col) || self.writes.iter().any(|c| c == col)
+        self.is_law || self.reads.iter().any(|c| c == col) || self.writes.iter().any(|c| c == col)
     }
 
     fn has_col_write(&self, col: &str) -> bool {
-        self.writes.iter().any(|c| c == col)
+        self.is_law || self.writes.iter().any(|c| c == col)
     }
 
     fn has_fk_read(&self, ft: &str, fld: &str) -> bool {
-        self.fk_reads.iter().any(|(t, f)| t == ft && f == fld)
+        self.is_law
+            || self.fk_reads.iter().any(|(t, f)| t == ft && f == fld)
             || self.fk_writes.iter().any(|(t, f)| t == ft && f == fld)
     }
 
     fn has_fk_write(&self, ft: &str, fld: &str) -> bool {
-        self.fk_writes.iter().any(|(t, f)| t == ft && f == fld)
+        self.is_law || self.fk_writes.iter().any(|(t, f)| t == ft && f == fld)
     }
 
     fn find_foreign(&self, ft: &str) -> Result<&'a HostForeignTableDef, String> {
@@ -1164,6 +1185,7 @@ pub fn parse_host_proc(
         vars: BTreeMap::new(),
         ret_ty,
         loop_depth: 0,
+        is_law: false,
     };
     if !table.name.is_empty() {
         scope.vars.insert(
@@ -1263,6 +1285,276 @@ pub fn parse_host_proc(
     })
 }
 
+fn body_has_assert(stmts: &[ProcStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        ProcStmt::Assert(_) => true,
+        ProcStmt::When { body, .. } | ProcStmt::For { body, .. } => body_has_assert(body),
+        ProcStmt::IfStmt {
+            then_body,
+            else_body,
+            ..
+        } => body_has_assert(then_body) || body_has_assert(else_body),
+        _ => false,
+    })
+}
+
+pub fn parse_host_law(
+    list: &[Sexp],
+    table: &HostTableDef,
+    foreign_tables: &[HostForeignTableDef],
+    consts: &[HostConstDef],
+    prior_procs: &[HostProcDef],
+) -> Result<HostLawDef, String> {
+    let name = list.get(1).ok_or("expected law name")?.as_atom()?.to_string();
+    validate_c_ident(&name, "law")?;
+    let mut unroll: u32 = 8;
+    let mut seen_unroll = false;
+    let mut params = Vec::new();
+    let mut slice_bufs = Vec::new();
+    let mut raw_req = None;
+    let mut raw_stmts = Vec::new();
+    let mut seen_names = Vec::new();
+
+    for cl in &list[2..] {
+        let l = cl.as_list()?;
+        let head = l.first().ok_or("empty law clause")?.as_atom()?;
+        match head {
+            "unroll" => {
+                if l.len() != 2 {
+                    return Err(format!("`(unroll <K>)` expects 1 integer in law `{name}`"));
+                }
+                if seen_unroll {
+                    return Err(format!("duplicate `(unroll ...)` clause in law `{name}`"));
+                }
+                let k: u32 = l[1]
+                    .as_atom()?
+                    .parse()
+                    .map_err(|e| format!("bad unroll count in law `{name}`: {e}"))?;
+                if k == 0 || k > 64 {
+                    return Err(format!(
+                        "`(unroll {k})` in law `{name}` must be in 1..=64"
+                    ));
+                }
+                unroll = k;
+                seen_unroll = true;
+            }
+            "params" => {
+                for p in &l[1..] {
+                    let pl = p.as_list()?;
+                    if pl.len() != 2 {
+                        return Err(format!("expected `(<param> <ty>)` in law `{name}`"));
+                    }
+                    let pname = pl[0].as_atom()?.to_string();
+                    validate_c_ident(&pname, &format!("parameter of law `{name}`"))?;
+                    if is_reserved_proc_ident(&pname) {
+                        return Err(format!("parameter `{pname}` in law `{name}` is reserved"));
+                    }
+                    if seen_names.contains(&pname) {
+                        return Err(format!("duplicate parameter or buffer `{pname}` in law `{name}`"));
+                    }
+                    if table.find_field(&pname).is_some() {
+                        return Err(format!(
+                            "parameter `{pname}` in law `{name}` collides with table column `{pname}`"
+                        ));
+                    }
+                    if consts.iter().any(|c| c.name == pname) {
+                        return Err(format!(
+                            "parameter `{pname}` in law `{name}` shadows const `{pname}`"
+                        ));
+                    }
+                    seen_names.push(pname.clone());
+                    let pty = if let Ok(at) = pl[1].as_atom() {
+                        ProcParamTy::Scalar(ProcValTy::parse(at)?)
+                    } else {
+                        let sl = pl[1].as_list()?;
+                        let tag = sl.first().ok_or("empty param type")?.as_atom()?;
+                        if (tag == "slice" || tag == "mut_slice") && sl.len() == 3 {
+                            let elem = HostScalarTy::parse(sl[1].as_atom()?)?;
+                            let len_param = sl[2].as_atom()?.to_string();
+                            if tag == "slice" {
+                                ProcParamTy::Slice { elem, len_param }
+                            } else {
+                                ProcParamTy::MutSlice { elem, len_param }
+                            }
+                        } else {
+                            return Err(format!(
+                                "law `{name}` parameter `{pname}` supports `<scalar_ty>`, `bool`, `(slice <ty> <len>)`, or `(mut_slice <ty> <len>)` (not `(out ...)`)"
+                            ));
+                        }
+                    };
+                    params.push(ProcParamDef { name: pname, ty: pty });
+                }
+            }
+            "slice_buf" => {
+                if l.len() != 4 {
+                    return Err(format!(
+                        "expected `(slice_buf <name> <elem_ty> <cap_expr>)` in law `{name}`"
+                    ));
+                }
+                let bname = l[1].as_atom()?.to_string();
+                validate_c_ident(&bname, &format!("slice_buf of law `{name}`"))?;
+                if is_reserved_proc_ident(&bname) {
+                    return Err(format!("slice_buf `{bname}` in law `{name}` is reserved"));
+                }
+                if seen_names.contains(&bname) {
+                    return Err(format!(
+                        "duplicate parameter or slice_buf `{bname}` in law `{name}`"
+                    ));
+                }
+                if table.find_field(&bname).is_some() {
+                    return Err(format!(
+                        "slice_buf `{bname}` in law `{name}` collides with table column `{bname}`"
+                    ));
+                }
+                if consts.iter().any(|c| c.name == bname) {
+                    return Err(format!(
+                        "slice_buf `{bname}` in law `{name}` shadows const `{bname}`"
+                    ));
+                }
+                let elem_ty = HostScalarTy::parse(l[2].as_atom()?)?;
+                let cap_i = eval_const_int_sexp(&l[3], consts, &format!("{name}.{bname}"))?;
+                if !(1..=65536).contains(&cap_i) {
+                    return Err(format!(
+                        "`slice_buf {bname}` capacity `{cap_i}` in law `{name}` must be in 1..=65536"
+                    ));
+                }
+                seen_names.push(bname.clone());
+                let cap_var = format!("__cap_{bname}");
+                slice_bufs.push(HostLawSliceBuf {
+                    name: bname,
+                    elem_ty,
+                    cap: cap_i as u32,
+                    cap_var,
+                });
+            }
+            "requires" => {
+                if l.len() != 2 {
+                    return Err(format!("`(requires <expr>)` expects 1 expression in law `{name}`"));
+                }
+                if raw_req.is_some() {
+                    return Err(format!("duplicate `(requires ...)` clause in law `{name}`"));
+                }
+                raw_req = Some(&l[1]);
+            }
+            "let" | "var" | "set_var" | "set_col" | "set_fk" | "set_slice" | "copy_slice"
+            | "fill_slice" | "call" | "when" | "if_stmt" | "cond" | "match" | "for"
+            | "break" | "continue" | "return" | "assert" => {
+                raw_stmts.push(l);
+            }
+            other if ByteCodecOp::parse_writer(other).is_some() => {
+                raw_stmts.push(l);
+            }
+            other => return Err(format!("unknown clause or statement `{other}` in law `{name}`")),
+        }
+    }
+
+    let empty_uses = [];
+    let empty_cols = [];
+    let empty_fks = [];
+    let mut scope = TypeScope {
+        table,
+        foreign_tables,
+        consts,
+        prior_procs,
+        uses: &empty_uses,
+        reads: &empty_cols,
+        writes: &empty_cols,
+        fk_reads: &empty_fks,
+        fk_writes: &empty_fks,
+        slices: BTreeMap::new(),
+        outs: BTreeMap::new(),
+        vars: BTreeMap::new(),
+        ret_ty: ProcRetTy::Void,
+        loop_depth: 0,
+        is_law: true,
+    };
+    if !table.name.is_empty() {
+        scope.vars.insert(
+            "table_cap".to_string(),
+            (ProcValTy::Scalar(HostScalarTy::U32), false),
+        );
+    }
+    for p in &params {
+        match &p.ty {
+            ProcParamTy::Scalar(s) => {
+                scope.vars.insert(p.name.clone(), (*s, false));
+            }
+            ProcParamTy::OutScalar(_) => unreachable!(),
+            ProcParamTy::Slice { elem, len_param } => {
+                scope.slices.insert(
+                    p.name.clone(),
+                    SliceInfo {
+                        elem_ty: *elem,
+                        len_param: len_param.clone(),
+                        is_mut: false,
+                    },
+                );
+            }
+            ProcParamTy::MutSlice { elem, len_param } => {
+                scope.slices.insert(
+                    p.name.clone(),
+                    SliceInfo {
+                        elem_ty: *elem,
+                        len_param: len_param.clone(),
+                        is_mut: true,
+                    },
+                );
+            }
+        }
+    }
+    for sb in &slice_bufs {
+        scope.vars.insert(
+            sb.cap_var.clone(),
+            (ProcValTy::Scalar(HostScalarTy::U32), false),
+        );
+        scope.slices.insert(
+            sb.name.clone(),
+            SliceInfo {
+                elem_ty: sb.elem_ty,
+                len_param: sb.cap_var.clone(),
+                is_mut: true,
+            },
+        );
+    }
+    for (sl_nm, info) in &scope.slices {
+        match scope.vars.get(&info.len_param) {
+            Some((ProcValTy::Scalar(HostScalarTy::U32), _)) => {}
+            _ => {
+                return Err(format!(
+                    "slice parameter `{sl_nm}` in law `{name}` requires input length/capacity parameter `{}` of type `u32`",
+                    info.len_param
+                ))
+            }
+        }
+    }
+
+    let requires = if let Some(rq) = raw_req {
+        let e = parse_proc_expr(rq, &scope, None)?;
+        e.expect_bool()
+            .map_err(|err| format!("in `requires` of law `{name}`: {err}"))?;
+        Some(e)
+    } else {
+        None
+    };
+
+    let mut match_seq = 0usize;
+    let body = parse_stmt_block(&raw_stmts, &mut scope, &name, &mut match_seq)?;
+    if !body_has_assert(&body) {
+        return Err(format!(
+            "law `{name}` must contain at least one `(assert <bool_expr>)` statement"
+        ));
+    }
+
+    Ok(HostLawDef {
+        name,
+        unroll,
+        params,
+        slice_bufs,
+        requires,
+        body,
+    })
+}
+
 fn validate_proc_call<'a>(
     callee_nm: &str,
     raw_args: &[Sexp],
@@ -1276,7 +1568,7 @@ fn validate_proc_call<'a>(
     })?;
 
     for cap in &callee.uses {
-        if !scope.uses.contains(cap) {
+        if !scope.is_law && !scope.uses.contains(cap) {
             return Err(format!(
                 "CapabilityViolation: `{caller_nm}` calls `{callee_nm}` which uses {:?}, missing from `{caller_nm}` `(use ...)`",
                 cap
@@ -2130,6 +2422,22 @@ fn parse_stmt_block(
                     ));
                 }
                 out.push(ProcStmt::Continue);
+            }
+            "assert" => {
+                if !scope.is_law {
+                    return Err(format!(
+                        "`(assert ...)` is only valid inside `(law ...)` blocks, not `{proc_name}`"
+                    ));
+                }
+                if l.len() != 2 {
+                    return Err(format!(
+                        "expected `(assert <bool_expr>)` in law `{proc_name}`"
+                    ));
+                }
+                let cond = parse_proc_expr(&l[1], scope, None)?;
+                cond.expect_bool()
+                    .map_err(|err| format!("in `(assert ...)` of law `{proc_name}`: {err}"))?;
+                out.push(ProcStmt::Assert(cond));
             }
             "return" => match scope.ret_ty {
                 ProcRetTy::Void => {

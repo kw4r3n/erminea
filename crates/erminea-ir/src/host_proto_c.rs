@@ -199,6 +199,7 @@ fn emit_unemitted_bridge_tables_c11(
         target_table: String::new(),
         passes: Vec::new(),
         procs: Vec::new(),
+        laws: Vec::new(),
     };
     for tbl in unemitted_bridge_tables(spec, emitted_tables) {
         let mode = if sched.table_name == tbl.name {

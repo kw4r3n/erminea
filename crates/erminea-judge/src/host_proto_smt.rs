@@ -1,7 +1,7 @@
 //! Bitwuzla `QF_BV` / `QF_ABVFP` formal host-protocol, single-owner `restrict` frame-isolation,
 //! and bounded imperative `(proc ...)` prover.
 
-use crate::host_proc_smt::prove_host_proc_smt;
+use crate::host_proc_smt::{prove_host_law_smt, prove_host_proc_smt};
 use crate::smt_util::{flatten_model, smt_or_all as smt_or};
 use crate::{check_smtlib2_satisfiable, run_smtlib2_query, SmtProofOutcome};
 use erminea_spec::host_proto::{
@@ -230,8 +230,13 @@ fn prove_single_owner_smt(
     if !so.has_target_table() {
         let proc_results =
             crate::par_map_ordered(&so.procs, |proc_def| prove_host_proc_smt(spec, proc_def));
-        let mut obligations = Vec::with_capacity(proc_results.len());
+        let mut obligations = Vec::with_capacity(proc_results.len() + so.laws.len());
         for res in proc_results {
+            obligations.push(res?);
+        }
+        let law_results =
+            crate::par_map_ordered(&so.laws, |law_def| prove_host_law_smt(spec, law_def));
+        for res in law_results {
             obligations.push(res?);
         }
         let all_proved = !obligations.is_empty() && obligations.iter().all(|o| o.proved);
@@ -288,6 +293,10 @@ fn prove_single_owner_smt(
     let proc_results =
         crate::par_map_ordered(&so.procs, |proc_def| prove_host_proc_smt(spec, proc_def));
     for res in proc_results {
+        obligations.push(res?);
+    }
+    let law_results = crate::par_map_ordered(&so.laws, |law_def| prove_host_law_smt(spec, law_def));
+    for res in law_results {
         obligations.push(res?);
     }
 
