@@ -11,5 +11,6 @@ path = "src/main.rs"
 [dependencies]
 erminea-spec.workspace = true
 erminea-ctrl.workspace = true
+erminea-lens.workspace = true
 erminea-ir.workspace = true
 erminea-judge.workspace = true

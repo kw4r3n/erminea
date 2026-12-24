@@ -42,6 +42,7 @@ pub enum ManifestTarget {
     HostC(HostCTarget),
     HostWasm(HostWasmTarget),
     CtrlC(CtrlCTarget),
+    LensC(LensCTarget),
     UmbrellaC(UmbrellaCTarget),
     Bundle(BundleTarget),
 }
@@ -91,6 +92,12 @@ pub struct HostWasmTarget {
 #[derive(Debug, Clone)]
 pub struct CtrlCTarget {
     pub ctrl: String,
+    pub out: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LensCTarget {
+    pub lens: String,
     pub out: String,
 }
 
@@ -305,6 +312,11 @@ pub fn load_project_manifest(manifest_path: &Path) -> Result<ProjectManifest, St
                 let t = parse_ctrl_c_target(clause, args)?;
                 register_output(&t.out, clause)?;
                 ManifestTarget::CtrlC(t)
+            }
+            "lens_c" => {
+                let t = parse_lens_c_target(clause, args)?;
+                register_output(&t.out, clause)?;
+                ManifestTarget::LensC(t)
             }
             "umbrella_c" => {
                 let t = parse_umbrella_c_target(clause, args)?;
@@ -528,6 +540,32 @@ fn parse_ctrl_c_target(node: &Sexp, args: &[Sexp]) -> Result<CtrlCTarget, String
     Ok(CtrlCTarget { ctrl, out })
 }
 
+fn parse_lens_c_target(node: &Sexp, args: &[Sexp]) -> Result<LensCTarget, String> {
+    let Some(lens_node) = args.first() else {
+        return Err(node.err("expected `(lens_c \"<lens>\" (out \"<hdr>\"))`"));
+    };
+    let lens = parse_nonempty_str(lens_node, "lens_c source")?;
+    let mut out = None;
+    for sub in &args[1..] {
+        let items = sub.as_list()?;
+        let Some(head) = items.first() else {
+            return Err(sub.err("empty `(lens_c ...)` clause"));
+        };
+        let rest = &items[1..];
+        match head.as_atom()? {
+            "out" => {
+                if rest.len() != 1 {
+                    return Err(sub.err("expected `(out \"<path>\")`"));
+                }
+                out = Some(parse_nonempty_str(&rest[0], "out")?);
+            }
+            other => return Err(sub.err(format!("unknown `(lens_c ...)` clause `{other}`"))),
+        }
+    }
+    let out = out.ok_or_else(|| node.err("`(lens_c ...)` requires `(out \"<hdr>\")`"))?;
+    Ok(LensCTarget { lens, out })
+}
+
 fn parse_umbrella_c_target(node: &Sexp, args: &[Sexp]) -> Result<UmbrellaCTarget, String> {
     let mut out = None;
     let mut includes = Vec::new();
@@ -693,6 +731,9 @@ pub fn referenced_check_paths(manifest: &ProjectManifest) -> Vec<PathBuf> {
             }
             ManifestTarget::CtrlC(c) => {
                 set.insert(resolve_rel(&manifest.base_dir, &c.ctrl));
+            }
+            ManifestTarget::LensC(l) => {
+                set.insert(resolve_rel(&manifest.base_dir, &l.lens));
             }
             ManifestTarget::Bundle(b) => {
                 set.insert(resolve_rel(&manifest.base_dir, &b.spec));
@@ -1016,6 +1057,41 @@ fn sync_host_wasm(
     }))
 }
 
+fn sync_lens_c(
+    base_dir: &Path,
+    target: &LensCTarget,
+    opts: SyncOptions,
+) -> Result<JsonValue, String> {
+    let lens_path = resolve_rel(base_dir, &target.lens);
+    let out_path = resolve_rel(base_dir, &target.out);
+    let (checked, hdr, proof) = crate::compile_and_prove_lens_path(&lens_path)?;
+    if opts.check_only {
+        check_file_matches_bytes(&out_path, hdr.as_bytes(), "lens C11 header")?;
+        return Ok(json_val!({
+            "kind": "lens_c",
+            "experimental": true,
+            "lens": target.lens,
+            "out": target.out,
+            "status": "up_to_date",
+            "verification": "qf_abv_disjoint_and_quotient",
+            "smt_verified": true,
+            "lenses": checked.summary.lenses,
+            "alt_pair_checks": proof.alt_pair_checks,
+        }));
+    }
+    let updated = write_bytes_atomic_if_changed(&out_path, hdr.as_bytes())?;
+    Ok(json_val!({
+        "kind": "lens_c",
+        "experimental": true,
+        "lens": target.lens,
+        "out": target.out,
+        "status": if updated { "updated" } else { "unchanged" },
+        "verification": "qf_abv_disjoint_and_quotient",
+        "smt_verified": true,
+        "bytes": hdr.len(),
+    }))
+}
+
 fn sync_ctrl_c(
     base_dir: &Path,
     target: &CtrlCTarget,
@@ -1311,6 +1387,7 @@ pub fn sync_project(path_arg: &Path, opts: SyncOptions) -> Result<(bool, JsonVal
             ManifestTarget::HostC(t) => sync_host_c(&manifest.base_dir, t, opts),
             ManifestTarget::HostWasm(t) => sync_host_wasm(&manifest.base_dir, t, opts),
             ManifestTarget::CtrlC(t) => sync_ctrl_c(&manifest.base_dir, t, opts),
+            ManifestTarget::LensC(t) => sync_lens_c(&manifest.base_dir, t, opts),
             ManifestTarget::UmbrellaC(t) => sync_umbrella_c(&manifest.base_dir, t, opts),
             ManifestTarget::Bundle(t) => sync_bundle(&manifest.base_dir, t, forbid_assumed, opts),
         };

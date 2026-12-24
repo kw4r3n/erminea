@@ -370,6 +370,18 @@ fn tool_definitions() -> Vec<JsonValue> {
             },
         }),
         json_val!({
+            "name": "erminea_emit_lens_c",
+            "description": "[Experimental] Verify a `.lens.ermn` bounded quotient lens spec with Bitwuzla QF_ABV and emit a freestanding C11 single header.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lens_path": { "type": "string" },
+                    "out_path": { "type": "string" },
+                },
+                "required": ["lens_path", "out_path"],
+            },
+        }),
+        json_val!({
             "name": "erminea_autotune_host",
             "description": "Synthesize and benchmark candidate host layouts and loop schedules (synthetic C11 or live app via header_out + bench_cmd + metric).",
             "inputSchema": {
@@ -523,6 +535,7 @@ fn call_tool(name: &str, args: &JsonValue) -> (JsonValue, bool) {
         "erminea_emit_actions_c" => tool_emit_actions_c(args),
         "erminea_emit_host_c" => tool_emit_host_c(args),
         "erminea_emit_ctrl_c" => tool_emit_ctrl_c(args),
+        "erminea_emit_lens_c" => tool_emit_lens_c(args),
         "erminea_autotune_host" => tool_autotune_host(args),
         "erminea_canon_sexp" => tool_canon_sexp(args),
         "erminea_fmt" => tool_fmt(args),
@@ -615,6 +628,45 @@ fn tool_probe(args: &JsonValue) -> (JsonValue, bool) {
         }
         Err(e) => err_payload(e),
     }
+}
+
+fn tool_emit_lens_c(args: &JsonValue) -> (JsonValue, bool) {
+    let lens_path = match require_str(args, "lens_path") {
+        Ok(s) => s,
+        Err(e) => return err_payload(e),
+    };
+    let out_path = match require_str(args, "out_path") {
+        Ok(s) => s,
+        Err(e) => return err_payload(e),
+    };
+    if let Err(e) = crate::reject_source_output_path(out_path) {
+        return err_payload(e);
+    }
+    let (checked, hdr, proof) = match crate::compile_and_prove_lens_path(Path::new(lens_path)) {
+        Ok(triple) => triple,
+        Err(e) => return err_payload(e),
+    };
+    if let Err(e) = write_lockfile(out_path, &hdr) {
+        return err_payload(e);
+    }
+    (
+        json_val!({
+            "ok": true,
+            "kind": "lens",
+            "experimental": true,
+            "verification": "qf_abv_disjoint_and_quotient",
+            "smt_verified": true,
+            "out_path": out_path,
+            "bytes": hdr.len(),
+            "lenses": checked.summary.lenses,
+            "quotients": checked.summary.quotients,
+            "alts": checked.summary.alts,
+            "max_wire_bytes": checked.summary.max_wire_bytes,
+            "quotient_checks": proof.quotient_checks,
+            "alt_pair_checks": proof.alt_pair_checks,
+        }),
+        false,
+    )
 }
 
 fn tool_emit_ctrl_c(args: &JsonValue) -> (JsonValue, bool) {

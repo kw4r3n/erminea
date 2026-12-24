@@ -24,6 +24,7 @@ fn collect_check_files_rec(
     p: &Path,
     spec_out: &mut Vec<PathBuf>,
     ctrl_out: &mut Vec<PathBuf>,
+    lens_out: &mut Vec<PathBuf>,
     fmt_out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     if p.is_file() {
@@ -36,12 +37,14 @@ fn collect_check_files_rec(
             if crate::sync_proj::is_manifest_file(p) {
                 let manifest = crate::sync_proj::load_project_manifest(p)?;
                 for ref_path in crate::sync_proj::referenced_check_paths(&manifest) {
-                    collect_check_files_rec(&ref_path, spec_out, ctrl_out, fmt_out)?;
+                    collect_check_files_rec(&ref_path, spec_out, ctrl_out, lens_out, fmt_out)?;
                 }
                 return Ok(());
             }
             if name.ends_with(".ctrl.ermn") || name.ends_with(".ctrl.sexp") {
                 ctrl_out.push(pb);
+            } else if name.ends_with(".lens.ermn") || name.ends_with(".lens.sexp") {
+                lens_out.push(pb);
             } else if !name.ends_with(".sched.ermn") && !name.ends_with(".sched.sexp") {
                 spec_out.push(pb);
             }
@@ -68,12 +71,14 @@ fn collect_check_files_rec(
         };
         if ft.is_dir() {
             if !is_skipped_walk_dir(name) {
-                collect_check_files_rec(&path, spec_out, ctrl_out, fmt_out)?;
+                collect_check_files_rec(&path, spec_out, ctrl_out, lens_out, fmt_out)?;
             }
         } else if ft.is_file() && (name.ends_with(".ermn") || name.ends_with(".sexp")) {
             fmt_out.push(path.clone());
             if name.contains(".ctrl.") {
                 ctrl_out.push(path);
+            } else if name.contains(".lens.") {
+                lens_out.push(path);
             } else if name.contains(".spec.") {
                 spec_out.push(path);
             }
@@ -155,18 +160,27 @@ pub(crate) fn check_paths_report(
     };
     let mut spec_files = Vec::new();
     let mut ctrl_files = Vec::new();
+    let mut lens_files = Vec::new();
     let mut fmt_files = Vec::new();
     for r in roots {
-        collect_check_files_rec(Path::new(r), &mut spec_files, &mut ctrl_files, &mut fmt_files)?;
+        collect_check_files_rec(
+            Path::new(r),
+            &mut spec_files,
+            &mut ctrl_files,
+            &mut lens_files,
+            &mut fmt_files,
+        )?;
     }
     spec_files.sort();
     spec_files.dedup();
     ctrl_files.sort();
     ctrl_files.dedup();
+    lens_files.sort();
+    lens_files.dedup();
     fmt_files.sort();
     fmt_files.dedup();
-    if spec_files.is_empty() && ctrl_files.is_empty() {
-        return Err("no `*.spec.ermn`, `*.spec.sexp`, `*.ctrl.ermn`, or `*.ctrl.sexp` files found in target path(s)".to_string());
+    if spec_files.is_empty() && ctrl_files.is_empty() && lens_files.is_empty() {
+        return Err("no `*.spec.ermn`, `*.spec.sexp`, `*.ctrl.ermn`, `*.ctrl.sexp`, `*.lens.ermn`, or `*.lens.sexp` files found in target path(s)".to_string());
     }
 
     let results = par_map_ordered(&spec_files, |sp| {
@@ -216,6 +230,48 @@ pub(crate) fn check_paths_report(
         }
     }
 
+    let lens_results = par_map_ordered(&lens_files, |lp| {
+        let lp_str = lp.to_string_lossy().into_owned();
+        match crate::compile_and_prove_lens_path(lp) {
+            Ok((checked, _, proof)) => (
+                true,
+                json_val!({
+                    "path": lp_str,
+                    "ok": true,
+                    "kind": "lens",
+                    "experimental": true,
+                    "verification": "qf_abv_disjoint_and_quotient",
+                    "smt_verified": true,
+                    "lenses": checked.summary.lenses,
+                    "quotients": checked.summary.quotients,
+                    "alts": checked.summary.alts,
+                    "max_wire_bytes": checked.summary.max_wire_bytes,
+                    "quotient_checks": proof.quotient_checks,
+                    "alt_pair_checks": proof.alt_pair_checks,
+                }),
+            ),
+            Err(e) => (
+                false,
+                json_val!({
+                    "path": lp_str,
+                    "ok": false,
+                    "kind": "lens",
+                    "experimental": true,
+                    "verification": "qf_abv_disjoint_and_quotient",
+                    "smt_verified": true,
+                    "error": e,
+                }),
+            ),
+        }
+    });
+    let mut lens_reports = Vec::with_capacity(lens_results.len());
+    for (ok, rep) in lens_results {
+        if !ok {
+            all_ok = false;
+        }
+        lens_reports.push(rep);
+    }
+
     let mut unformatted_files = Vec::new();
     let mut fmt_errors = Vec::new();
     if fmt_check {
@@ -247,6 +303,7 @@ pub(crate) fn check_paths_report(
         "ok": all_ok,
         "checked_specs": spec_reports.len(),
         "checked_controls": ctrl_reports.len(),
+        "checked_lenses": lens_reports.len(),
         "probe_enabled": run_probe,
         "fmt_check_enabled": fmt_check,
         "forbid_assumed": forbid_assumed,
@@ -255,6 +312,7 @@ pub(crate) fn check_paths_report(
         "fmt_errors": fmt_errors,
         "specs": spec_reports,
         "controls": ctrl_reports,
+        "lenses": lens_reports,
     });
     Ok((all_ok, report))
 }
@@ -610,6 +668,28 @@ pub fn run_check_cmd(args: &[String]) -> i32 {
                         }
                     }
                 }
+                if let Some(lenses) = report.get("lenses").and_then(JsonValue::as_array) {
+                    for item in lenses {
+                        let item_ok = item
+                            .get("ok")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        let path_s = item.get("path").and_then(JsonValue::as_str).unwrap_or("?");
+                        if let Some(err) = item.get("error").and_then(JsonValue::as_str) {
+                            println!("  [LENS FAIL] {path_s} — {err}");
+                        } else {
+                            let alts = item.get("alts").and_then(JsonValue::as_i64).unwrap_or(0);
+                            let q = item.get("quotients").and_then(JsonValue::as_i64).unwrap_or(0);
+                            println!(
+                                "  [{}] {:<45} (alts={:<2}, quotients={:<2}) | experimental qf_abv",
+                                if item_ok { "LENS OK" } else { "LENS FAIL" },
+                                path_s,
+                                alts,
+                                q
+                            );
+                        }
+                    }
+                }
                 if let Some(unf) = report
                     .get("unformatted_files")
                     .and_then(JsonValue::as_array)
@@ -628,7 +708,7 @@ pub fn run_check_cmd(args: &[String]) -> i32 {
                     }
                 }
                 println!(
-                    "[CHECK {}] {} spec(s) proved, {} ctrl(s) structurally checked in {:.2} ms",
+                    "[CHECK {}] {} spec(s) proved, {} ctrl(s) structurally checked, {} lens(es) verified in {:.2} ms",
                     if ok { "OK" } else { "FAILED" },
                     report
                         .get("checked_specs")
@@ -636,6 +716,10 @@ pub fn run_check_cmd(args: &[String]) -> i32 {
                         .unwrap_or(0),
                     report
                         .get("checked_controls")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0),
+                    report
+                        .get("checked_lenses")
                         .and_then(JsonValue::as_i64)
                         .unwrap_or(0),
                     elapsed

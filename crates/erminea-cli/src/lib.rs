@@ -60,6 +60,7 @@ fn print_usage() {
          \x20 erminea emit-actions-c <spec.ermn|spec.sexp> <out.h> [--forbid-assumed | --lock-assumed a,b] [--json]\n\
          \x20 erminea emit-host-c    <host.spec.ermn> [host.sched.ermn] <out.h> [--json]\n\
          \x20 erminea emit-ctrl-c    <ctrl.ermn> <out.h> [--json]              Check structural control-plane spec & emit C11 header\n\
+         \x20 erminea emit-lens-c    <lens.ermn> <out.h> [--json]              [Experimental] Prove QF_ABV lens & emit C11 header\n\
          \x20 erminea emit-host-wasm <host.spec.ermn> [host.sched.ermn] <out.wasm> [--json]\n\
          \x20 erminea autotune-host  <host.spec.ermn> [--out best.sched.ermn] [--trials N] [--no-loop-tune] [--header-out out.h [--build-cmd \"<cmd>\"] --bench-cmd \"<cmd>\" --metric k1[,k2,...]] [--json]\n\
          \x20 erminea emit-bundle    <spec.sexp> [--out-dir <dir>] [--sweep-capacities N1,N2,...] [--cpu-arch <arch|none>]\n\
@@ -887,6 +888,88 @@ fn prepare_emit_host<'a>(
             Err(1)
         }
     }
+}
+
+pub(crate) fn compile_and_prove_lens_path(
+    path: &Path,
+) -> Result<(erminea_lens::CheckedLensModule, String, erminea_lens::LensProofSummary), String> {
+    erminea_lens::compile_lens_path_to_c11_with_solver(path, |smt2| {
+        match erminea_judge::run_smtlib2_query(smt2) {
+            erminea_judge::SmtProofOutcome::UnsatProved { .. } => erminea_lens::LensSmtReply::Unsat,
+            erminea_judge::SmtProofOutcome::SatCounterexample { model, .. } => {
+                erminea_lens::LensSmtReply::Sat { model }
+            }
+            erminea_judge::SmtProofOutcome::SolverUnavailable => {
+                erminea_lens::LensSmtReply::Error("SMT solver (bitwuzla/z3) unavailable".to_string())
+            }
+            erminea_judge::SmtProofOutcome::SolverError { solver, detail } => {
+                erminea_lens::LensSmtReply::Error(format!("{solver}: {detail}"))
+            }
+        }
+    })
+}
+
+fn run_emit_lens_c_cmd(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!("Usage: erminea emit-lens-c <lens.ermn> <out.h> [--json]");
+        return 0;
+    }
+    let json_out = args.iter().any(|a| a == "--json");
+    let pos: Vec<&str> = args
+        .iter()
+        .filter(|a| *a != "--json")
+        .map(String::as_str)
+        .collect();
+    if pos.len() != 2 {
+        emit_cli_error(json_out, "Usage: erminea emit-lens-c <lens.ermn> <out.h> [--json]");
+        return 1;
+    }
+    let (lens_path, out_path) = (pos[0], pos[1]);
+    if let Err(e) = reject_source_output_path(out_path) {
+        emit_cli_error(json_out, &e);
+        return 1;
+    }
+    let (checked, hdr, proof) = match compile_and_prove_lens_path(Path::new(lens_path)) {
+        Ok(triple) => triple,
+        Err(e) => {
+            emit_cli_error(json_out, &e);
+            return 1;
+        }
+    };
+    if let Err(e) = write_lockfile(out_path, &hdr) {
+        emit_cli_error(json_out, &e);
+        return 1;
+    }
+    if json_out {
+        println!(
+            "{}",
+            erminea_spec::json::to_json_pretty(&erminea_spec::json_val!({
+                "ok": true,
+                "kind": "lens",
+                "experimental": true,
+                "verification": "qf_abv_disjoint_and_quotient",
+                "smt_verified": true,
+                "out_path": out_path,
+                "bytes": hdr.len(),
+                "lenses": checked.summary.lenses,
+                "quotients": checked.summary.quotients,
+                "alts": checked.summary.alts,
+                "max_wire_bytes": checked.summary.max_wire_bytes,
+                "quotient_checks": proof.quotient_checks,
+                "alt_pair_checks": proof.alt_pair_checks,
+            }))
+        );
+    } else {
+        println!(
+            "[LENS OK] emitted {out_path} ({} bytes | lenses={} quotients={} alts={} proofs={} | experimental qf_abv)",
+            hdr.len(),
+            checked.summary.lenses,
+            checked.summary.quotients,
+            checked.summary.alts,
+            proof.total_obligations
+        );
+    }
+    0
 }
 
 fn run_emit_ctrl_c_cmd(args: &[String]) -> i32 {
@@ -2179,6 +2262,7 @@ pub fn main_entry() {
         Some("emit-actions-c") => run_emit_actions_c_cmd(&args[1..]),
         Some("emit-host-c") => run_emit_host_c_cmd(&args[1..]),
         Some("emit-ctrl-c") => run_emit_ctrl_c_cmd(&args[1..]),
+        Some("emit-lens-c") => run_emit_lens_c_cmd(&args[1..]),
         Some("emit-host-wasm") => run_emit_host_wasm_cmd(&args[1..]),
         Some("autotune-host") => host_autotune::run_autotune_host_cmd(&args[1..]),
         Some("canon-sexp") => run_canon_sexp_cmd(&args[1..]),

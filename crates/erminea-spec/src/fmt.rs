@@ -226,6 +226,11 @@ fn is_block_head(head: &str) -> bool {
             | "scope"
             | "hold"
             | "transitions"
+            | "lens_module"
+            | "lens"
+            | "seq"
+            | "alt"
+            | "branch"
     )
 }
 

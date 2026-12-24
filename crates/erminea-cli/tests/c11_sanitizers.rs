@@ -470,7 +470,7 @@ fn mcp_roundtrip_newline_and_content_length_framing() {
     assert_eq!(lines.len(), 4, "notification must emit no reply; got:\n{stdout}");
     let r2 = parse_json(lines[1]).unwrap();
     let tools = r2.get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
     let r4 = parse_json(lines[3]).unwrap();
     assert_eq!(
         r4.get("result").and_then(|r| r.get("isError")).and_then(JsonValue::as_bool),
@@ -3134,4 +3134,372 @@ fn init_embed_and_sync_manifest_end_to_end() {
     assert!(bdir.join("generated/erminea_bundle/demo_kern_bundle.h").is_file());
     assert!(bdir.join("web/erminea/demo_kern_simd128.wasm").is_file());
     assert!(bdir.join("web/erminea/demo_kern_gpu.wgsl").is_file());
+}
+
+#[test]
+fn experimental_lens_c11_cpp17_sanitizers_and_cli_mcp() {
+    let tmp = TempDir::new("erminea_lens_e2e");
+    let lens_dir = tmp.path().join("spec");
+    fs::create_dir_all(&lens_dir).unwrap();
+    let lens_path = lens_dir.join("ermn_frame.lens.ermn");
+    let hdr_path = tmp.path().join("generated/ermn_frame.h");
+    let manifest_path = tmp.path().join("erminea.ermn");
+
+    let lens_src = r#"(lens_module ermn_frame
+  (enum OpKind u32
+    (OP_PING 0x80000001)
+    (OP_ACK 0x80000002))
+  (bitflags FrameFlags u8
+    (F_SYNC 0x01)
+    (F_COMP 0x02))
+  (lens FrameHeader
+    (seq
+      (_magic (bytes_hex "8945524d"))
+      (version (u8_in 1 1))
+      (flags (as_bitflags FrameFlags u8))
+      (op (as_enum OpKind u32_le))
+      (_rsv (quotient (bytes 2) (default_hex "0000")))))
+  (lens TlvEntry
+    (alt
+      (branch Metric
+        (seq
+          (_tag (const_u8 0x01))
+          (val u32_le)))
+      (branch Gain
+        (seq
+          (_tag (const_u8 0x02))
+          (gain f32_le_finite)))
+      (branch Blob
+        (seq
+          (_tag (const_u8 0x03))
+          (data (dep_slice u16_le (max_len 256)))))))
+  (lens Packet
+    (seq
+      (hdr FrameHeader)
+      (payload
+        (alt
+          (branch Heartbeat
+            (seq
+              (_tag (const_u8 0x00))
+              (seq_no u32_le)))
+          (branch DataChunk
+            (seq
+              (_tag (const_u8 0x01))
+              (_aln (align_pad 4 (fill 0x00)))
+              (data (dep_slice u16_le (max_len 256)))))
+          (branch ParamBatch
+            (seq
+              (_tag (const_u8 0x02))
+              (items (dep_array u8 (max_count 8) u32_le))))
+          (branch TlvFrame
+            (seq
+              (_tag (const_u8 0x03))
+              (body
+                (length_prefixed u16_le
+                  (dep_array u8 (max_count 8) TlvEntry))))))))))
+"#;
+    fs::write(&lens_path, lens_src).unwrap();
+
+    // 1. Format check passes and idempotent
+    let fmt_out = Command::new(erminea_bin())
+        .args(["fmt", "--stdout"])
+        .arg(&lens_path)
+        .output()
+        .expect("run erminea fmt");
+    assert!(
+        fmt_out.status.success(),
+        "fmt failed: {}",
+        String::from_utf8_lossy(&fmt_out.stderr)
+    );
+    fs::write(&lens_path, &fmt_out.stdout).unwrap();
+    let fmt_chk = Command::new(erminea_bin())
+        .args(["fmt", "--check"])
+        .arg(&lens_path)
+        .output()
+        .expect("run erminea fmt --check");
+    assert!(fmt_chk.status.success(), "fmt --check failed");
+
+    // 2. emit-lens-c --json
+    let emit = Command::new(erminea_bin())
+        .args(["emit-lens-c"])
+        .arg(&lens_path)
+        .arg(&hdr_path)
+        .arg("--json")
+        .output()
+        .expect("run emit-lens-c");
+    assert!(
+        emit.status.success(),
+        "emit-lens-c failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&emit.stdout),
+        String::from_utf8_lossy(&emit.stderr)
+    );
+    let ej = parse_json(&String::from_utf8_lossy(&emit.stdout)).unwrap();
+    assert_eq!(ej.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(ej.get("experimental").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(ej.get("smt_verified").and_then(JsonValue::as_bool), Some(true));
+
+    // 3. erminea check --json on lens-only directory
+    let chk = Command::new(erminea_bin())
+        .args(["check", "--fmt-check", "--json"])
+        .arg(tmp.path())
+        .output()
+        .expect("run erminea check");
+    assert!(
+        chk.status.success(),
+        "check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    let cj = parse_json(&String::from_utf8_lossy(&chk.stdout)).unwrap();
+    assert_eq!(cj.get("checked_lenses").and_then(JsonValue::as_i64), Some(1));
+
+    // 4. erminea sync + --check with (lens_c ...)
+    fs::write(
+        &manifest_path,
+        "(erminea_project lens_demo\n  (lens_c \"spec/ermn_frame.lens.ermn\" (out \"generated/ermn_frame.h\")))\n",
+    )
+    .unwrap();
+    let sync_chk = Command::new(erminea_bin())
+        .args(["sync", "--check", "--json"])
+        .arg(&manifest_path)
+        .output()
+        .expect("run sync --check");
+    assert!(
+        sync_chk.status.success(),
+        "sync --check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&sync_chk.stdout),
+        String::from_utf8_lossy(&sync_chk.stderr)
+    );
+
+    // 5. MCP erminea_emit_lens_c
+    let mcp_hdr = tmp.path().join("generated/ermn_frame_mcp.h");
+    let mcp_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_emit_lens_c\",\"arguments\":{{\"lens_path\":\"{}\",\"out_path\":\"{}\"}}}}}}\n",
+        lens_path.display(),
+        mcp_hdr.display()
+    );
+    let mut mcp_child = Command::new(erminea_bin())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    mcp_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(mcp_req.as_bytes())
+        .unwrap();
+    let mcp_out = mcp_child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let mcp_s = String::from_utf8_lossy(&mcp_out.stdout);
+    assert!(mcp_s.contains("\"isError\":false"), "mcp err: {mcp_s}");
+    assert!(mcp_hdr.is_file());
+
+    // 6. C11 ASan/UBSan + -Wpedantic driver verifying PutGet, GetPut, canon idempotence, aliasing, NULL sizing, ERR_INVALID_VAL
+    let c_driver = tmp.path().join("test_lens.c");
+    let c_bin = tmp.path().join("test_lens_c11");
+    fs::write(
+        &c_driver,
+        r#"#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "ermn_frame.h"
+
+int main(void) {
+    uint8_t payload[5] = { 'H', 'e', 'l', 'l', 'o' };
+    ErmnFramePacket p;
+    memset(&p, 0, sizeof(p));
+    p.hdr.version = 1u;
+    p.hdr.flags = ERMN_FRAME_FRAME_FLAGS_F_SYNC;
+    p.hdr.op = ERMN_FRAME_OP_KIND_OP_PING;
+    p.payload.tag = ERMN_FRAME_PACKET_PAYLOAD_TLV_FRAME;
+    p.payload.as.tlv_frame.body.count = 3u;
+    p.payload.as.tlv_frame.body.items[0].tag = ERMN_FRAME_TLV_ENTRY_METRIC;
+    p.payload.as.tlv_frame.body.items[0].as.metric.val = 0x12345678u;
+    p.payload.as.tlv_frame.body.items[1].tag = ERMN_FRAME_TLV_ENTRY_GAIN;
+    p.payload.as.tlv_frame.body.items[1].as.gain.gain = 1.25f;
+    p.payload.as.tlv_frame.body.items[2].tag = ERMN_FRAME_TLV_ENTRY_BLOB;
+    p.payload.as.tlv_frame.body.items[2].as.blob.data.ptr = payload;
+    p.payload.as.tlv_frame.body.items[2].as.blob.data.len = 5u;
+
+    /* NULL sizing query */
+    uint32_t written = 99u, needed = 0u;
+    ErmnFrameLensStatus st = ermn_frame_packet_emit(&p, NULL, 0u, &written, &needed);
+    assert(st == ERMN_FRAME_LENS_ERR_NEED_GROW);
+    assert(written == 0u && needed > 16u && needed < 128u);
+
+    /* Short buffer leaves canary untouched */
+    uint8_t short_buf[16];
+    memset(short_buf, 0xAA, sizeof(short_buf));
+    uint32_t needed2 = 0u;
+    st = ermn_frame_packet_emit(&p, short_buf, 4u, &written, &needed2);
+    assert(st == ERMN_FRAME_LENS_ERR_NEED_GROW);
+    assert(needed2 == needed && short_buf[0] == 0xAA && short_buf[3] == 0xAA);
+
+    /* Full emit + PutGet */
+    uint8_t wire[128];
+    memset(wire, 0xCC, sizeof(wire));
+    st = ermn_frame_packet_emit(&p, wire, sizeof(wire), &written, &needed2);
+    assert(st == ERMN_FRAME_LENS_OK && written == needed);
+
+    ErmnFramePacket parsed;
+    /* Fill with garbage to prove parse zeroes padding and tail items */
+    memset(&parsed, 0xEE, sizeof(parsed));
+    st = ermn_frame_packet_parse_exact(wire, written, &parsed);
+    assert(st == ERMN_FRAME_LENS_OK);
+    assert(ermn_frame_packet_eq(&p, &parsed));
+    assert(parsed.payload.as.tlv_frame.body.items[7].tag == 0);
+
+    /* Trailing byte rejected by parse_exact, accepted by parse_prefix */
+    wire[written] = 0xFF;
+    assert(ermn_frame_packet_parse_exact(wire, written + 1u, &parsed) == ERMN_FRAME_LENS_ERR_TRAILING);
+    uint32_t consumed = 0u;
+    assert(ermn_frame_packet_parse_prefix(wire, written + 1u, &parsed, &consumed) == ERMN_FRAME_LENS_OK);
+    assert(consumed == written);
+
+    /* Quotient normalization + in-place aliasing safety + idempotence.
+       FrameHeader layout: [0..4) magic, [4] version, [5] flags, [6..10) op (u32_le), [10..12) _rsv. */
+    wire[10] = 0xDE;
+    wire[11] = 0xAD;
+    uint8_t canon_copy[128];
+    uint32_t c_cons = 0u, c_writ = 0u, c_need = 0u;
+    st = ermn_frame_packet_canon(wire, written, canon_copy, sizeof(canon_copy), &c_cons, &c_writ, &c_need);
+    assert(st == ERMN_FRAME_LENS_OK && c_cons == written && c_writ == written);
+    assert(canon_copy[10] == 0x00 && canon_copy[11] == 0x00);
+
+    /* Same-buffer alias canon(wire, len, wire, cap, ...) */
+    st = ermn_frame_packet_canon(wire, written, wire, sizeof(wire), &c_cons, &c_writ, &c_need);
+    assert(st == ERMN_FRAME_LENS_OK && memcmp(wire, canon_copy, written) == 0);
+
+    /* Corrupting sparse enum byte [9] must fail closed in canon */
+    uint8_t saved_op_msb = wire[9];
+    wire[9] = 0xDE;
+    assert(ermn_frame_packet_canon(wire, written, canon_copy, sizeof(canon_copy), &c_cons, &c_writ, &c_need) == ERMN_FRAME_LENS_ERR_WIRE);
+    wire[9] = saved_op_msb;
+
+    /* Idempotence: canon_exact_in_place again yields identical bytes */
+    assert(ermn_frame_packet_canon_exact_in_place(wire, written) == ERMN_FRAME_LENS_OK);
+    assert(memcmp(wire, canon_copy, written) == 0);
+
+    /* Invalid enum & NaN rejected without touching out_buf */
+    uint8_t canary[128];
+    memset(canary, 0x55, sizeof(canary));
+    ErmnFramePacket bad = p;
+    bad.hdr.op = 0xDEADBEEFu;
+    assert(ermn_frame_packet_emit(&bad, canary, sizeof(canary), &written, &needed2) == ERMN_FRAME_LENS_ERR_INVALID_VAL);
+    assert(canary[0] == 0x55 && written == 0u && needed2 == 0u);
+
+    bad = p;
+    bad.payload.as.tlv_frame.body.items[1].as.gain.gain = NAN;
+    assert(ermn_frame_packet_emit(&bad, canary, sizeof(canary), &written, &needed2) == ERMN_FRAME_LENS_ERR_INVALID_VAL);
+    assert(canary[0] == 0x55);
+
+    /* DataChunk with align_pad 4 and zero-copy self-re-emit into same buffer */
+    ErmnFramePacket dc;
+    memset(&dc, 0, sizeof(dc));
+    dc.hdr.version = 1u;
+    dc.hdr.flags = ERMN_FRAME_FRAME_FLAGS_F_COMP;
+    dc.hdr.op = ERMN_FRAME_OP_KIND_OP_ACK;
+    dc.payload.tag = ERMN_FRAME_PACKET_PAYLOAD_DATA_CHUNK;
+    dc.payload.as.data_chunk.data.ptr = payload;
+    dc.payload.as.data_chunk.data.len = 5u;
+    assert(ermn_frame_packet_emit(&dc, wire, sizeof(wire), &written, &needed2) == ERMN_FRAME_LENS_OK);
+    ErmnFramePacket dc_parsed;
+    assert(ermn_frame_packet_parse_exact(wire, written, &dc_parsed) == ERMN_FRAME_LENS_OK);
+    dc_parsed.hdr.flags = 0u;
+    assert(ermn_frame_packet_emit(&dc_parsed, wire, sizeof(wire), &written, &needed2) == ERMN_FRAME_LENS_OK);
+    assert(ermn_frame_packet_parse_exact(wire, written, &dc_parsed) == ERMN_FRAME_LENS_OK);
+    assert(dc_parsed.hdr.flags == 0u && ermn_frame_lens_slice_eq(dc_parsed.payload.as.data_chunk.data, dc.payload.as.data_chunk.data));
+
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let cc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wpedantic",
+            "-fsanitize=address,undefined",
+            "-I",
+        ])
+        .arg(tmp.path().join("generated"))
+        .arg(&c_driver)
+        .arg("-o")
+        .arg(&c_bin)
+        .output()
+        .expect("compile C11 lens test");
+    assert!(
+        cc.status.success(),
+        "C11 compile failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let crun = Command::new(&c_bin).output().expect("run C11 lens test");
+    assert!(
+        crun.status.success(),
+        "C11 lens test failed:\n{}",
+        String::from_utf8_lossy(&crun.stderr)
+    );
+
+    // 7. C++17 -fsanitize=address,undefined,enum check with out-of-range sparse enum value
+    let cpp_driver = tmp.path().join("test_lens.cpp");
+    let cpp_bin = tmp.path().join("test_lens_cpp17");
+    fs::write(
+        &cpp_driver,
+        r#"#include <cassert>
+#include <cstring>
+#include "ermn_frame.h"
+
+int main() {
+    ErmnFramePacket p{};
+    p.hdr.version = 1u;
+    p.hdr.flags = ERMN_FRAME_FRAME_FLAGS_F_SYNC;
+    p.hdr.op = static_cast<ErmnFrameOpKind>(99u); /* Must NOT trigger -fsanitize=enum UB! */
+    p.payload.tag = ERMN_FRAME_PACKET_PAYLOAD_HEARTBEAT;
+    p.payload.as.heartbeat.seq_no = 42u;
+    uint8_t buf[64]{};
+    uint32_t w = 0u, n = 0u;
+    assert(ermn_frame_packet_emit(&p, buf, sizeof(buf), &w, &n) == ERMN_FRAME_LENS_ERR_INVALID_VAL);
+    p.hdr.op = ERMN_FRAME_OP_KIND_OP_PING;
+    assert(ermn_frame_packet_emit(&p, buf, sizeof(buf), &w, &n) == ERMN_FRAME_LENS_OK);
+    ErmnFramePacket out{};
+    assert(ermn_frame_packet_parse_exact(buf, w, &out) == ERMN_FRAME_LENS_OK);
+    assert(ermn_frame_packet_eq(&p, &out));
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let cxx = Command::new("clang++")
+        .args([
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined,enum",
+            "-I",
+        ])
+        .arg(tmp.path().join("generated"))
+        .arg(&cpp_driver)
+        .arg("-o")
+        .arg(&cpp_bin)
+        .output()
+        .expect("compile C++17 lens test");
+    assert!(
+        cxx.status.success(),
+        "C++17 compile failed:\n{}",
+        String::from_utf8_lossy(&cxx.stderr)
+    );
+    let cxxrun = Command::new(&cpp_bin).output().expect("run C++17 lens test");
+    assert!(
+        cxxrun.status.success(),
+        "C++17 lens test failed:\n{}",
+        String::from_utf8_lossy(&cxxrun.stderr)
+    );
 }

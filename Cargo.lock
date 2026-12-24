@@ -9,6 +9,7 @@ dependencies = [
  "erminea-ctrl",
  "erminea-ir",
  "erminea-judge",
+ "erminea-lens",
  "erminea-spec",
 ]
 
@@ -31,6 +32,13 @@ name = "erminea-judge"
 version = "0.1.0"
 dependencies = [
  "erminea-ir",
+ "erminea-spec",
+]
+
+[[package]]
+name = "erminea-lens"
+version = "0.1.0"
+dependencies = [
  "erminea-spec",
 ]
 
