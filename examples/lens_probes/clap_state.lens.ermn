@@ -1,0 +1,44 @@
+(lens_module clap_state
+  (enum PrimeLimit u16 (LIMIT_5 5) (LIMIT_7 7) (LIMIT_11 11) (LIMIT_13 13))
+  (enum ModSrc u8 (SRC_LFO1 1) (SRC_LFO2 2) (SRC_ENV1 10) (SRC_VEL 20))
+  (enum ModDst u16 (DST_PITCH 0x0100) (DST_CUTOFF 0x0200) (DST_GAIN 0x0300))
+  (bitflags SynthFlags u8 (FLG_LEGATO 0x01) (FLG_JI_LOCK 0x02) (FLG_OVERSAMPLE 0x04))
+  (lens RatioPair
+    (seq
+      (num (u16_le_in 1 4096))
+      (den (u16_le_in 1 4096))))
+  (lens V1Core
+    (seq
+      (polyphony (u8_in 1 64))
+      (flags (as_bitflags SynthFlags u8))
+      (prime_limit (as_enum PrimeLimit u16_le))
+      (_rsv (quotient (bytes 2) (default_hex "0000")))
+      (master_gain_db f32_le_finite)
+      (cutoff_hz f32_le_finite)
+      (ratios (array 4 RatioPair))))
+  (lens ModRoute
+    (seq
+      (src (as_enum ModSrc u8))
+      (_pad (pad_bytes 1 (fill 0)))
+      (dst (as_enum ModDst u16_le))
+      (amount f32_le_finite)))
+  (lens ExtMeta
+    (seq
+      (preset_name (dep_slice u8 (max_len 64)))
+      (_aln (align_pad 4 (fill 0)))
+      (reverb_mix f32_le_finite)))
+  (lens ClapState
+    (seq
+      (_magic (const_bytes "MDAWCLAP"))
+      (body
+        (alt
+          (branch V1
+            (seq
+              (_ver (const_u16_le 1))
+              (core V1Core)))
+          (branch V2
+            (seq
+              (_ver (const_u16_le 2))
+              (core V1Core)
+              (routes (dep_array u8 (max_count 16) ModRoute))
+              (ext (length_prefixed u16_le ExtMeta)))))))))

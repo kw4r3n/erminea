@@ -1,0 +1,30 @@
+(lens_module vr_ipc
+  (bitflags TrackerFlags u8 (TRK_VALID 0x01) (TRK_CALIBRATED 0x02) (TRK_CHARGING 0x04))
+  (lens TrackerPose
+    (seq
+      (tracker_id (u8_in 0 31))
+      (flags (as_bitflags TrackerFlags u8))
+      (confidence (u16_le_in 0 10000))
+      (quat (array 4 f32_le_finite))
+      (pos (array 3 f32_le_finite))))
+  (lens VrPacket
+    (seq
+      (_magic (const_u16_le 0x5652))
+      (epoch u32_le)
+      (msg
+        (alt
+          (branch PoseBatch
+            (seq
+              (_t (const_u8 0x10))
+              (_p (pad_bytes 1 (fill 0)))
+              (timestamp_us u64_le)
+              (trackers (dep_array u8 (max_count 16) TrackerPose))))
+          (branch Heartbeat
+            (seq
+              (_t (const_u8 0x11))
+              (active_mask u32_le)))
+          (branch CalibCmd
+            (seq
+              (_t (const_u8 0x12))
+              (target_id (u8_in 0 31))
+              (yaw_offset_rad f32_le_finite))))))))

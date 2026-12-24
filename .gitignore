@@ -6,3 +6,4 @@
 *.dll
 *.spv
 *.ll
+/examples/lens_probes/generated/

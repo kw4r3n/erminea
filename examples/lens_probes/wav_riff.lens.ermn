@@ -1,0 +1,24 @@
+(lens_module wav_riff
+  (lens WavFmt
+    (seq
+      (_format_tag (const_u16_le 3))
+      (channels (u16_le_in 1 2))
+      (sample_rate (u32_le_in 8000 192000))
+      (byte_rate u32_le)
+      (block_align (u16_le_in 4 8))
+      (_bits_per_sample (const_u16_le 32))
+      (_ext_size (const_u16_le 0))))
+  (lens WavFile
+    (seq
+      (_riff (const_bytes "RIFF"))
+      (body
+        (length_prefixed u32_le
+          (seq
+            (_wave (const_bytes "WAVE"))
+            (_fmt_id (const_bytes "fmt "))
+            (fmt (length_prefixed u32_le WavFmt))
+            (_fact_id (const_bytes "fact"))
+            (fact_frames (length_prefixed u32_le u32_le))
+            (_data_id (const_bytes "data"))
+            (pcm_bytes (dep_slice u32_le (max_len 16000000)))
+            (_even_pad (align_pad 2 (fill 0)))))))))

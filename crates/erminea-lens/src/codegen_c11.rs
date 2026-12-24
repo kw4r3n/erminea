@@ -1244,6 +1244,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}uint32_t {lv} = (uint32_t){rf}(_buf + {cur});");
                 let _ = writeln!(out, "{indent}{cur} += {hw}u;");
                 let _ = writeln!(out, "{indent}uint32_t {sub_end} = {cur} + {lv};");
+                let _ = writeln!(out, "{indent}(void){sub_end};");
                 self.emit_canon_pass2_body(out, indent, sub, cur, &sub_end);
             }
             LensExpr::Alt(branches) => {

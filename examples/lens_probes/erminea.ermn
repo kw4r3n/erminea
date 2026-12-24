@@ -1,0 +1,10 @@
+(erminea_project lens_probes
+  (forbid_assumed true)
+  (host_c "wal_crc.spec.ermn" (out "generated/wal_crc.h"))
+  (lens_c "clap_state.lens.ermn" (out "generated/clap_state.h"))
+  (lens_c "wal_frame.lens.ermn" (out "generated/wal_frame.h"))
+  (lens_c "vr_ipc.lens.ermn" (out "generated/vr_ipc.h"))
+  (lens_c "wav_riff.lens.ermn" (out "generated/wav_riff.h"))
+  (umbrella_c
+    (out "generated/lens_probes_all.h")
+    (include "wal_crc.h" "clap_state.h" "wal_frame.h" "vr_ipc.h" "wav_riff.h")))

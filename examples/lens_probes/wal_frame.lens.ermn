@@ -1,0 +1,29 @@
+(lens_module wal_frame
+  (lens WalPayload
+    (alt
+      (branch PageDelta
+        (seq
+          (_k (const_u8 1))
+          (_r (pad_bytes 1 (fill 0)))
+          (page_id u32_le)
+          (page_off (u16_le_in 0 4095))
+          (delta (dep_slice u16_le (max_len 4096)))))
+      (branch Commit
+        (seq
+          (_k (const_u8 2))
+          (_r (pad_bytes 3 (fill 0)))
+          (commit_ts_ns u64_le)))
+      (branch Checkpoint
+        (seq
+          (_k (const_u8 3))
+          (_r (pad_bytes 3 (fill 0)))
+          (safe_lsn u64_le)
+          (active_pages u32_le)))))
+  (lens WalRecord
+    (seq
+      (_magic (bytes_hex "57414c31"))
+      (lsn u64_le)
+      (tx_id u32_le)
+      (crc32 u32_le)
+      (payload (length_prefixed u32_le WalPayload))
+      (_pad8 (align_pad 8 (fill 0))))))

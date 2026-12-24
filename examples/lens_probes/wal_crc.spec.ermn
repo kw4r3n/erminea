@@ -1,0 +1,16 @@
+(host_spec wal_crc
+  (context storage_io (forbid alloc lock syscall))
+  (single_owner
+    (proc fnv1a32_span
+      (ctx storage_io)
+      (params (buf (slice u8 buf_len)) (buf_len u32) (off u32) (span_len u32))
+      (returns u32)
+      (requires { off <= buf_len && span_len <= buf_len - off })
+      (var h u32 0x811c9dc5)
+      (for i
+        0
+        span_len
+        (invariant { i <= span_len })
+        (let b u32 { to_u32(read_u8(buf, off + i)) })
+        (set_var h { (h ^ b) * 0x01000193 }))
+      (return h))))
