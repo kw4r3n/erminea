@@ -69,7 +69,7 @@ fn print_usage() {
          \x20 erminea emit-mlir      <spec.sexp> <sched.sexp>                  Parse Spec + Schedule ASTs and emit MLIR\n\
          \x20 erminea prove          <spec.sexp> <sched.sexp>                  BFS protocol check + Bitwuzla QF_BVFP proofs\n\
          \x20 erminea judge          <spec.sexp> <sched.sexp> [N]              Prove -> MLIR -> CPU(.so)/GPU(.spv) + Roofline\n\
-         \x20 erminea mcp                                                      Start JSON-RPC 2.0 MCP server on stdio\n\
+         \x20 erminea mcp            [--allow-exec]                           Start JSON-RPC 2.0 MCP server on stdio\n\
          \n\
          Usage (Toolchain & Hardware Self-Tests):\n\
          \x20 erminea doctor                                                   Probe Bitwuzla/Z3, MLIR/clang, and Vulkan GPU"

@@ -29,25 +29,32 @@ enum Framing {
 }
 
 pub fn run_mcp_cmd(args: &[String]) -> i32 {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!("Usage: erminea mcp");
-        eprintln!("Runs the JSON-RPC 2.0 MCP server over stdin/stdout.");
-        return 0;
+    let mut allow_exec = false;
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => {
+                eprintln!("Usage: erminea mcp [--allow-exec]");
+                eprintln!("Runs the JSON-RPC 2.0 MCP server over stdin/stdout.");
+                eprintln!("  --allow-exec  Allow external `build_cmd`/`bench_cmd` shell execution in MCP tools.");
+                return 0;
+            }
+            "--allow-exec" => allow_exec = true,
+            bad => {
+                eprintln!("unknown `mcp` argument `{bad}`");
+                eprintln!("Usage: erminea mcp [--allow-exec]");
+                return 1;
+            }
+        }
     }
-    if let Some(bad) = args.first() {
-        eprintln!("unknown `mcp` argument `{bad}`");
-        eprintln!("Usage: erminea mcp");
-        return 1;
-    }
-    run_mcp_stdio()
+    run_mcp_stdio(allow_exec)
 }
 
-pub fn run_mcp_stdio() -> i32 {
+pub fn run_mcp_stdio(allow_exec: bool) -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let reader = stdin.lock();
     let writer = stdout.lock();
-    match handle_mcp_stream(reader, writer) {
+    match handle_mcp_stream_with_options(reader, writer, allow_exec) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("erminea mcp error: {e}");
@@ -56,9 +63,14 @@ pub fn run_mcp_stdio() -> i32 {
     }
 }
 
-pub fn handle_mcp_stream<R: BufRead, W: Write>(
+pub fn handle_mcp_stream<R: BufRead, W: Write>(reader: R, writer: W) -> Result<(), String> {
+    handle_mcp_stream_with_options(reader, writer, false)
+}
+
+pub fn handle_mcp_stream_with_options<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
+    allow_exec: bool,
 ) -> Result<(), String> {
     while let Some((framing, raw)) = read_next_message(&mut reader)? {
         let parsed = match parse_json(&raw) {
@@ -70,7 +82,7 @@ pub fn handle_mcp_stream<R: BufRead, W: Write>(
             }
         };
 
-        if let Some(reply) = dispatch_jsonrpc(&parsed) {
+        if let Some(reply) = dispatch_jsonrpc(&parsed, allow_exec) {
             write_message(&mut writer, framing, &to_json_compact(&reply))?;
         }
     }
@@ -196,7 +208,7 @@ fn mcp_tool_result(payload: &JsonValue, is_error: bool) -> JsonValue {
     })
 }
 
-fn dispatch_jsonrpc(req: &JsonValue) -> Option<JsonValue> {
+fn dispatch_jsonrpc(req: &JsonValue, allow_exec: bool) -> Option<JsonValue> {
     if req.as_object().is_none() {
         return Some(jsonrpc_error(
             JsonValue::Null,
@@ -267,7 +279,7 @@ fn dispatch_jsonrpc(req: &JsonValue) -> Option<JsonValue> {
                     ));
                 }
             };
-            let (payload, is_error) = call_tool(tool_name, args);
+            let (payload, is_error) = call_tool(tool_name, args, allow_exec);
             Some(jsonrpc_ok(req_id, mcp_tool_result(&payload, is_error)))
         }
         other => Some(jsonrpc_error(
@@ -383,7 +395,7 @@ fn tool_definitions() -> Vec<JsonValue> {
         }),
         json_val!({
             "name": "erminea_autotune_host",
-            "description": "Synthesize and benchmark candidate host layouts and loop schedules (synthetic C11 or live app via header_out + bench_cmd + metric).",
+            "description": "Synthesize and benchmark candidate host layouts and loop schedules (synthetic C11 or live app via header_out + bench_cmd + metric; `build_cmd`/`bench_cmd` require `erminea mcp --allow-exec`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -523,7 +535,7 @@ fn err_payload(msg: String) -> (JsonValue, bool) {
     (json_val!({ "ok": false, "error": msg }), true)
 }
 
-fn call_tool(name: &str, args: &JsonValue) -> (JsonValue, bool) {
+fn call_tool(name: &str, args: &JsonValue, allow_exec: bool) -> (JsonValue, bool) {
     match name {
         "erminea_doctor" => {
             let (ready, report) = doctor_report_json();
@@ -536,11 +548,11 @@ fn call_tool(name: &str, args: &JsonValue) -> (JsonValue, bool) {
         "erminea_emit_host_c" => tool_emit_host_c(args),
         "erminea_emit_ctrl_c" => tool_emit_ctrl_c(args),
         "erminea_emit_lens_c" => tool_emit_lens_c(args),
-        "erminea_autotune_host" => tool_autotune_host(args),
+        "erminea_autotune_host" => tool_autotune_host(args, allow_exec),
         "erminea_canon_sexp" => tool_canon_sexp(args),
         "erminea_fmt" => tool_fmt(args),
-        "erminea_init" => tool_init(args),
-        "erminea_sync" => tool_sync(args),
+        "erminea_init" => tool_init(args, allow_exec),
+        "erminea_sync" => tool_sync(args, allow_exec),
         "erminea_check" => tool_check(args),
         other => err_payload(format!("unknown tool `{other}`")),
     }
@@ -815,7 +827,7 @@ fn optional_str_array(args: &JsonValue, key: &str) -> Result<Option<Vec<String>>
     }
 }
 
-fn tool_autotune_host(args: &JsonValue) -> (JsonValue, bool) {
+fn tool_autotune_host(args: &JsonValue, allow_exec: bool) -> (JsonValue, bool) {
     let spec_path = match require_str(args, "spec_path") {
         Ok(s) => s,
         Err(e) => return err_payload(e),
@@ -844,6 +856,9 @@ fn tool_autotune_host(args: &JsonValue) -> (JsonValue, bool) {
         Ok(v) => v,
         Err(e) => return err_payload(e),
     };
+    if !allow_exec && (build_cmd.is_some() || bench_cmd.is_some()) {
+        return err_payload("external `build_cmd`/`bench_cmd` execution is disabled by default in `erminea mcp`; start the server with `erminea mcp --allow-exec` to enable live-app shell commands".to_string());
+    }
     let metric_keys: Vec<String> = match args.get("metric") {
         None | Some(JsonValue::Null) => Vec::new(),
         Some(JsonValue::Str(m)) => m
@@ -915,7 +930,7 @@ fn tool_fmt(args: &JsonValue) -> (JsonValue, bool) {
     }
 }
 
-fn tool_init(args: &JsonValue) -> (JsonValue, bool) {
+fn tool_init(args: &JsonValue, allow_exec: bool) -> (JsonValue, bool) {
     let embed = match optional_bool(args, "embed", false) {
         Ok(b) => b,
         Err(e) => return err_payload(e),
@@ -988,7 +1003,11 @@ fn tool_init(args: &JsonValue) -> (JsonValue, bool) {
     let mut sync_json = JsonValue::Null;
     let mut sync_ok = true;
     if do_sync {
-        match crate::sync_proj::sync_project(target_dir, crate::sync_proj::SyncOptions::default()) {
+        let sync_opts = crate::sync_proj::SyncOptions {
+            forbid_shell_exec: !allow_exec,
+            ..Default::default()
+        };
+        match crate::sync_proj::sync_project(target_dir, sync_opts) {
             Ok((ok, rep)) => {
                 sync_ok = ok;
                 sync_json = rep;
@@ -1017,7 +1036,7 @@ fn tool_init(args: &JsonValue) -> (JsonValue, bool) {
     )
 }
 
-fn tool_sync(args: &JsonValue) -> (JsonValue, bool) {
+fn tool_sync(args: &JsonValue, allow_exec: bool) -> (JsonValue, bool) {
     let path_str = match optional_str(args, "path") {
         Ok(Some(p)) => p,
         Ok(None) => ".",
@@ -1044,6 +1063,7 @@ fn tool_sync(args: &JsonValue) -> (JsonValue, bool) {
         autotune,
         forbid_assumed,
         no_probe,
+        forbid_shell_exec: !allow_exec,
     };
     match crate::sync_proj::sync_project(Path::new(path_str), opts) {
         Ok((ok, rep)) => (rep, !ok),

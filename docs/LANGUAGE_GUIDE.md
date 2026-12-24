@@ -74,27 +74,28 @@ Host wiring snippets:
 | Command | Purpose |
 | :--- | :--- |
 | `erminea init [dir] [--embed] [--template standalone\|host\|stateless\|ctrl\|bundle] [--name <mod>] [--umbrella <hdr>] [--sync] [--force] [--json]` | Scaffold a standalone project or embed `erminea.ermn` + starter spec into an existing repository without clobbering `Makefile`/`src/main.c` |
-| `erminea sync [dir_or_manifest] [--check] [--autotune] [--forbid-assumed] [--no-probe] [--json]` | Verify and idempotently regenerate all targets declared in `erminea.ermn` (`actions_c`, `host_c`, `host_wasm`, `ctrl_c`, `umbrella_c`, `bundle`) or fail on drift (`--check`) |
-| `erminea check [paths...] [--no-probe] [--fmt-check] [--forbid-assumed] [--json]` | Batch-discover and verify `*.spec.ermn`/`*.spec.sexp`, `*.ctrl.ermn`, and `erminea.ermn` manifests in parallel (proofs + schedule check + `probe` + structural ctrl check + optional `fmt --check`) |
+| `erminea sync [dir_or_manifest] [--check] [--autotune] [--forbid-assumed] [--no-probe] [--json]` | Verify and idempotently regenerate all targets declared in `erminea.ermn` (`actions_c`, `host_c`, `host_wasm`, `ctrl_c`, `lens_c`, `umbrella_c`, `bundle`) or fail on drift (`--check`) |
+| `erminea check [paths...] [--no-probe] [--fmt-check] [--forbid-assumed] [--json]` | Batch-discover and verify `*.spec.ermn`/`*.spec.sexp`, `*.ctrl.ermn`, `*.lens.ermn`, and `erminea.ermn` manifests in parallel (proofs + schedule check + `probe` + structural ctrl check + experimental lens `qf_abv` check + optional `fmt --check`) |
 | `erminea probe <spec.ermn\|spec.sexp> [--json]` | Auto-detect `host_spec` vs `spec` and probe for vacuous `requires`, under-constrained `ensures` (including `(out ...)` multi-output procs), and determinism |
 | `erminea fmt [--check] [--stdout] [--json] <files...>` | Lossless comment-, blank-line-, and `{ ... }`-preserving formatter gated by canonical AST equivalence |
 | `erminea prove-host <spec.ermn> [sched.ermn] [--json]` | Prove all host table invariants, bounded loops, slice accesses, wire codecs, and `(out ...)` definite assignments via Bitwuzla |
 | `erminea emit-actions-c <spec.ermn\|spec.sexp> <out.h> [--forbid-assumed \| --lock-assumed a,b] [--json]` | Prove protocols and discrete actions via Bitwuzla and emit a freestanding pure-C11 single header (SoA columns, state struct, and O(1) action functions) |
 | `erminea emit-host-c <spec.ermn> [sched.ermn] <out.h> [--json]` | Prove and emit a zero-dependency, freestanding-compatible C11 single header (`sched.ermn` optional; canonical host target) |
 | `erminea emit-ctrl-c <file.ctrl.ermn> <out.h> [--json]` | Structurally check a `.ctrl.ermn` lifecycle/policy control-plane spec and emit a freestanding C11 single header (`smt_verified: false`) |
+| `erminea emit-lens-c <file.lens.ermn> <out.h> [--json]` | [Experimental] Prove a `.lens.ermn` bounded quotient lens via `QF_ABV` and emit a freestanding C11 bidirectional codec header |
 | `erminea emit-host-wasm <spec.ermn> [sched.ermn] <out.wasm> [--json]` | Prove and compile a `single_owner` host spec to standalone Wasm SIMD128 plus `<out_stem>_wasm.mjs` ES Module loader |
 | `erminea autotune-host <spec.ermn> [--out <sched>] [--trials N] [--no-loop-tune] [--header-out <out.h> [--build-cmd <cmd>] --bench-cmd <cmd> --metric <k1,...>] [--json]` | Run 2-stage layout (`aos` / `soa` / `groups`) + loop (`proc_schedule`) empirical autotuning (multi-trial median + IQR, synthetic C11 or live app) |
 | `erminea canon-sexp <file.ermn> [--json]` | Lower `{ ... }` safe infix blocks to canonical S-expressions (1:1 syntax check) |
 | `erminea prove-actions <spec.ermn> [--lock-assumed ... \| --forbid-assumed]` | Verify state-machine action transitions & invariants |
 | `erminea emit-bundle <spec.sexp>` / `autotune` | Compile and autotune data-parallel SIMD CPU / Vulkan SPIR-V / Wasm / WebGPU kernels (emits `.h`, `.py`, `.rs`, `.wasm`, `.wgsl`, `.mjs`) |
-| `erminea mcp` | Run zero-dependency JSON-RPC 2.0 MCP server on stdio (auto-detects `Content-Length:` and newline framing) |
+| `erminea mcp [--allow-exec]` | Run zero-dependency JSON-RPC 2.0 MCP server on stdio (auto-detects `Content-Length:` and newline framing; `--allow-exec` enables external shell `build_cmd`/`bench_cmd`) |
 | `erminea doctor` | Probe local toolchain (`bitwuzla`, `z3`, `clang`, `mlir-opt`, Vulkan ICD) |
 
 Most spec-checking and codegen commands accept `--json` for structured machine-readable output.
 
 ### MCP Server Tools (`erminea mcp`)
 
-`erminea mcp` implements `initialize`, `ping`, `tools/list`, `tools/call`, and ignores JSON-RPC notifications (requests without `id`). It exposes thirteen tools:
+`erminea mcp` implements `initialize`, `ping`, `tools/list`, `tools/call`, and ignores JSON-RPC notifications (requests without `id`). It exposes fourteen tools:
 
 - `erminea_doctor` (`{}`)
 - `erminea_prove_host` (`{ "spec_path": string, "sched_path"?: string }`)
@@ -109,8 +110,9 @@ Most spec-checking and codegen commands accept `--json` for structured machine-r
 - `erminea_sync` (`{ "path"?: string, "check"?: boolean, "autotune"?: boolean, "forbid_assumed"?: boolean, "no_probe"?: boolean }`)
 - `erminea_check` (`{ "paths"?: string[], "no_probe"?: boolean, "fmt_check"?: boolean, "forbid_assumed"?: boolean }`)
 - `erminea_emit_ctrl_c` (`{ "ctrl_path": string, "out_path": string }`)
+- `erminea_emit_lens_c` (`{ "lens_path": string, "out_path": string }`)
 
-> **MCP trust boundary note:** `erminea_autotune_host` passes `build_cmd` and `bench_cmd` directly to `/bin/sh -c` so live-application tuning works without extra setup. `erminea mcp` therefore assumes a trusted local MCP client; an explicit `--allow-exec` gate for untrusted clients is currently deferred.
+> **MCP trust boundary note:** External shell execution (`build_cmd` and `bench_cmd` in `erminea_autotune_host` and `erminea_sync` with `autotune: true`) is disabled by default in `erminea mcp`. Start the server with `erminea mcp --allow-exec` only for trusted local clients that need live-application shell benchmarking.
 
 ## 3. Surface Syntax & `{ ... }` Safe Infix Blocks
 
@@ -317,3 +319,21 @@ Every `host_spec` procedure emitted by `erminea emit-host-c` now includes a comp
 - Optional `(transitions (trans <name> (from <S>) (to <D> | (reenter))) ...)` checked by `erminea_spec::check_protocol` BFS for reachability and deadlocks (or LCA-exact implicit `<prefix>_goto_<state>` helpers when omitted).
 - `(watch_key <name> <ty> (read <fn>) (on_change <fn>))` hooks synchronized on transitions and `<prefix>_reconcile`.
 - Optional `#ifdef <PREFIX>_TRACE` fixed 64-entry ring buffer for transition flight recording.
+
+## 10. Experimental Bounded Quotient-Lens Codecs (`.lens.ermn`, `emit-lens-c`)
+
+`erminea-lens` depends only on `erminea-spec` and is reported separately in `erminea check` under `lenses` with `"experimental": true` and `"verification": "qf_abv_disjoint_and_quotient"` (`"smt_verified": true`). Bitwuzla verifies `QF_ABV` branch disjointness for every `(alt ...)` pair and exact default acceptance for every `(quotient ...)`.
+
+- **Core combinators** (pure S-expression `.lens.ermn`): endian scalars (`u8`, `i8`, `u16_le`/`be`, `i16_le`/`be`, `u32_le`/`be`, `i32_le`/`be`, `u64_le`/`be`, `f32_le_finite`, `f64_le_finite`), bounded ranges (`u8_in`, `u16_le_in`, `u32_le_in`, ...), `(as_enum ...)` / `(as_bitflags ...)`, `(const_bytes ...)` / `(bytes_hex ...)` / `(const_u*)`, `(bytes N)`, `(array K elem)`, `(pad_bytes ...)`, `(quotient sub (default ... | default_hex ...))`, `(align_pad 2|4|8 (fill u8))`, `(seq ...)`, `(dep_slice ...)`, `(dep_array ...)`, `(length_prefixed ...)`, `(alt (branch ...) ...)`, and 0-byte `wire_offset` markers.
+- **Generated freestanding C11 header** (`<stdbool.h>`, `<stddef.h>`, `<stdint.h>`, `<string.h>` only):
+  - PascalCase word deduplication removes redundant module prefixes from C11 type names (e.g. `ClapState`, `WalFrameRecord`, `VrIpcPacket`, `WavRiffFile`) while preserving `#define` macro names.
+  - Constant-tag `alt` branches lower to inline `switch` statements, word-sized `ConstBytes` (`1 | 2 | 4 | 8` bytes) use integer reads/writes, and fixed-size prefixes/arrays hoist bounds checks (`_parse_uchk_impl` / `_validate_uchk_impl`).
+  - API functions: `*_parse_prefix`, `*_parse_exact`, `*_measure`, `*_emit`, `*_canon_in_place`, `*_canon_exact_in_place`, `*_canon`, `*_eq`, and `*_try_*` wrappers. Lenses containing `wire_offset` also emit `*_emit_marked` and `*_try_emit_marked` to record byte offsets without hardcoding positions in C11.
+- **`erminea.ermn` manifest entry**:
+
+```lisp
+(lens_c "spec/wal_frame.lens.ermn"
+  (out "generated/wal_frame.h"))
+```
+
+See [RFC-quotient-lens.md](RFC-quotient-lens.md) for the full theoretical model and ABI contract.

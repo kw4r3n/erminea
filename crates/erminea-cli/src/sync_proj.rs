@@ -133,6 +133,7 @@ pub struct SyncOptions {
     pub autotune: bool,
     pub forbid_assumed: bool,
     pub no_probe: bool,
+    pub forbid_shell_exec: bool,
 }
 
 struct TempDirGuard(PathBuf);
@@ -946,6 +947,9 @@ fn sync_host_c(
 
     if should_autotune {
         let cfg = target.autotune.clone().unwrap_or_default();
+        if opts.forbid_shell_exec && (cfg.build_cmd.is_some() || cfg.bench_cmd.is_some()) {
+            return Err("external `build_cmd`/`bench_cmd` execution is disabled by default in `erminea mcp`; start the server with `erminea mcp --allow-exec` to enable live-app shell commands".to_string());
+        }
         let spec = load_host_spec_from_path(&spec_path)
             .map_err(|e| format!("in `{}`: {e}", spec_path.display()))?;
         validate_host_spec_and_schedule(&spec, None)

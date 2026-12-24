@@ -1338,15 +1338,64 @@ fn cli_flags_help_init_keywords_and_mcp_validation() {
     let mlir_k2_s = String::from_utf8_lossy(&mlir_k2.stdout);
     assert!(mlir_k2_s.contains("k2") && !mlir_k2_s.contains("k1"));
 
-    let mcp_req = "[1, 2, 3]\n{\"jsonrpc\":\"2.0\"}\n\
-{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"erminea_autotune_host\",\"arguments\":{\"spec_path\":\"x\",\"trials\":99}}}\n\
-{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"erminea_prove_host\",\"arguments\":{\"spec_path\":\"x\",\"sched_path\":123}}}\n";
+    let exec_dir = tmp.path().join("mcp_exec_gate");
+    fs::create_dir_all(&exec_dir).unwrap();
+    let exec_spec = exec_dir.join("dummy.spec.ermn");
+    let exec_manifest = exec_dir.join("erminea.ermn");
+    fs::write(
+        &exec_spec,
+        "(host_spec dummy_exec\n  (context rt (forbid alloc))\n  (table T (cap 8) (field x u32))\n  (single_owner (target T)\n    (proc read_x\n      (ctx rt)\n      (params (idx u32))\n      (returns u32)\n      (read x)\n      (requires { idx < 8 })\n      (ensures { result == x[idx] })\n      (return { x[idx] }))))\n",
+    )
+    .unwrap();
+    fs::write(
+        &exec_manifest,
+        "(erminea_project mcp_exec_gate\n  (host_c \"dummy.spec.ermn\"\n    (sched \"dummy.sched.ermn\")\n    (out \"generated/dummy.h\")\n    (autotune (trials 1) (bench_cmd \"echo hi\") (metric \"ns\"))))\n",
+    )
+    .unwrap();
+
+    let mcp_req = format!(
+        "[1, 2, 3]\n{{\"jsonrpc\":\"2.0\"}}\n\
+{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_autotune_host\",\"arguments\":{{\"spec_path\":\"x\",\"trials\":99}}}}}}\n\
+{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_prove_host\",\"arguments\":{{\"spec_path\":\"x\",\"sched_path\":123}}}}}}\n\
+{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_autotune_host\",\"arguments\":{{\"spec_path\":\"x\",\"bench_cmd\":\"echo hi\",\"metric\":\"ns\"}}}}}}\n\
+{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_sync\",\"arguments\":{{\"path\":\"{}\",\"autotune\":true}}}}}}\n",
+        exec_manifest.display()
+    );
     let mut mcp_out = Vec::new();
     erminea_cli::handle_mcp_stream(mcp_req.as_bytes(), &mut mcp_out).expect("mcp stream");
     let mcp_s = String::from_utf8(mcp_out).unwrap();
     assert!(mcp_s.contains("-32600"));
     assert!(mcp_s.contains("\"isError\":true") && mcp_s.contains("must be in [1, 31]"));
     assert!(mcp_s.contains("`sched_path` must be a string"));
+    assert_eq!(
+        mcp_s.matches("--allow-exec").count(),
+        2,
+        "expected both autotune_host and sync to reject shell exec without --allow-exec:\n{mcp_s}"
+    );
+
+    let mut mcp_allow_out = Vec::new();
+    erminea_cli::mcp::handle_mcp_stream_with_options(
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"erminea_autotune_host\",\"arguments\":{\"spec_path\":\"nonexistent.ermn\",\"bench_cmd\":\"echo hi\",\"metric\":\"ns\"}}}\n".as_bytes(),
+        &mut mcp_allow_out,
+        true,
+    )
+    .expect("mcp stream with allow_exec");
+    let mcp_allow_s = String::from_utf8(mcp_allow_out).unwrap();
+    assert!(
+        !mcp_allow_s.contains("--allow-exec") && mcp_allow_s.contains("nonexistent.ermn"),
+        "expected allow_exec=true to bypass exec gate:\n{mcp_allow_s}"
+    );
+
+    let mcp_flag = Command::new(erminea_bin())
+        .args(["mcp", "--allow-exec"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run erminea mcp --allow-exec");
+    assert!(
+        mcp_flag.status.success(),
+        "erminea mcp --allow-exec failed: {}",
+        String::from_utf8_lossy(&mcp_flag.stderr)
+    );
 }
 
 #[test]
@@ -2124,8 +2173,12 @@ fn range_break_continue_out_probe_check_and_mcp_extensions() {
         r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"erminea_autotune_host","arguments":{{"spec_path":"{spec_s}","header_out":"{ext_hdr_s}","build_cmd":"true","bench_cmd":"echo lat_us=1.5","metric":["lat_us"],"trials":1,"no_loop_tune":true}}}}}}"#
     );
     let mut mcp_metric_out = Vec::new();
-    erminea_cli::handle_mcp_stream(mcp_metric_req.as_bytes(), &mut mcp_metric_out)
-        .expect("mcp autotune metric array");
+    erminea_cli::mcp::handle_mcp_stream_with_options(
+        mcp_metric_req.as_bytes(),
+        &mut mcp_metric_out,
+        true,
+    )
+    .expect("mcp autotune metric array");
     let mcp_metric_json = parse_json(std::str::from_utf8(&mcp_metric_out).unwrap()).unwrap();
     assert_eq!(
         mcp_metric_json

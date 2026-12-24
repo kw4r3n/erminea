@@ -223,6 +223,7 @@ struct Codegen<'a> {
     fns_out: String,
     named_c_type: BTreeMap<String, String>,
     named_is_unit: BTreeMap<String, bool>,
+    named_has_wire_offset: BTreeMap<String, bool>,
     enum_c_type: BTreeMap<String, String>,
     bitflags_c_type: BTreeMap<String, String>,
     used_c_types: BTreeSet<String>,
@@ -248,6 +249,7 @@ impl<'a> Codegen<'a> {
             fns_out: String::new(),
             named_c_type: BTreeMap::new(),
             named_is_unit: BTreeMap::new(),
+            named_has_wire_offset: BTreeMap::new(),
             enum_c_type: BTreeMap::new(),
             bitflags_c_type: BTreeMap::new(),
             used_c_types: BTreeSet::new(),
@@ -298,6 +300,20 @@ impl<'a> Codegen<'a> {
                 return cand;
             }
             n += 1;
+        }
+    }
+
+    fn expr_has_wire_offset(&self, expr: &LensExpr) -> bool {
+        match expr {
+            LensExpr::WireOffset => true,
+            LensExpr::Quotient { .. } => false,
+            LensExpr::Ref(name) => self.named_has_wire_offset[name],
+            LensExpr::Array { elem, .. }
+            | LensExpr::DepArray { elem, .. }
+            | LensExpr::LengthPrefixed { sub: elem, .. } => self.expr_has_wire_offset(elem),
+            LensExpr::Seq(fields) => fields.iter().any(|f| self.expr_has_wire_offset(&f.lens)),
+            LensExpr::Alt(branches) => branches.iter().any(|b| self.expr_has_wire_offset(&b.lens)),
+            _ => false,
         }
     }
 
@@ -1949,7 +1965,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     let fn_nm = format!("{}_{}_write_impl", self.mod_snake, to_snake(name));
                     let _ = writeln!(out, "{indent}{fn_nm}(NULL, _out, &{cur});");
                 } else {
-                    let suffix = if mark_offsets {
+                    let suffix = if mark_offsets && self.named_has_wire_offset[name] {
                         "write_marked_impl"
                     } else {
                         "write_impl"
@@ -2206,8 +2222,10 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             c_ty.clone()
         };
         let is_wrapped = eff_ty != c_ty;
+        let has_markers = !is_unit && self.expr_has_wire_offset(&expr);
         self.named_c_type.insert(lens_name.to_string(), eff_ty.clone());
         self.named_is_unit.insert(lens_name.to_string(), is_unit);
+        self.named_has_wire_offset.insert(lens_name.to_string(), has_markers);
 
         let st = self.status_ty.clone();
         let ok_st = self.st("OK");
@@ -2343,17 +2361,19 @@ static inline {st} {p}_{sn}_parse_impl(const uint8_t *_buf, uint32_t _end, {eff_
 }}\n"
         );
 
-        let mut wmbody = String::new();
-        let _ = writeln!(wmbody, "    (void)_val;");
-        self.emit_write_body(&mut wmbody, "    ", &expr, m_src, "_cur", true);
-        let _ = writeln!(
-            self.fns_out,
-            "static inline void {p}_{sn}_write_marked_impl({eff_ty} *_val, uint8_t *_out, uint32_t *_cur_io) {{
+        if has_markers {
+            let mut wmbody = String::new();
+            let _ = writeln!(wmbody, "    (void)_val;");
+            self.emit_write_body(&mut wmbody, "    ", &expr, m_src, "_cur", true);
+            let _ = writeln!(
+                self.fns_out,
+                "static inline void {p}_{sn}_write_marked_impl({eff_ty} *_val, uint8_t *_out, uint32_t *_cur_io) {{
     (void)_out;
     uint32_t _cur = *_cur_io;
 {wmbody}    *_cur_io = _cur;
 }}\n"
-        );
+            );
+        }
 
         let _ = writeln!(
             self.fns_out,
@@ -2407,21 +2427,6 @@ static inline {st} {p}_{sn}_emit(const {eff_ty} *val, uint8_t *out_buf, uint32_t
         {p}_{sn}_write_impl(val, out_buf, &_cur);
         if (out_written != NULL) *out_written = _cur;
     }}
-    return {ok_st};
-}}
-
-static inline {st} {p}_{sn}_emit_marked({eff_ty} *val, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_written, uint32_t *out_needed) {{
-    if (out_written != NULL) *out_written = 0u;
-    if (out_needed != NULL) *out_needed = 0u;
-    if (val == NULL) return {err_null};
-    uint32_t _needed = 0u;
-    {st} _mst = {p}_{sn}_measure(val, &_needed);
-    if (_mst != {ok_st}) return _mst;
-    if (out_needed != NULL) *out_needed = _needed;
-    if (out_cap < _needed || (_needed > 0u && out_buf == NULL)) return {err_ng};
-    uint32_t _cur = 0u;
-    {p}_{sn}_write_marked_impl(val, out_buf, &_cur);
-    if (out_written != NULL) *out_written = _cur;
     return {ok_st};
 }}
 
@@ -2495,13 +2500,32 @@ static inline bool {p}_{sn}_try_parse_exact(const uint8_t *buf, uint32_t buf_len
 static inline bool {p}_{sn}_try_emit(const {eff_ty} *val, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_written, uint32_t *out_needed) {{
     return {p}_{sn}_emit(val, out_buf, out_cap, out_written, out_needed) == {ok_st};
 }}
-static inline bool {p}_{sn}_try_emit_marked({eff_ty} *val, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_written, uint32_t *out_needed) {{
-    return {p}_{sn}_emit_marked(val, out_buf, out_cap, out_written, out_needed) == {ok_st};
-}}
 static inline bool {p}_{sn}_try_canon(const uint8_t *in_buf, uint32_t in_len, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_consumed, uint32_t *out_written, uint32_t *out_needed) {{
     return {p}_{sn}_canon(in_buf, in_len, out_buf, out_cap, out_consumed, out_written, out_needed) == {ok_st};
 }}\n"
         );
+        if has_markers {
+            let _ = writeln!(
+                self.fns_out,
+                "static inline {st} {p}_{sn}_emit_marked({eff_ty} *val, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_written, uint32_t *out_needed) {{
+    if (out_written != NULL) *out_written = 0u;
+    if (out_needed != NULL) *out_needed = 0u;
+    if (val == NULL) return {err_null};
+    uint32_t _needed = 0u;
+    {st} _mst = {p}_{sn}_measure(val, &_needed);
+    if (_mst != {ok_st}) return _mst;
+    if (out_needed != NULL) *out_needed = _needed;
+    if (out_cap < _needed || (_needed > 0u && out_buf == NULL)) return {err_ng};
+    uint32_t _cur = 0u;
+    {p}_{sn}_write_marked_impl(val, out_buf, &_cur);
+    if (out_written != NULL) *out_written = _cur;
+    return {ok_st};
+}}
+static inline bool {p}_{sn}_try_emit_marked({eff_ty} *val, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_written, uint32_t *out_needed) {{
+    return {p}_{sn}_emit_marked(val, out_buf, out_cap, out_written, out_needed) == {ok_st};
+}}\n"
+            );
+        }
     }
 
     fn named_or_struct_is_top(&self, expr: &LensExpr) -> bool {
