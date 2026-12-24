@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Instant;
 
-fn smt_sort(ty: HostScalarTy) -> &'static str {
+pub(super) fn smt_sort(ty: HostScalarTy) -> &'static str {
     match ty {
         HostScalarTy::U8 => "(_ BitVec 8)",
         HostScalarTy::U16 | HostScalarTy::I16 => "(_ BitVec 16)",
@@ -60,7 +60,7 @@ fn smt_int_lit(iv: i128, ty: HostScalarTy) -> String {
     }
 }
 
-fn smt_field_range_pred(val_s: &str, ty: HostScalarTy, fd: &HostFieldDef) -> Option<String> {
+pub(super) fn smt_field_range_pred(val_s: &str, ty: HostScalarTy, fd: &HostFieldDef) -> Option<String> {
     if ty == HostScalarTy::F32 {
         let (lo, hi) = fd.f32_range()?;
         let lo_s = smt_f32_lit(lo);
@@ -99,7 +99,7 @@ fn smt_field_range_pred(val_s: &str, ty: HostScalarTy, fd: &HostFieldDef) -> Opt
     }
 }
 
-fn smt_domain_pred(val_s: &str, ty: HostScalarTy, domain: &ColDomain) -> Option<String> {
+pub(super) fn smt_domain_pred(val_s: &str, ty: HostScalarTy, domain: &ColDomain) -> Option<String> {
     if ty.is_float() {
         return None;
     }
@@ -147,6 +147,56 @@ pub(super) struct LoopFrame {
     continues: Vec<SymState>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ProbeTargetKey {
+    Col(String, HostScalarTy),
+    Fk(String, String, HostScalarTy),
+    Slice(String, HostScalarTy),
+}
+
+impl ProbeTargetKey {
+    pub(super) fn elem_ty(&self) -> HostScalarTy {
+        match self {
+            Self::Col(_, t) | Self::Fk(_, _, t) | Self::Slice(_, t) => *t,
+        }
+    }
+
+    fn sort_key(&self) -> (u8, &str, &str) {
+        match self {
+            Self::Col(c, _) => (0, c.as_str(), ""),
+            Self::Fk(t, f, _) => (1, t.as_str(), f.as_str()),
+            Self::Slice(s, _) => (2, s.as_str(), ""),
+        }
+    }
+}
+
+impl Ord for ProbeTargetKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for ProbeTargetKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum ProbeWriteSite {
+    Point {
+        pc: String,
+        target: ProbeTargetKey,
+        idx: String,
+    },
+    Range {
+        pc: String,
+        target: ProbeTargetKey,
+        off: String,
+        len: String,
+    },
+}
+
 pub(super) struct VcBuilder<'a> {
     pub(super) spec: &'a HostSpecModule,
     pub(super) proc_def: &'a HostProcDef,
@@ -155,6 +205,10 @@ pub(super) struct VcBuilder<'a> {
     pub(super) uses_fp: bool,
     obligations: Vec<(String, String)>,
     pub(super) probe_return_paths: Option<Vec<(String, String)>>,
+    pub(super) probe_writes: Option<Vec<ProbeWriteSite>>,
+    pub(super) inductive_loop_depth: usize,
+    pub(super) congruent_pure_calls: bool,
+    pub(super) pure_call_log: Vec<(String, Vec<String>, String)>,
     pub(super) arr_bases: BTreeMap<String, BTreeSet<String>>,
     pub(super) trusted_fk_bases: BTreeSet<String>,
     pub(super) trusted_domain_bases: BTreeSet<String>,
@@ -163,7 +217,7 @@ pub(super) struct VcBuilder<'a> {
 }
 
 impl<'a> VcBuilder<'a> {
-    fn target_table(&self) -> &'a HostTableDef {
+    pub(super) fn target_table(&self) -> &'a HostTableDef {
         self.spec
             .single_owner
             .as_ref()
@@ -192,7 +246,7 @@ impl<'a> VcBuilder<'a> {
         nm
     }
 
-    fn declare_sym_array(&mut self, prefix: &str, elem_ty: HostScalarTy) -> String {
+    pub(super) fn declare_sym_array(&mut self, prefix: &str, elem_ty: HostScalarTy) -> String {
         if elem_ty.is_float() {
             self.uses_fp = true;
         }
@@ -203,6 +257,15 @@ impl<'a> VcBuilder<'a> {
             "(declare-const {nm} (Array (_ BitVec 32) {sort}))"
         );
         nm
+    }
+
+    fn record_probe_write(&mut self, site: ProbeWriteSite) {
+        if self.inductive_loop_depth != 0 {
+            return;
+        }
+        if let Some(ref mut ws) = self.probe_writes {
+            ws.push(site);
+        }
     }
 
     fn record_violation(&mut self, pc: &str, label: impl Into<String>, bad_cond: &str) {
@@ -665,19 +728,69 @@ impl<'a> VcBuilder<'a> {
                     req_guard = req_ok;
                 }
                 let ret_sym = self.declare_sym_scalar(&format!("pure_ret_{callee}"), *ret_ty);
+                let assume_guard = if active_pc != "false" {
+                    smt_and(active_pc, &req_guard)
+                } else {
+                    "false".to_string()
+                };
+                if ret_ty.is_float() && self.congruent_pure_calls {
+                    let fin = format!("(and (not (fp.isNaN {ret_sym})) (not (fp.isInfinite {ret_sym})))");
+                    let _ = writeln!(self.decls, "(assert {fin})");
+                }
                 if let Some(ens) = &callee_def.ensures {
                     entry_st
                         .vars
                         .insert("result".to_string(), (ret_sym.clone(), *ret_ty));
                     let ens_s = self.eval_expr(ens, &entry_st, active_pc);
-                    let assume_guard = if active_pc != "false" {
-                        smt_and(active_pc, &req_guard)
-                    } else {
-                        "false".to_string()
-                    };
                     if assume_guard != "false" {
                         let _ = writeln!(self.decls, "(assert (=> {assume_guard} {ens_s}))");
                     }
+                }
+                if self.congruent_pure_calls {
+                    let mut arg_syms = Vec::with_capacity(callee_def.params.len());
+                    for cp in &callee_def.params {
+                        match cp.ty {
+                            ProcParamTy::Scalar(_) => {
+                                if let Some((s, _)) = entry_st.vars.get(&cp.name) {
+                                    arg_syms.push(s.clone());
+                                }
+                            }
+                            ProcParamTy::Slice { .. } => {
+                                if let Some((s, _)) = entry_st.slices.get(&cp.name) {
+                                    arg_syms.push(s.clone());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    for (prev_callee, prev_args, prev_ret) in &self.pure_call_log {
+                        if prev_callee == callee && prev_args.len() == arg_syms.len() {
+                            let eq_args = if arg_syms.is_empty() {
+                                "true".to_string()
+                            } else {
+                                let parts: Vec<String> = arg_syms
+                                    .iter()
+                                    .zip(prev_args.iter())
+                                    .map(|(a, b)| format!("(= {a} {b})"))
+                                    .collect();
+                                if parts.len() == 1 {
+                                    parts[0].clone()
+                                } else {
+                                    format!("(and {})", parts.join(" "))
+                                }
+                            };
+                            if eq_args == "true" {
+                                let _ = writeln!(self.decls, "(assert (= {ret_sym} {prev_ret}))");
+                            } else {
+                                let _ = writeln!(
+                                    self.decls,
+                                    "(assert (=> {eq_args} (= {ret_sym} {prev_ret})))"
+                                );
+                            }
+                        }
+                    }
+                    self.pure_call_log
+                        .push((callee.clone(), arg_syms, ret_sym.clone()));
                 }
                 ret_sym
             }
@@ -1172,6 +1285,13 @@ impl<'a> VcBuilder<'a> {
                 let bases = self.arr_bases.get(old_arr).cloned().unwrap_or_default();
                 self.arr_bases.insert(new_arr.clone(), bases);
                 st.cols.insert(col.clone(), (new_arr, *ty));
+                if cur_pc != "false" {
+                    self.record_probe_write(ProbeWriteSite::Point {
+                        pc: cur_pc,
+                        target: ProbeTargetKey::Col(col.clone(), *ty),
+                        idx: idx_s,
+                    });
+                }
             }
             ProcStmt::SetFk {
                 fk_table,
@@ -1194,6 +1314,13 @@ impl<'a> VcBuilder<'a> {
                 let new_arr =
                     self.bind_def("fk_wr", &sort, &format!("(store {old_arr} {idx_s} {val_s})"));
                 st.fks.insert(key, (new_arr, *ty));
+                if cur_pc != "false" {
+                    self.record_probe_write(ProbeWriteSite::Point {
+                        pc: cur_pc,
+                        target: ProbeTargetKey::Fk(fk_table.clone(), field.clone(), *ty),
+                        idx: idx_s,
+                    });
+                }
             }
             ProcStmt::SetSlice {
                 slice_param,
@@ -1215,6 +1342,13 @@ impl<'a> VcBuilder<'a> {
                 let new_arr =
                     self.bind_def("sl_wr", &sort, &format!("(store {old_arr} {idx_s} {val_s})"));
                 st.slices.insert(slice_param.clone(), (new_arr, *elem_ty));
+                if cur_pc != "false" {
+                    self.record_probe_write(ProbeWriteSite::Point {
+                        pc: cur_pc,
+                        target: ProbeTargetKey::Slice(slice_param.clone(), *elem_ty),
+                        idx: idx_s,
+                    });
+                }
             }
             ProcStmt::WriteBytes {
                 slice_param,
@@ -1258,6 +1392,20 @@ impl<'a> VcBuilder<'a> {
                 }
                 st.slices
                     .insert(slice_param.clone(), (cur_arr, HostScalarTy::U8));
+                if cur_pc != "false" {
+                    for k in 0..w {
+                        let off_e = if k == 0 {
+                            pos_s.clone()
+                        } else {
+                            format!("(bvadd {pos_s} #x{k:08x})")
+                        };
+                        self.record_probe_write(ProbeWriteSite::Point {
+                            pc: cur_pc.clone(),
+                            target: ProbeTargetKey::Slice(slice_param.clone(), HostScalarTy::U8),
+                            idx: off_e,
+                        });
+                    }
+                }
             }
             ProcStmt::CopySlice {
                 dst_param,
@@ -1311,6 +1459,38 @@ impl<'a> VcBuilder<'a> {
                         format!("(select {s_arr} {s_idx})")
                     },
                 );
+                if cur_pc != "false" {
+                    if let ProcExpr::IntLit(n, _) = copy_len {
+                        if *n >= 0 && *n <= 16 {
+                            for k in 0..(*n as u32) {
+                                let d_idx = if k == 0 {
+                                    d_off.clone()
+                                } else {
+                                    format!("(bvadd {d_off} #x{k:08x})")
+                                };
+                                self.record_probe_write(ProbeWriteSite::Point {
+                                    pc: cur_pc.clone(),
+                                    target: ProbeTargetKey::Slice(dst_param.clone(), *elem_ty),
+                                    idx: d_idx,
+                                });
+                            }
+                        } else {
+                            self.record_probe_write(ProbeWriteSite::Range {
+                                pc: cur_pc,
+                                target: ProbeTargetKey::Slice(dst_param.clone(), *elem_ty),
+                                off: d_off,
+                                len: c_len,
+                            });
+                        }
+                    } else {
+                        self.record_probe_write(ProbeWriteSite::Range {
+                            pc: cur_pc,
+                            target: ProbeTargetKey::Slice(dst_param.clone(), *elem_ty),
+                            off: d_off,
+                            len: c_len,
+                        });
+                    }
+                }
             }
             ProcStmt::FillSlice {
                 dst_param,
@@ -1344,6 +1524,38 @@ impl<'a> VcBuilder<'a> {
                     "fill_sl",
                     |_| v_s.clone(),
                 );
+                if cur_pc != "false" {
+                    if let ProcExpr::IntLit(n, _) = fill_len {
+                        if *n >= 0 && *n <= 16 {
+                            for k in 0..(*n as u32) {
+                                let d_idx = if k == 0 {
+                                    d_off.clone()
+                                } else {
+                                    format!("(bvadd {d_off} #x{k:08x})")
+                                };
+                                self.record_probe_write(ProbeWriteSite::Point {
+                                    pc: cur_pc.clone(),
+                                    target: ProbeTargetKey::Slice(dst_param.clone(), *elem_ty),
+                                    idx: d_idx,
+                                });
+                            }
+                        } else {
+                            self.record_probe_write(ProbeWriteSite::Range {
+                                pc: cur_pc,
+                                target: ProbeTargetKey::Slice(dst_param.clone(), *elem_ty),
+                                off: d_off,
+                                len: f_len,
+                            });
+                        }
+                    } else {
+                        self.record_probe_write(ProbeWriteSite::Range {
+                            pc: cur_pc,
+                            target: ProbeTargetKey::Slice(dst_param.clone(), *elem_ty),
+                            off: d_off,
+                            len: f_len,
+                        });
+                    }
+                }
             }
             ProcStmt::Call {
                 assign,
@@ -1372,10 +1584,30 @@ impl<'a> VcBuilder<'a> {
 
                 // 2. Havoc callee write frame (columns, foreign tables, mut_slice args, and out args)
                 for wc in &callee_def.writes {
+                    let cty = st.cols[wc].1;
                     self.havoc_col_array(st, "call", wc);
+                    if cur_pc != "false" {
+                        self.record_probe_write(ProbeWriteSite::Range {
+                            pc: cur_pc.clone(),
+                            target: ProbeTargetKey::Col(wc.clone(), cty),
+                            off: "#x00000000".to_string(),
+                            len: "sym_table_cap".to_string(),
+                        });
+                    }
                 }
                 for wf in &callee_def.fk_writes {
+                    let fty = st.fks[wf].1;
                     self.havoc_fk_array(st, "call", wf);
+                    if cur_pc != "false" {
+                        if let Some(ft) = self.spec.find_foreign_table(&wf.0) {
+                            self.record_probe_write(ProbeWriteSite::Range {
+                                pc: cur_pc.clone(),
+                                target: ProbeTargetKey::Fk(wf.0.clone(), wf.1.clone(), fty),
+                                off: "#x00000000".to_string(),
+                                len: format!("#x{:08x}", ft.cap as u32),
+                            });
+                        }
+                    }
                 }
                 let mut post_st = entry_st;
                 post_st.cols = st.cols.clone();
@@ -1384,12 +1616,25 @@ impl<'a> VcBuilder<'a> {
                     match (&cp.ty, arg) {
                         (
                             ProcParamTy::MutSlice { elem, .. },
-                            ProcCallArg::SliceVar { param_name, .. },
+                            ProcCallArg::SliceVar {
+                                param_name,
+                                len_param,
+                                ..
+                            },
                         ) => {
                             let ha =
                                 self.declare_sym_array(&format!("call_sl_{param_name}"), *elem);
                             st.slices.insert(param_name.clone(), (ha.clone(), *elem));
                             post_st.slices.insert(cp.name.clone(), (ha, *elem));
+                            if cur_pc != "false" {
+                                let len_s = st.vars[len_param].0.clone();
+                                self.record_probe_write(ProbeWriteSite::Range {
+                                    pc: cur_pc.clone(),
+                                    target: ProbeTargetKey::Slice(param_name.clone(), *elem),
+                                    off: "#x00000000".to_string(),
+                                    len: len_s,
+                                });
+                            }
                         }
                         (
                             ProcParamTy::OutScalar(pty),
@@ -1640,7 +1885,9 @@ impl<'a> VcBuilder<'a> {
                         breaks: Vec::new(),
                         continues: Vec::new(),
                     });
+                    self.inductive_loop_depth += 1;
                     self.exec_block(body, &mut step_st);
+                    self.inductive_loop_depth -= 1;
                     let frame = self.loop_stack.pop().expect("balanced loop_stack");
                     step_st.vars.retain(|vn, _| ind_keep.contains(vn));
                     for c_st in frame.continues {
@@ -1692,6 +1939,45 @@ impl<'a> VcBuilder<'a> {
 
                 let outer_vars: Vec<String> = st.vars.keys().cloned().collect();
                 self.havoc_loop_targets(st, "post", &mut_vars, &mut_outs, &mut_cols, &mut_fks, &mut_slices);
+                if cur_pc != "false" {
+                    for wc in &mut_cols {
+                        let cty = st.cols[wc].1;
+                        self.record_probe_write(ProbeWriteSite::Range {
+                            pc: cur_pc.clone(),
+                            target: ProbeTargetKey::Col(wc.clone(), cty),
+                            off: "#x00000000".to_string(),
+                            len: "sym_table_cap".to_string(),
+                        });
+                    }
+                    for wf in &mut_fks {
+                        let fty = st.fks[wf].1;
+                        if let Some(ft) = self.spec.find_foreign_table(&wf.0) {
+                            self.record_probe_write(ProbeWriteSite::Range {
+                                pc: cur_pc.clone(),
+                                target: ProbeTargetKey::Fk(wf.0.clone(), wf.1.clone(), fty),
+                                off: "#x00000000".to_string(),
+                                len: format!("#x{:08x}", ft.cap as u32),
+                            });
+                        }
+                    }
+                    for sp in &mut_slices {
+                        let elem = st.slices[sp].1;
+                        if let Some(len_param) = self.proc_def.params.iter().find_map(|p| match &p.ty {
+                            ProcParamTy::MutSlice { len_param, .. } if p.name == *sp => {
+                                Some(len_param.as_str())
+                            }
+                            _ => None,
+                        }) {
+                            let len_s = st.vars[len_param].0.clone();
+                            self.record_probe_write(ProbeWriteSite::Range {
+                                pc: cur_pc.clone(),
+                                target: ProbeTargetKey::Slice(sp.clone(), elem),
+                                off: "#x00000000".to_string(),
+                                len: len_s,
+                            });
+                        }
+                    }
+                }
                 let mut post_inv = if had_breaks {
                     let exit_ivar =
                         self.declare_sym_scalar(&format!("exit_{ivar}"), HostScalarTy::U32);
@@ -1888,6 +2174,10 @@ pub(super) fn init_proc_vc<'a>(
         uses_fp: matches!(proc_def.ret_ty, ProcRetTy::Scalar(t) if t.is_float()),
         obligations: Vec::new(),
         probe_return_paths: None,
+        probe_writes: None,
+        inductive_loop_depth: 0,
+        congruent_pure_calls: false,
+        pure_call_log: Vec::new(),
         arr_bases: BTreeMap::new(),
         trusted_fk_bases: BTreeSet::new(),
         trusted_domain_bases: BTreeSet::new(),

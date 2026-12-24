@@ -136,7 +136,7 @@ pub fn probe_host_spec_smt(spec: &HostSpecModule) -> Result<ProbeReport, String>
                             kind: "proc_postcondition".to_string(),
                             status: "under_constrained".to_string(),
                             witness: witness_opt(&model),
-                            detail: "two distinct output tuples both satisfy requires && ensures".to_string(),
+                            detail: "two distinct output/post-state outcomes both satisfy requires && ensures".to_string(),
                         });
                     }
                     SmtProofOutcome::SolverUnavailable => {
@@ -453,4 +453,94 @@ pub fn probe_spec_module_smt(spec: &SpecModule) -> Result<ProbeReport, String> {
         items,
         summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erminea_spec::host_proto::load_host_spec_sexp;
+
+    fn post_status(rep: &ProbeReport, proc_name: &str) -> String {
+        rep.items
+            .iter()
+            .find(|it| {
+                it.name == format!("proc::{proc_name}") && it.kind == "proc_postcondition"
+            })
+            .map(|it| it.status.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn probe_wire_codec_writer_detects_missing_byte_constraints() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/domain_probes/wire_codec_writer.spec.ermn"
+        );
+        let spec = erminea_spec::host_proto::load_host_spec_from_path(std::path::Path::new(path))
+            .expect("load wire_codec_writer.spec.ermn");
+        let rep = probe_host_spec_smt(&spec).expect("probe wire_codec_writer");
+        assert!(rep.ok, "unexpected vacuous proc: {rep:?}");
+        assert_eq!(post_status(&rep, "write_frame_header_12b"), "deterministic");
+        assert_eq!(
+            post_status(&rep, "append_tlv_bytes_proved"),
+            "under_constrained"
+        );
+    }
+
+    #[test]
+    fn probe_set_col_and_pure_helper_congruence() {
+        let src = r#"
+(host_spec probe_write_det
+  (table Scores (cap 64) (field score u32))
+  (context pure (forbid alloc lock syscall))
+  (single_owner (target Scores)
+    (proc helper_fn
+      (ctx pure)
+      (params (x u32))
+      (returns u32)
+      (return { x }))
+    (proc set_row_exact
+      (ctx pure)
+      (write score)
+      (params (idx u32))
+      (requires { idx < 64 })
+      (returns u32)
+      (ensures { result == 7 && score[idx] == 7 })
+      (set_col score idx 7)
+      (return 7))
+    (proc set_row_weak
+      (ctx pure)
+      (write score)
+      (params (idx u32))
+      (requires { idx < 64 })
+      (returns u32)
+      (ensures { result == 7 })
+      (set_col score idx 7)
+      (return 7))
+    (proc set_row_cond
+      (ctx pure)
+      (write score)
+      (params (idx u32) (do_write u32))
+      (requires { idx < 64 })
+      (returns u32)
+      (ensures { (do_write == 0 ==> result == 0) && (do_write != 0 ==> (result == 1 && score[idx] == 9)) })
+      (when { do_write == 0 }
+        (return 0))
+      (set_col score idx 9)
+      (return 1))
+    (proc call_helper_exact
+      (ctx pure)
+      (params (x u32))
+      (returns u32)
+      (ensures { result == helper_fn(x) })
+      (return { helper_fn(x) }))))
+"#;
+        let spec = load_host_spec_sexp(src).expect("parse probe_write_det");
+        let rep = probe_host_spec_smt(&spec).expect("probe probe_write_det");
+        assert!(rep.ok, "unexpected vacuous proc: {rep:?}");
+        assert_eq!(post_status(&rep, "set_row_exact"), "deterministic");
+        assert_eq!(post_status(&rep, "set_row_weak"), "under_constrained");
+        assert_eq!(post_status(&rep, "set_row_cond"), "deterministic");
+        assert_eq!(post_status(&rep, "call_helper_exact"), "deterministic");
+    }
 }
