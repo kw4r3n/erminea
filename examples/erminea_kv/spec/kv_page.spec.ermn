@@ -1,0 +1,375 @@
+(host_spec kv_page
+  (context storage_core (forbid alloc lock syscall))
+  (const PAGE_BYTES u32 4096)
+  (const PAGE_MAGIC u32 0x50564b45)
+  (const HDR_BYTES u32 16)
+  (const MAX_SLOTS u32 128)
+  (const MAX_KEY_LEN u32 64)
+  (const MAX_VAL_LEN u32 1024)
+  (const ST_OK u8 0)
+  (const ST_NOT_FOUND u8 1)
+  (const ST_NEED_COMPACT u8 2)
+  (const ST_FULL u8 3)
+  (const ST_CORRUPT u8 4)
+
+  (single_owner
+    (proc fnv1a32_span
+      (ctx storage_core)
+      (params (buf (slice u8 buf_len)) (buf_len u32) (off u32) (span_len u32))
+      (returns u32)
+      (requires { off <= buf_len && span_len <= buf_len - off })
+      (var h u32 0x811c9dc5)
+      (for i
+        0
+        span_len
+        (invariant { i <= span_len })
+        (let b u32 { to_u32(read_u8(buf, off + i)) })
+        (set_var h { (h ^ b) * 0x01000193 }))
+      (return h))
+
+    (proc hash16_key
+      (ctx storage_core)
+      (params (key (slice u8 key_len)) (key_len u32))
+      (returns u16)
+      (requires { key_len <= MAX_KEY_LEN })
+      (let h u32 { fnv1a32_span(key, key_len, 0, key_len) })
+      (return { to_u16((h >> 16) ^ (h & 0xffff)) }))
+
+    (proc slice_key_eq
+      (ctx storage_core)
+      (params
+        (page (slice u8 page_len))
+        (page_len u32)
+        (rec_off u32)
+        (key (slice u8 key_len))
+        (key_len u32))
+      (returns u8)
+      (requires
+        { key_len <= MAX_KEY_LEN && rec_off <= page_len && key_len <= page_len - rec_off })
+      (ensures { result <= 1 })
+      (for i
+        0
+        key_len
+        (invariant { i <= key_len })
+        (when { read_u8(page, rec_off + i) != read_u8(key, i) } (return 0)))
+      (return 1))
+
+    (proc page_init
+      (ctx storage_core)
+      (params (page (mut_slice u8 page_len)) (page_len u32) (lsn u32))
+      (returns void)
+      (requires { page_len == PAGE_BYTES })
+      (ensures
+        {
+        read_u32_le(page, 0) == PAGE_MAGIC
+          && read_u16_le(page, 4) == 0
+          && read_u16_le(page, 6) == 4096
+          && read_u16_le(page, 8) == 0
+          && read_u16_le(page, 10) == 0
+          && read_u32_le(page, 12) == lsn
+      })
+      (write_u32_le page 0 PAGE_MAGIC)
+      (write_u16_le page 4 0)
+      (write_u16_le page 6 4096)
+      (write_u16_le page 8 0)
+      (write_u16_le page 10 0)
+      (write_u32_le page 12 lsn))
+
+    (proc page_validate
+      (ctx storage_core)
+      (params (page (slice u8 page_len)) (page_len u32))
+      (returns u8)
+      (requires { page_len == PAGE_BYTES })
+      (ensures
+        {
+        result <= 1
+          && (result == 1 ==> (
+            read_u32_le(page, 0) == PAGE_MAGIC
+              && to_u32(read_u16_le(page, 4)) <= MAX_SLOTS
+              && to_u32(read_u16_le(page, 6)) <= PAGE_BYTES
+              && to_u32(read_u16_le(page, 6)) >= HDR_BYTES + to_u32(read_u16_le(page, 4)) * 8
+              && to_u32(read_u16_le(page, 8)) <= PAGE_BYTES - to_u32(read_u16_le(page, 6))
+              && read_u16_le(page, 10) == 0
+          ))
+      })
+      (when { read_u32_le(page, 0) != PAGE_MAGIC } (return 0))
+      (let slot_count u32 { to_u32(read_u16_le(page, 4)) })
+      (let free_end u32 { to_u32(read_u16_le(page, 6)) })
+      (let dead_bytes u32 { to_u32(read_u16_le(page, 8)) })
+      (let flags u16 { read_u16_le(page, 10) })
+      (when { slot_count > MAX_SLOTS || free_end > PAGE_BYTES || flags != 0 } (return 0))
+      (let dir_end u32 { HDR_BYTES + slot_count * 8 })
+      (when { free_end < dir_end || dead_bytes > PAGE_BYTES - free_end } (return 0))
+      (for i
+        0
+        slot_count
+        (invariant { i <= slot_count })
+        (let soff u32 { HDR_BYTES + i * 8 })
+        (let rec_off u32 { to_u32(read_u16_le(page, soff)) })
+        (let klen u32 { to_u32(read_u16_le(page, soff + 2)) })
+        (let vlen u32 { to_u32(read_u16_le(page, soff + 4)) })
+        (when { klen < 1 || klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN } (return 0))
+        (when { rec_off < free_end || rec_off > PAGE_BYTES } (return 0))
+        (when { klen + vlen > PAGE_BYTES - rec_off } (return 0)))
+      (return 1))
+
+    (proc page_find_slot
+      (ctx storage_core)
+      (params
+        (page (slice u8 page_len))
+        (page_len u32)
+        (key (slice u8 key_len))
+        (key_len u32)
+        (out_idx (out u32))
+        (out_val_off (out u32))
+        (out_val_len (out u32)))
+      (returns u8)
+      (requires { page_len == PAGE_BYTES && key_len >= 1 && key_len <= MAX_KEY_LEN })
+      (ensures
+        {
+        result <= 4
+          && (result == 0 ==> (out_idx < MAX_SLOTS && out_val_off <= PAGE_BYTES && out_val_len <= PAGE_BYTES - out_val_off))
+      })
+      (set_out out_idx 0)
+      (set_out out_val_off 0)
+      (set_out out_val_len 0)
+      (let ok u8 { page_validate(page, page_len) })
+      (when { ok == 0 } (return ST_CORRUPT))
+      (let slot_count u32 { to_u32(read_u16_le(page, 4)) })
+      (let free_end u32 { to_u32(read_u16_le(page, 6)) })
+      (let h16 u16 { hash16_key(key, key_len) })
+      (for i
+        0
+        slot_count
+        (invariant { i <= slot_count })
+        (let soff u32 { HDR_BYTES + i * 8 })
+        (let rec_off u32 { to_u32(read_u16_le(page, soff)) })
+        (let klen u32 { to_u32(read_u16_le(page, soff + 2)) })
+        (let vlen u32 { to_u32(read_u16_le(page, soff + 4)) })
+        (let sh16 u16 { read_u16_le(page, soff + 6) })
+        (when { klen < 1 || klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN } (return ST_CORRUPT))
+        (when
+          { rec_off < free_end || rec_off > PAGE_BYTES || klen + vlen > PAGE_BYTES - rec_off }
+          (return ST_CORRUPT))
+        (when
+          { sh16 == h16 && klen == key_len }
+          (let matched u8 { slice_key_eq(page, page_len, rec_off, key, key_len) })
+          (when
+            { matched == 1 }
+            (set_out out_idx i)
+            (set_out out_val_off { rec_off + klen })
+            (set_out out_val_len vlen)
+            (return ST_OK))))
+      (return ST_NOT_FOUND))
+
+    (proc page_put
+      (ctx storage_core)
+      (params
+        (page (mut_slice u8 page_len))
+        (page_len u32)
+        (key (slice u8 key_len))
+        (key_len u32)
+        (val (slice u8 val_len))
+        (val_len u32)
+        (lsn u32))
+      (returns u8)
+      (requires
+        { page_len == PAGE_BYTES && key_len >= 1 && key_len <= MAX_KEY_LEN && val_len <= MAX_VAL_LEN })
+      (ensures { result == 0 || result == 2 || result == 3 || result == 4 })
+      (let ok u8 { page_validate(page, page_len) })
+      (when { ok == 0 } (return ST_CORRUPT))
+      (let slot_count u32 { to_u32(read_u16_le(page, 4)) })
+      (let free_end u32 { to_u32(read_u16_le(page, 6)) })
+      (let dead_bytes u32 { to_u32(read_u16_le(page, 8)) })
+      (let dir_end u32 { HDR_BYTES + slot_count * 8 })
+      (let avail u32 { free_end - dir_end })
+      (let h16 u16 { hash16_key(key, key_len) })
+      (let rec_len u32 { key_len + val_len })
+      (var found_idx u32 MAX_SLOTS)
+      (var old_off u32 0)
+      (var old_vlen u32 0)
+      (for i
+        0
+        slot_count
+        (invariant
+          {
+          i <= slot_count
+            && (found_idx == MAX_SLOTS || (found_idx < slot_count && old_off <= PAGE_BYTES && old_vlen <= MAX_VAL_LEN && old_off >= free_end && key_len + old_vlen <= PAGE_BYTES - old_off))
+        })
+        (let soff u32 { HDR_BYTES + i * 8 })
+        (let rec_off u32 { to_u32(read_u16_le(page, soff)) })
+        (let klen u32 { to_u32(read_u16_le(page, soff + 2)) })
+        (let vlen u32 { to_u32(read_u16_le(page, soff + 4)) })
+        (let sh16 u16 { read_u16_le(page, soff + 6) })
+        (when { klen < 1 || klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN } (return ST_CORRUPT))
+        (when
+          { rec_off < free_end || rec_off > PAGE_BYTES || klen + vlen > PAGE_BYTES - rec_off }
+          (return ST_CORRUPT))
+        (when
+          { sh16 == h16 && klen == key_len }
+          (let matched u8 { slice_key_eq(page, page_len, rec_off, key, key_len) })
+          (when
+            { matched == 1 }
+            (set_var found_idx i)
+            (set_var old_off rec_off)
+            (set_var old_vlen vlen)
+            (break))))
+      (when
+        { found_idx < slot_count }
+        (let target_soff u32 { HDR_BYTES + found_idx * 8 })
+        (if_stmt
+          { val_len <= old_vlen }
+          (then
+            (copy_slice page { old_off + key_len } val 0 val_len)
+            (write_u16_le page { target_soff + 4 } { to_u16(val_len) })
+            (write_u16_le page 8 { to_u16(dead_bytes + (old_vlen - val_len)) })
+            (write_u32_le page 12 lsn)
+            (return ST_OK))
+          (else
+            (when
+              { avail >= rec_len }
+              (let new_off u32 { free_end - rec_len })
+              (copy_slice page new_off key 0 key_len)
+              (copy_slice page { new_off + key_len } val 0 val_len)
+              (write_u16_le page target_soff { to_u16(new_off) })
+              (write_u16_le page { target_soff + 2 } { to_u16(key_len) })
+              (write_u16_le page { target_soff + 4 } { to_u16(val_len) })
+              (write_u16_le page { target_soff + 6 } h16)
+              (write_u16_le page 6 { to_u16(new_off) })
+              (write_u16_le page 8 { to_u16(dead_bytes + key_len + old_vlen) })
+              (write_u32_le page 12 lsn)
+              (return ST_OK))
+            (when
+              { avail + dead_bytes + key_len + old_vlen >= rec_len }
+              (return ST_NEED_COMPACT))
+            (return ST_FULL))))
+      (let need u32 { 8 + rec_len })
+      (when
+        { slot_count < MAX_SLOTS && avail >= need }
+        (let new_off u32 { free_end - rec_len })
+        (let new_soff u32 { HDR_BYTES + slot_count * 8 })
+        (copy_slice page new_off key 0 key_len)
+        (copy_slice page { new_off + key_len } val 0 val_len)
+        (write_u16_le page new_soff { to_u16(new_off) })
+        (write_u16_le page { new_soff + 2 } { to_u16(key_len) })
+        (write_u16_le page { new_soff + 4 } { to_u16(val_len) })
+        (write_u16_le page { new_soff + 6 } h16)
+        (write_u16_le page 4 { to_u16(slot_count + 1) })
+        (write_u16_le page 6 { to_u16(new_off) })
+        (write_u32_le page 12 lsn)
+        (return ST_OK))
+      (when { slot_count < MAX_SLOTS && avail + dead_bytes >= need } (return ST_NEED_COMPACT))
+      (return ST_FULL))
+
+    (proc page_delete
+      (ctx storage_core)
+      (params
+        (page (mut_slice u8 page_len))
+        (page_len u32)
+        (key (slice u8 key_len))
+        (key_len u32)
+        (lsn u32))
+      (returns u8)
+      (requires { page_len == PAGE_BYTES && key_len >= 1 && key_len <= MAX_KEY_LEN })
+      (ensures { result == 0 || result == 1 || result == 4 })
+      (let ok u8 { page_validate(page, page_len) })
+      (when { ok == 0 } (return ST_CORRUPT))
+      (let slot_count u32 { to_u32(read_u16_le(page, 4)) })
+      (let free_end u32 { to_u32(read_u16_le(page, 6)) })
+      (let dead_bytes u32 { to_u32(read_u16_le(page, 8)) })
+      (let h16 u16 { hash16_key(key, key_len) })
+      (var found_idx u32 MAX_SLOTS)
+      (var old_vlen u32 0)
+      (for i
+        0
+        slot_count
+        (invariant
+          {
+          i <= slot_count
+            && (found_idx == MAX_SLOTS || (found_idx < slot_count && old_vlen <= MAX_VAL_LEN))
+        })
+        (let soff u32 { HDR_BYTES + i * 8 })
+        (let rec_off u32 { to_u32(read_u16_le(page, soff)) })
+        (let klen u32 { to_u32(read_u16_le(page, soff + 2)) })
+        (let vlen u32 { to_u32(read_u16_le(page, soff + 4)) })
+        (let sh16 u16 { read_u16_le(page, soff + 6) })
+        (when { klen < 1 || klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN } (return ST_CORRUPT))
+        (when
+          { rec_off < free_end || rec_off > PAGE_BYTES || klen + vlen > PAGE_BYTES - rec_off }
+          (return ST_CORRUPT))
+        (when
+          { sh16 == h16 && klen == key_len }
+          (let matched u8 { slice_key_eq(page, page_len, rec_off, key, key_len) })
+          (when { matched == 1 } (set_var found_idx i) (set_var old_vlen vlen) (break))))
+      (when { found_idx >= slot_count } (return ST_NOT_FOUND))
+      (let new_dead u32 { dead_bytes + key_len + old_vlen })
+      (when { new_dead > PAGE_BYTES } (return ST_CORRUPT))
+      (let tail_cnt u32 { (slot_count - found_idx) - 1 })
+      (for s
+        0
+        tail_cnt
+        (invariant { s <= tail_cnt })
+        (let dst_off u32 { HDR_BYTES + (found_idx + s) * 8 })
+        (let src_off u32 { dst_off + 8 })
+        (let w0 u32 { read_u32_le(page, src_off) })
+        (let w1 u32 { read_u32_le(page, src_off + 4) })
+        (write_u32_le page dst_off w0)
+        (write_u32_le page { dst_off + 4 } w1))
+      (write_u16_le page 4 { to_u16(slot_count - 1) })
+      (write_u16_le page 8 { to_u16(new_dead) })
+      (write_u32_le page 12 lsn)
+      (return ST_OK))
+
+    (proc page_compact
+      (ctx storage_core)
+      (params
+        (src_page (slice u8 src_len))
+        (src_len u32)
+        (dst_page (mut_slice u8 dst_len))
+        (dst_len u32)
+        (lsn u32))
+      (returns u8)
+      (requires { src_len == PAGE_BYTES && dst_len == PAGE_BYTES })
+      (ensures { result == 0 || result == 4 })
+      (let ok u8 { page_validate(src_page, src_len) })
+      (when { ok == 0 } (return ST_CORRUPT))
+      (call page_init dst_page dst_len lsn)
+      (let slot_count u32 { to_u32(read_u16_le(src_page, 4)) })
+      (let src_free u32 { to_u32(read_u16_le(src_page, 6)) })
+      (var dst_slots u32 0)
+      (var dst_free u32 PAGE_BYTES)
+      (for i
+        0
+        slot_count
+        (invariant
+          {
+          i <= slot_count
+            && dst_slots <= i
+            && dst_free <= PAGE_BYTES
+            && dst_free >= HDR_BYTES + dst_slots * 8
+        })
+        (let soff u32 { HDR_BYTES + i * 8 })
+        (let rec_off u32 { to_u32(read_u16_le(src_page, soff)) })
+        (let klen u32 { to_u32(read_u16_le(src_page, soff + 2)) })
+        (let vlen u32 { to_u32(read_u16_le(src_page, soff + 4)) })
+        (let sh16 u16 { read_u16_le(src_page, soff + 6) })
+        (when { klen < 1 || klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN } (return ST_CORRUPT))
+        (when
+          { rec_off < src_free || rec_off > PAGE_BYTES || klen + vlen > PAGE_BYTES - rec_off }
+          (return ST_CORRUPT))
+        (let rec_len u32 { klen + vlen })
+        (let dst_dir_end u32 { HDR_BYTES + dst_slots * 8 })
+        (when { dst_free - dst_dir_end < 8 + rec_len } (return ST_CORRUPT))
+        (let new_off u32 { dst_free - rec_len })
+        (copy_slice dst_page new_off src_page rec_off rec_len)
+        (write_u16_le dst_page dst_dir_end { to_u16(new_off) })
+        (write_u16_le dst_page { dst_dir_end + 2 } { to_u16(klen) })
+        (write_u16_le dst_page { dst_dir_end + 4 } { to_u16(vlen) })
+        (write_u16_le dst_page { dst_dir_end + 6 } sh16)
+        (set_var dst_free new_off)
+        (set_var dst_slots { dst_slots + 1 }))
+      (write_u16_le dst_page 4 { to_u16(dst_slots) })
+      (write_u16_le dst_page 6 { to_u16(dst_free) })
+      (write_u16_le dst_page 8 0)
+      (write_u32_le dst_page 12 lsn)
+      (return ST_OK))))

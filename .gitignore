@@ -7,3 +7,4 @@
 *.spv
 *.ll
 /examples/lens_probes/generated/
+/examples/erminea_kv/generated/

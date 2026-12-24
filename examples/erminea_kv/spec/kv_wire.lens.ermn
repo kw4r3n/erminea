@@ -1,0 +1,52 @@
+(lens_module kv_wire
+  (lens Superblock
+    (seq
+      (_magic (const_bytes "ERMKV001"))
+      (version (u16_le_in 1 1))
+      (_page_bytes (const_u16_le 4096))
+      (_rsv (quotient (bytes 4) (default_hex "00000000")))
+      (crc_pos wire_offset)
+      (crc32 u32_le)
+      (body_pos wire_offset)
+      (checkpoint_lsn u64_le)
+      (page_count (u32_le_in 1 64))
+      (end_pos wire_offset)))
+  (lens WalOp
+    (alt
+      (branch Put
+        (seq
+          (_tag (const_u8 1))
+          (_pad (pad_bytes 1 (fill 0)))
+          (page_id (u16_le_in 0 63))
+          (key (dep_slice (u16_le_in 1 64) (max_len 64)))
+          (val (dep_slice (u16_le_in 0 1024) (max_len 1024)))))
+      (branch Del
+        (seq
+          (_tag (const_u8 2))
+          (_pad (pad_bytes 1 (fill 0)))
+          (page_id (u16_le_in 0 63))
+          (key (dep_slice (u16_le_in 1 64) (max_len 64)))))
+      (branch Commit
+        (seq
+          (_tag (const_u8 3))
+          (_pad (pad_bytes 3 (fill 0)))
+          (committed_ops u32_le)))
+      (branch Checkpoint
+        (seq
+          (_tag (const_u8 4))
+          (_pad (pad_bytes 3 (fill 0)))
+          (safe_lsn u64_le)))))
+  (lens WalRecord
+    (seq
+      (_magic (const_bytes "EKVW"))
+      (_ver (const_u8 1))
+      (_flags_rsv (quotient u8 (default_hex "00")))
+      (_hdr_pad (pad_bytes 2 (fill 0)))
+      (lsn u64_le)
+      (tx_id u32_le)
+      (crc_pos wire_offset)
+      (crc32 u32_le)
+      (body_pos wire_offset)
+      (op (length_prefixed u32_le WalOp))
+      (_align8 (align_pad 8 (fill 0)))
+      (end_pos wire_offset))))

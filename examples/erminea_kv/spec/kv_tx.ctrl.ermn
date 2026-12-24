@@ -1,0 +1,45 @@
+(ctrl kv_tx
+  (env KvTxEnv)
+  (policy (readable bool) (writable bool))
+  (region lifecycle
+    (initial Closed)
+    (preempt IoFault
+      (when kv_env_has_io_fault)
+      (policy (readable false) (writable false)))
+    (state Closed
+      (policy (readable false) (writable false)))
+    (state Open
+      (initial Recovering)
+      (policy (readable false) (writable false))
+      (hold db_lock
+        i32
+        (acquire kv_env_acquire_db_lock)
+        (release kv_env_release_db_lock)
+        (on_fail Closed))
+      (state Recovering)
+      (state Idle
+        (policy (readable true) (writable false)))
+      (state ReadTx
+        (policy (readable true) (writable false))
+        (hold snap_pin
+          i32
+          (acquire kv_env_pin_snapshot (db_lock))
+          (release kv_env_unpin_snapshot (db_lock))
+          (on_fail Idle)))
+      (state WriteTx
+        (policy (readable true) (writable true))
+        (hold stage_slot
+          i32
+          (acquire kv_env_acquire_stage (db_lock))
+          (release kv_env_release_stage (db_lock))
+          (on_fail Idle))))
+    (transitions
+      (trans mount (from Closed) (to Open))
+      (trans finish_recovery (from Recovering) (to Idle))
+      (trans begin_read (from Idle) (to ReadTx))
+      (trans end_read (from ReadTx) (to Idle))
+      (trans begin_write (from Idle) (to WriteTx))
+      (trans commit_write (from WriteTx) (to Idle))
+      (trans abort_write (from WriteTx) (to Idle))
+      (trans begin_checkpoint (from Idle) (to Recovering))
+      (trans close (from Open) (to Closed)))))
