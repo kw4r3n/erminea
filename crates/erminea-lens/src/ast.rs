@@ -219,6 +219,10 @@ pub enum LensExpr {
         lo: i128,
         hi: i128,
     },
+    IntExcept {
+        scalar: ScalarKind,
+        excluded: Vec<i128>,
+    },
     AsEnum {
         enum_name: String,
         scalar: ScalarKind,
@@ -229,6 +233,7 @@ pub enum LensExpr {
     },
     ConstBytes(Vec<u8>),
     FixedBytes(u32),
+    CStrPadded(u32),
     Array {
         count: u32,
         elem: Box<LensExpr>,
@@ -256,6 +261,10 @@ pub enum LensExpr {
     },
     DepArray {
         cnt_codec: LengthCodec,
+        max_count: u32,
+        elem: Box<LensExpr>,
+    },
+    RepeatUntilEnd {
         max_count: u32,
         elem: Box<LensExpr>,
     },
@@ -687,6 +696,29 @@ fn parse_int_in_bounds(node: &Sexp, scalar: ScalarKind, lo_n: &Sexp, hi_n: &Sexp
     Ok(LensExpr::IntIn { scalar, lo, hi })
 }
 
+fn parse_int_except(node: &Sexp, scalar: ScalarKind, vals_n: &Sexp) -> Result<LensExpr, String> {
+    let Some((ty_min, ty_max)) = scalar.int_bounds() else {
+        return Err(node.err("`(int_except ...)` requires an integer scalar type"));
+    };
+    let items = vals_n.as_list()?;
+    if items.is_empty() {
+        return Err(vals_n.err("`(int_except ...)` excluded value list must not be empty"));
+    }
+    let mut excluded = Vec::with_capacity(items.len());
+    for item in items {
+        let v = parse_i128_lit(item, "excluded value")?;
+        if v < ty_min || v > ty_max {
+            return Err(item.err(format!(
+                "excluded value {v} exceeds scalar bounds [{ty_min}, {ty_max}]"
+            )));
+        }
+        excluded.push(v);
+    }
+    excluded.sort_unstable();
+    excluded.dedup();
+    Ok(LensExpr::IntExcept { scalar, excluded })
+}
+
 fn parse_const_int(head: &str, scalar: ScalarKind, val_n: &Sexp) -> Result<LensExpr, String> {
     let max_v = scalar.uint_repr().unwrap().max_val();
     let v = parse_u64_lit(val_n, head)?;
@@ -774,6 +806,20 @@ fn parse_lens_expr(node: &Sexp) -> Result<LensExpr, String> {
                 .ok_or_else(|| rest[0].err("expected integer scalar type in `(int_in ...)`"))?;
             parse_int_in_bounds(node, sk, &rest[1], &rest[2])
         }
+        "u8_except" => {
+            if rest.len() != 1 {
+                return Err(node.err("expected `(u8_except (<v1> <v2> ...))`"));
+            }
+            parse_int_except(node, ScalarKind::U8, &rest[0])
+        }
+        "int_except" => {
+            if rest.len() != 2 {
+                return Err(node.err("expected `(int_except <int_scalar> (<v1> <v2> ...))`"));
+            }
+            let sk = parse_scalar_atom(rest[0].as_atom()?)
+                .ok_or_else(|| rest[0].err("expected integer scalar type in `(int_except ...)`"))?;
+            parse_int_except(node, sk, &rest[1])
+        }
         "as_enum" => {
             if rest.len() != 2 {
                 return Err(node.err("expected `(as_enum <EnumName> <unsigned_scalar>)`"));
@@ -823,6 +869,16 @@ fn parse_lens_expr(node: &Sexp) -> Result<LensExpr, String> {
                 return Err(rest[0].err("`(bytes N)` requires 1 <= N <= u32::MAX"));
             }
             Ok(LensExpr::FixedBytes(n as u32))
+        }
+        "cstr_padded" => {
+            if rest.len() != 1 {
+                return Err(node.err("expected `(cstr_padded <N>)`"));
+            }
+            let n = parse_u64_lit(&rest[0], "cstr_padded length")?;
+            if n == 0 || n > 65_535 {
+                return Err(rest[0].err("`(cstr_padded N)` requires 1 <= N <= 65535"));
+            }
+            Ok(LensExpr::CStrPadded(n as u32))
         }
         "array" => {
             if rest.len() != 2 {
@@ -955,6 +1011,26 @@ fn parse_lens_expr(node: &Sexp) -> Result<LensExpr, String> {
             let elem = Box::new(parse_lens_expr(&rest[2])?);
             Ok(LensExpr::DepArray {
                 cnt_codec,
+                max_count: max_count as u32,
+                elem,
+            })
+        }
+        "repeat_until_end" => {
+            if rest.len() != 2 {
+                return Err(
+                    node.err("expected `(repeat_until_end (max_count <K>) <elem_lens>)`"),
+                );
+            }
+            let mc = rest[0].as_list()?;
+            if mc.len() != 2 || mc[0].as_atom()? != "max_count" {
+                return Err(rest[0].err("expected `(max_count <K>)`"));
+            }
+            let max_count = parse_u64_lit(&mc[1], "max_count")?;
+            if max_count == 0 || max_count > 65_535 {
+                return Err(mc[1].err("`(max_count K)` requires 1 <= K <= 65535"));
+            }
+            let elem = Box::new(parse_lens_expr(&rest[1])?);
+            Ok(LensExpr::RepeatUntilEnd {
                 max_count: max_count as u32,
                 elem,
             })

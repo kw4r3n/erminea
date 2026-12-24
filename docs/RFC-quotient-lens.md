@@ -100,15 +100,20 @@ $$L : S / \!\sim_S \;\Longleftrightarrow\; V$$
   - **コンパイル時証明義務**: `default.len() == W` かつ `<default>` が `<sub_lens>` によって**完全消費**で受理されることを、基準認識器および Bitwuzla `QF_ABV` の双方で検証する。
 - **`(align_pad <2|4|8> (fill <u8_lit>) [(strict_fill <bool>)])`**:
   - フレーム先頭からのカーソル `cur` を `2 | 4 | 8` バイト境界へ揃える商レンズ。
+- **`(cstr_padded <N>)`**（実験拡張）:
+  - 固定 `N` バイト（`1 <= N <= 65535`）のゼロパディング C 文字列商レンズ。メモリ側は常に NUL 終端済みの `{ uint32_t len; char bytes[N+1]; }` を持ち、ワイヤ上の最初の `0x00` 以降のゴミバイトは `canon_in_place` で `0x00` に正規化する。`measure`/`emit` 時は `len <= N` と `bytes[0..len]` 内の埋め込み NUL 不在を検証する。
 - **設計上の意図的除外**: 可変長空白 `ascii_ws` は `seq` の自己区切り性（`PutGet`）とインプレース正準化（`|canon(s)| == |s|`）を破壊するため除外した。
 
-### 3.3 直積（`seq`）・固定配列（`bytes` / `array`）・依存フレーミング（`dep_slice` / `dep_array` / `length_prefixed`）
+### 3.3 直積（`seq`）・固定配列（`bytes` / `array`）・依存フレーミング（`dep_slice` / `dep_array` / `repeat_until_end` / `length_prefixed`）
 - **`(bytes <N>)` / `(array <K> <elem_lens>)`**: 固定長バイト列および固定個配列。
+- **`(u8_except (<v1> ...))` / `(int_except <int_scalar> (<v1> ...))`**（実験拡張）: 指定した値集合を除外したスカラー。未知 TLV タグの前方互換 catch-all 分岐を `QF_ABV` 非交差証明付きで記述できる。
 - **`(seq (<field> <lens>) ...)`**: 固定順序連結。C11 の `struct` に対応する。
 - **`(dep_slice <len_scalar_lens> (max_len <N>))`**:
   - ワイヤ上の長さフィールドと後続バイト列を 1 つの C11 スライス `{ const uint8_t *ptr; uint32_t len; }` に単一化する。
 - **`(dep_array <cnt_scalar_lens> (max_count <K>) <elem_lens>)`**:
   - C11 上の固定上限構造体 `{ uint32_t count; <ElemC> items[K]; }` とワイヤ上の可変個要素列を双方向結合する（ヒープ確保ゼロ）。
+- **`(repeat_until_end (max_count <K>) <elem_lens>)`**（実験拡張）:
+  - 個数フィールドを持たない TLV 列・チャンク列をフレーム終端まで最大 `K` 個繰り返す。停止性のため `elem.min_wire_bytes >= 1` を要求し、自己区切り性を保つため `(length_prefixed ...)` 内または `(seq ...)` 末尾でのみ許可する。
 - **`(length_prefixed <len_scalar_lens> <sub_lens>)`**:
   - 異種 TLV ストリームやネスト構造全体のバイト長を先行スカラー長に縛り、メモリ側には重複する長さフィールドを持たせない。
 

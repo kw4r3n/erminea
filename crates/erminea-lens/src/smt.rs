@@ -158,7 +158,7 @@ impl<'a> SymEnc<'a> {
 
     fn expr_contains_dep_array(&self, expr: &LensExpr) -> bool {
         match expr {
-            LensExpr::DepArray { .. } => true,
+            LensExpr::DepArray { .. } | LensExpr::RepeatUntilEnd { .. } => true,
             LensExpr::Array { elem, .. }
             | LensExpr::Quotient { sub: elem, .. }
             | LensExpr::LengthPrefixed { sub: elem, .. } => self.expr_contains_dep_array(elem),
@@ -212,6 +212,18 @@ impl<'a> SymEnc<'a> {
                 let ok = self.def_bool("rok", &Self::and2(&ok_b, &rng));
                 (ok, next)
             }
+            LensExpr::IntExcept { scalar, excluded } => {
+                let (ok_b, next) = self.has_const_bytes(cur, bound_len, scalar.byte_len());
+                let bits = scalar.bit_width();
+                let v = self.read_scalar(cur, *scalar);
+                let mut conj = ok_b;
+                for &ex in excluded {
+                    let ex_lit = Self::bv_lit(bits, ex as u128);
+                    conj = Self::and2(&conj, &format!("(not (= {v} {ex_lit}))"));
+                }
+                let ok = self.def_bool("exok", &conj);
+                (ok, next)
+            }
             LensExpr::AsEnum { enum_name, scalar } => {
                 let (ok_b, next) = self.has_const_bytes(cur, bound_len, scalar.byte_len());
                 let bits = scalar.bit_width();
@@ -263,7 +275,9 @@ impl<'a> SymEnc<'a> {
                 let ok = self.def_bool("cok", &conj);
                 (ok, next)
             }
-            LensExpr::FixedBytes(n) => self.has_const_bytes(cur, bound_len, *n as u64),
+            LensExpr::FixedBytes(n) | LensExpr::CStrPadded(n) => {
+                self.has_const_bytes(cur, bound_len, *n as u64)
+            }
             LensExpr::PadBytes {
                 count,
                 fill,
@@ -454,6 +468,42 @@ impl<'a> SymEnc<'a> {
                         ),
                     );
                     (ok, next)
+                }
+            }
+            LensExpr::RepeatUntilEnd { max_count, elem } => {
+                if *max_count <= 16 && !self.expr_contains_dep_array(elem) {
+                    let cnt32 = self.decl_bv32("rue_cnt");
+                    let mut acc_ok = format!("(bvule {cnt32} #x{max_count:08x})");
+                    let mut c = cur.to_string();
+                    for idx in 0..*max_count {
+                        let active = self.def_bool(
+                            "rue_act",
+                            &format!("(bvult #x{idx:08x} {cnt32})"),
+                        );
+                        let (eok, ec) = self.encode_prefix(elem, &c, bound_len);
+                        let step_ok = format!("(=> {active} {eok})");
+                        acc_ok = self.def_bool("rue_ok", &Self::and2(&acc_ok, &step_ok));
+                        c = self.def_bv32("rue_nc", &format!("(ite {active} {ec} {c})"));
+                    }
+                    let exact = format!("(= {c} {bound_len})");
+                    let ok = self.def_bool("rue_done", &Self::and2(&acc_ok, &exact));
+                    (ok, bound_len.to_string())
+                } else {
+                    let em = self.ctx.expr_metrics(elem).expect("checked metrics");
+                    let max_total = (*max_count as u64).saturating_mul(em.max_wire_bytes);
+                    let cur_le = format!("(bvule {cur} {bound_len})");
+                    let max_chk = if max_total < MAX_FRAME_BYTES {
+                        format!("(bvule (bvsub {bound_len} {cur}) #x{:08x})", max_total as u32)
+                    } else {
+                        "true".to_string()
+                    };
+                    let (e0_ok, _) = self.encode_prefix(elem, cur, bound_len);
+                    let e0_guard = format!("(=> (bvult {cur} {bound_len}) {e0_ok})");
+                    let ok = self.def_bool(
+                        "rue_ok",
+                        &Self::and2(&cur_le, &Self::and2(&max_chk, &e0_guard)),
+                    );
+                    (ok, bound_len.to_string())
                 }
             }
             LensExpr::Alt(branches) => {

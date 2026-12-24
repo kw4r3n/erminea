@@ -43,6 +43,7 @@ fn is_unrollable_elem(expr: &LensExpr) -> bool {
         expr,
         LensExpr::Scalar(_)
             | LensExpr::IntIn { .. }
+            | LensExpr::IntExcept { .. }
             | LensExpr::AsEnum { .. }
             | LensExpr::AsBitflags { .. }
     )
@@ -432,6 +433,7 @@ impl<'a> Codegen<'a> {
             LensExpr::Ref(name) => self.named_has_wire_offset[name],
             LensExpr::Array { elem, .. }
             | LensExpr::DepArray { elem, .. }
+            | LensExpr::RepeatUntilEnd { elem, .. }
             | LensExpr::LengthPrefixed { sub: elem, .. } => self.expr_has_wire_offset(elem),
             LensExpr::Seq(fields) => fields.iter().any(|f| self.expr_has_wire_offset(&f.lens)),
             LensExpr::Alt(branches) => branches.iter().any(|b| self.expr_has_wire_offset(&b.lens)),
@@ -784,9 +786,9 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
         is_top: bool,
     ) -> (String, Option<u32>, bool) {
         match expr {
-            LensExpr::Scalar(sk) | LensExpr::IntIn { scalar: sk, .. } => {
-                (sk.c_type().to_string(), None, false)
-            }
+            LensExpr::Scalar(sk)
+            | LensExpr::IntIn { scalar: sk, .. }
+            | LensExpr::IntExcept { scalar: sk, .. } => (sk.c_type().to_string(), None, false),
             LensExpr::AsEnum { enum_name, .. } => {
                 (self.enum_c_type[enum_name].clone(), None, false)
             }
@@ -817,6 +819,15 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 } else {
                     ("uint8_t".to_string(), Some(*n), false)
                 }
+            }
+            LensExpr::CStrPadded(n) => {
+                let n1 = n + 1;
+                let ty = self.scoped_type_name(hint);
+                let _ = writeln!(
+                    self.types_out,
+                    "typedef struct {ty} {{\n    uint32_t len;\n    char bytes[{n1}];\n}} {ty};\n"
+                );
+                (ty, None, false)
             }
             LensExpr::Ref(name) => {
                 let cty = self.named_c_type[name].clone();
@@ -865,7 +876,8 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             }
             LensExpr::DepArray {
                 max_count, elem, ..
-            } => {
+            }
+            | LensExpr::RepeatUntilEnd { max_count, elem } => {
                 let (et, e_arr, _) = self.declare_type(elem, &format!("{hint}Item"), false);
                 let elem_ty = if let Some(inner_n) = e_arr {
                     let wrap = self.scoped_type_name(&format!("{hint}Item"));
@@ -998,6 +1010,15 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     let _ = writeln!(out, "{indent}if ({}) return {err_ret};", conds.join(" || "));
                 }
             }
+            LensExpr::IntExcept { scalar, excluded } => {
+                let conds: Vec<String> = excluded
+                    .iter()
+                    .map(|v| format!("({val_expr}) == {}", int_lit_c(*v, *scalar)))
+                    .collect();
+                if !conds.is_empty() {
+                    let _ = writeln!(out, "{indent}if ({}) return {err_ret};", conds.join(" || "));
+                }
+            }
             LensExpr::AsEnum { enum_name, scalar } => {
                 let ed = self.ctx.find_enum(enum_name);
                 let repr = scalar.uint_repr().unwrap();
@@ -1071,6 +1092,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}{cur} += {w}u;");
             }
             LensExpr::IntIn { scalar, .. }
+            | LensExpr::IntExcept { scalar, .. }
             | LensExpr::AsEnum { scalar, .. }
             | LensExpr::AsBitflags { scalar, .. } => {
                 let w = scalar.byte_len();
@@ -1095,6 +1117,31 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     let _ = writeln!(out, "{indent}if ({end} - {cur} < {n}u) return {eof};");
                 }
                 let _ = writeln!(out, "{indent}memcpy({dst}, _buf + {cur}, {n}u);");
+                let _ = writeln!(out, "{indent}{cur} += {n}u;");
+            }
+            LensExpr::CStrPadded(n) => {
+                if !prechecked && *n > 0 {
+                    let _ = writeln!(out, "{indent}if ({end} - {cur} < {n}u) return {eof};");
+                }
+                let nul_p = self.fresh("nul");
+                let sl_len = self.fresh("cslen");
+                let _ = writeln!(
+                    out,
+                    "{indent}const void *{nul_p} = memchr(_buf + {cur}, 0, {n}u);"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}uint32_t {sl_len} = ({nul_p} != NULL) ? (uint32_t)((const uint8_t *){nul_p} - (_buf + {cur})) : {n}u;"
+                );
+                let _ = writeln!(out, "{indent}({dst}).len = {sl_len};");
+                let _ = writeln!(
+                    out,
+                    "{indent}if ({sl_len} > 0u) memcpy(({dst}).bytes, _buf + {cur}, (size_t){sl_len});"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}memset(({dst}).bytes + {sl_len}, 0, (size_t)({n}u + 1u - {sl_len}));"
+                );
                 let _ = writeln!(out, "{indent}{cur} += {n}u;");
             }
             LensExpr::PadBytes {
@@ -1290,6 +1337,23 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 self.emit_parse_body(out, &inner_ind, elem, &ih, &ed, cur, end, elem_pre);
                 let _ = writeln!(out, "{indent}}}");
             }
+            LensExpr::RepeatUntilEnd { max_count, elem } => {
+                let cv = self.fresh("rcnt");
+                let _ = writeln!(out, "{indent}uint32_t {cv} = 0u;");
+                let _ = writeln!(out, "{indent}while ({cur} < {end}) {{");
+                let inner_ind = format!("{indent}    ");
+                let _ = writeln!(out, "{inner_ind}if ({cv} >= {max_count}u) return {wire};");
+                let ih = format!("{hint}Item");
+                let ed = if matches!(**elem, LensExpr::FixedBytes(_)) {
+                    format!("({dst}).items[{cv}].bytes")
+                } else {
+                    format!("({dst}).items[{cv}]")
+                };
+                self.emit_parse_body(out, &inner_ind, elem, &ih, &ed, cur, end, false);
+                let _ = writeln!(out, "{inner_ind}{cv}++;");
+                let _ = writeln!(out, "{indent}}}");
+                let _ = writeln!(out, "{indent}({dst}).count = {cv};");
+            }
             LensExpr::LengthPrefixed { len_codec, sub } => {
                 let hw = len_codec.header_bytes();
                 let rf = read_fn_name(&self.mod_snake, len_codec.scalar);
@@ -1460,6 +1524,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}{cur} += {w}u;");
             }
             LensExpr::IntIn { scalar, .. }
+            | LensExpr::IntExcept { scalar, .. }
             | LensExpr::AsEnum { scalar, .. }
             | LensExpr::AsBitflags { scalar, .. } => {
                 let w = scalar.byte_len();
@@ -1484,7 +1549,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 self.emit_const_bytes_check(out, indent, pat, cur, &wire);
                 let _ = writeln!(out, "{indent}{cur} += {w}u;");
             }
-            LensExpr::FixedBytes(n) => {
+            LensExpr::FixedBytes(n) | LensExpr::CStrPadded(n) => {
                 if !prechecked && *n > 0 {
                     let _ = writeln!(out, "{indent}if ({end} - {cur} < {n}u) return {eof};");
                 }
@@ -1640,6 +1705,16 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 self.emit_validate_body(out, &inner_ind, elem, cur, end, elem_pre);
                 let _ = writeln!(out, "{indent}}}");
             }
+            LensExpr::RepeatUntilEnd { max_count, elem } => {
+                let cv = self.fresh("rcnt");
+                let _ = writeln!(out, "{indent}uint32_t {cv} = 0u;");
+                let _ = writeln!(out, "{indent}while ({cur} < {end}) {{");
+                let inner_ind = format!("{indent}    ");
+                let _ = writeln!(out, "{inner_ind}if ({cv} >= {max_count}u) return {wire};");
+                self.emit_validate_body(out, &inner_ind, elem, cur, end, false);
+                let _ = writeln!(out, "{inner_ind}{cv}++;");
+                let _ = writeln!(out, "{indent}}}");
+            }
             LensExpr::LengthPrefixed { len_codec, sub } => {
                 let hw = len_codec.header_bytes();
                 let rf = read_fn_name(&self.mod_snake, len_codec.scalar);
@@ -1719,6 +1794,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
         match expr {
             LensExpr::Scalar(sk)
             | LensExpr::IntIn { scalar: sk, .. }
+            | LensExpr::IntExcept { scalar: sk, .. }
             | LensExpr::AsEnum { scalar: sk, .. }
             | LensExpr::AsBitflags { scalar: sk, .. } => {
                 let _ = writeln!(out, "{indent}{cur} += {}u;", sk.byte_len());
@@ -1727,6 +1803,25 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}{cur} += {}u;", pat.len());
             }
             LensExpr::FixedBytes(n) => {
+                let _ = writeln!(out, "{indent}{cur} += {n}u;");
+            }
+            LensExpr::CStrPadded(n) => {
+                let nul_p = self.fresh("nul");
+                let keep = self.fresh("keep");
+                let _ = writeln!(
+                    out,
+                    "{indent}const void *{nul_p} = memchr(_buf + {cur}, 0, {n}u);"
+                );
+                let _ = writeln!(out, "{indent}if ({nul_p} != NULL) {{");
+                let _ = writeln!(
+                    out,
+                    "{indent}    uint32_t {keep} = (uint32_t)((const uint8_t *){nul_p} - (_buf + {cur}));"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}    memset(_buf + {cur} + {keep}, 0, (size_t)({n}u - {keep}));"
+                );
+                let _ = writeln!(out, "{indent}}}");
                 let _ = writeln!(out, "{indent}{cur} += {n}u;");
             }
             LensExpr::PadBytes { count, fill, .. } => {
@@ -1774,6 +1869,12 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 self.emit_canon_pass2_body(out, &inner_ind, elem, cur, end);
                 let _ = writeln!(out, "{indent}}}");
             }
+            LensExpr::RepeatUntilEnd { elem, .. } => {
+                let _ = writeln!(out, "{indent}while ({cur} < {end}) {{");
+                let inner_ind = format!("{indent}    ");
+                self.emit_canon_pass2_body(out, &inner_ind, elem, cur, end);
+                let _ = writeln!(out, "{indent}}}");
+            }
             LensExpr::DepSlice { len_codec, .. } => {
                 let hw = len_codec.header_bytes();
                 let rf = read_fn_name(&self.mod_snake, len_codec.scalar);
@@ -1791,6 +1892,12 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}uint32_t {cv} = (uint32_t){rf}(_buf + {cur});");
                 let _ = writeln!(out, "{indent}{cur} += {hw}u;");
                 let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {cv}; ++{iv}) {{");
+                let inner_ind = format!("{indent}    ");
+                self.emit_canon_pass2_body(out, &inner_ind, elem, cur, end);
+                let _ = writeln!(out, "{indent}}}");
+            }
+            LensExpr::RepeatUntilEnd { elem, .. } => {
+                let _ = writeln!(out, "{indent}while ({cur} < {end}) {{");
                 let inner_ind = format!("{indent}    ");
                 self.emit_canon_pass2_body(out, &inner_ind, elem, cur, end);
                 let _ = writeln!(out, "{indent}}}");
@@ -1870,6 +1977,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}{cur} += {}u;", sk.byte_len());
             }
             LensExpr::IntIn { scalar, .. }
+            | LensExpr::IntExcept { scalar, .. }
             | LensExpr::AsEnum { scalar, .. }
             | LensExpr::AsBitflags { scalar, .. } => {
                 self.emit_val_pred_check(out, indent, expr, src, &inv);
@@ -1879,6 +1987,14 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}{cur} += {}u;", pat.len());
             }
             LensExpr::FixedBytes(n) => {
+                let _ = writeln!(out, "{indent}{cur} += {n}u;");
+            }
+            LensExpr::CStrPadded(n) => {
+                let _ = writeln!(out, "{indent}if (({src}).len > {n}u) return {inv};");
+                let _ = writeln!(
+                    out,
+                    "{indent}if (({src}).len > 0u && memchr(({src}).bytes, 0, (size_t)({src}).len) != NULL) return {inv};"
+                );
                 let _ = writeln!(out, "{indent}{cur} += {n}u;");
             }
             LensExpr::PadBytes { count, .. } => {
@@ -1983,6 +2099,21 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 self.emit_measure_body(out, &inner_ind, elem, &es, cur);
                 let _ = writeln!(out, "{indent}}}");
             }
+            LensExpr::RepeatUntilEnd { max_count, elem } => {
+                let cv = self.fresh("rcnt");
+                let iv = self.fresh("i");
+                let _ = writeln!(out, "{indent}uint32_t {cv} = ({src}).count;");
+                let _ = writeln!(out, "{indent}if ({cv} > {max_count}u) return {inv};");
+                let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {cv}; ++{iv}) {{");
+                let inner_ind = format!("{indent}    ");
+                let es = if matches!(**elem, LensExpr::FixedBytes(_)) {
+                    format!("({src}).items[{iv}].bytes")
+                } else {
+                    format!("({src}).items[{iv}]")
+                };
+                self.emit_measure_body(out, &inner_ind, elem, &es, cur);
+                let _ = writeln!(out, "{indent}}}");
+            }
             LensExpr::LengthPrefixed { len_codec, sub } => {
                 let hw = len_codec.header_bytes();
                 let start_v = self.fresh("lp_start");
@@ -2035,6 +2166,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
         match expr {
             LensExpr::Scalar(sk)
             | LensExpr::IntIn { scalar: sk, .. }
+            | LensExpr::IntExcept { scalar: sk, .. }
             | LensExpr::AsEnum { scalar: sk, .. }
             | LensExpr::AsBitflags { scalar: sk, .. } => {
                 let wf = write_fn_name(&self.mod_snake, *sk);
@@ -2048,6 +2180,19 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             }
             LensExpr::FixedBytes(n) => {
                 let _ = writeln!(out, "{indent}memcpy(_out + {cur}, {src}, {n}u);");
+                let _ = writeln!(out, "{indent}{cur} += {n}u;");
+            }
+            LensExpr::CStrPadded(n) => {
+                let lv = self.fresh("cslen");
+                let _ = writeln!(out, "{indent}uint32_t {lv} = ({src}).len;");
+                let _ = writeln!(
+                    out,
+                    "{indent}if ({lv} > 0u) memcpy(_out + {cur}, ({src}).bytes, (size_t){lv});"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}if ({lv} < {n}u) memset(_out + {cur} + {lv}, 0, (size_t)({n}u - {lv}));"
+                );
                 let _ = writeln!(out, "{indent}{cur} += {n}u;");
             }
             LensExpr::PadBytes { count, fill, .. } => {
@@ -2173,6 +2318,20 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 self.emit_write_body(out, &inner_ind, elem, &es, cur, mark_offsets);
                 let _ = writeln!(out, "{indent}}}");
             }
+            LensExpr::RepeatUntilEnd { elem, .. } => {
+                let cv = self.fresh("rcnt");
+                let iv = self.fresh("i");
+                let _ = writeln!(out, "{indent}uint32_t {cv} = ({src}).count;");
+                let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {cv}; ++{iv}) {{");
+                let inner_ind = format!("{indent}    ");
+                let es = if matches!(**elem, LensExpr::FixedBytes(_)) {
+                    format!("({src}).items[{iv}].bytes")
+                } else {
+                    format!("({src}).items[{iv}]")
+                };
+                self.emit_write_body(out, &inner_ind, elem, &es, cur, mark_offsets);
+                let _ = writeln!(out, "{indent}}}");
+            }
             LensExpr::LengthPrefixed { len_codec, sub } => {
                 let hw = len_codec.header_bytes();
                 let wf = write_fn_name(&self.mod_snake, len_codec.scalar);
@@ -2225,6 +2384,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             }
             LensExpr::Scalar(_)
             | LensExpr::IntIn { .. }
+            | LensExpr::IntExcept { .. }
             | LensExpr::AsEnum { .. }
             | LensExpr::AsBitflags { .. } => {
                 let _ = writeln!(out, "{indent}if (({a}) != ({b})) return false;");
@@ -2236,6 +2396,13 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             | LensExpr::Quotient { .. } => {}
             LensExpr::FixedBytes(n) => {
                 let _ = writeln!(out, "{indent}if (memcmp({a}, {b}, {n}u) != 0) return false;");
+            }
+            LensExpr::CStrPadded(_) => {
+                let _ = writeln!(out, "{indent}if (({a}).len != ({b}).len) return false;");
+                let _ = writeln!(
+                    out,
+                    "{indent}if (({a}).len > 0u && memcmp(({a}).bytes, ({b}).bytes, (size_t)({a}).len) != 0) return false;"
+                );
             }
             LensExpr::DepSlice { .. } => {
                 let _ = writeln!(
@@ -2279,7 +2446,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     let _ = writeln!(out, "{indent}}}");
                 }
             }
-            LensExpr::DepArray { elem, .. } => {
+            LensExpr::DepArray { elem, .. } | LensExpr::RepeatUntilEnd { elem, .. } => {
                 let iv = self.fresh("ei");
                 let _ = writeln!(
                     out,
@@ -2658,8 +2825,10 @@ static inline bool {p}_{sn}_try_emit_marked({eff_ty} *val, uint8_t *out_buf, uin
             LensExpr::Seq(_)
                 | LensExpr::Alt(_)
                 | LensExpr::DepArray { .. }
+                | LensExpr::RepeatUntilEnd { .. }
                 | LensExpr::Array { .. }
                 | LensExpr::FixedBytes(_)
+                | LensExpr::CStrPadded(_)
                 | LensExpr::Ref(_)
                 | LensExpr::LengthPrefixed { .. }
         )

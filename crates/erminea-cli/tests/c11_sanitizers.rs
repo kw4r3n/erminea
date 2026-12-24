@@ -4083,3 +4083,160 @@ fn lens_member_collision_and_lazy_slice_range_framing() {
         String::from_utf8_lossy(&bad_out.stdout)
     );
 }
+
+#[test]
+fn lens_cstr_padded_u8_except_and_repeat_until_end_sanitizers() {
+    let tmp = TempDir::new("lens_ext_comb");
+    let lens_path = tmp.path().join("tlv_pkt.lens.ermn");
+    let hdr_path = tmp.path().join("tlv_pkt.h");
+    fs::write(
+        &lens_path,
+        r#"(lens_module tlv_pkt
+  (lens TlvItem (alt
+    (branch Put (seq (_t (const_u8 1)) (v u16_le)))
+    (branch Del (seq (_t (const_u8 2)) (k u8)))
+    (branch Unknown (seq (tag (u8_except (1 2))) (payload (dep_slice u8 (max_len 32)))))))
+  (lens Packet (seq
+    (name (cstr_padded 16))
+    (items (length_prefixed u16_le (repeat_until_end (max_count 8) TlvItem))))))
+"#,
+    )
+    .unwrap();
+
+    let emit_out = Command::new(erminea_bin())
+        .args(["emit-lens-c"])
+        .arg(&lens_path)
+        .arg(&hdr_path)
+        .output()
+        .expect("emit-lens-c tlv_pkt");
+    assert!(
+        emit_out.status.success(),
+        "emit-lens-c failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&emit_out.stdout),
+        String::from_utf8_lossy(&emit_out.stderr)
+    );
+
+    let test_c = tmp.path().join("test_tlv_pkt.c");
+    fs::write(
+        &test_c,
+        r#"#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "tlv_pkt.h"
+
+int main(void) {
+    /* Dirty padded string "hi\0GARBAGE..." + 3 TLV items (Put, Del, Unknown tag=0x7f) */
+    uint8_t wire[64];
+    memset(wire, 0xAA, sizeof(wire));
+    wire[0] = 'h'; wire[1] = 'i'; wire[2] = '\0';
+    uint32_t pos = 16u;
+    /* Placeholder length at 16..18 */
+    pos += 2u;
+    /* Item 0: Put(0x1234) */
+    wire[pos++] = 1u; wire[pos++] = 0x34u; wire[pos++] = 0x12u;
+    /* Item 1: Del(9) */
+    wire[pos++] = 2u; wire[pos++] = 9u;
+    /* Item 2: Unknown(tag=0x7f, payload="abc") */
+    wire[pos++] = 0x7fu; wire[pos++] = 3u;
+    wire[pos++] = 'a'; wire[pos++] = 'b'; wire[pos++] = 'c';
+    uint16_t body_len = (uint16_t)(pos - 18u);
+    wire[16] = (uint8_t)(body_len & 0xffu);
+    wire[17] = (uint8_t)(body_len >> 8);
+
+    TlvPktPacket pkt;
+    assert(tlv_pkt_packet_parse_exact(wire, pos, &pkt) == TLV_PKT_LENS_OK);
+    assert(pkt.name.len == 2u);
+    assert(strcmp(pkt.name.bytes, "hi") == 0);
+    assert(pkt.items.count == 3u);
+    assert(pkt.items.items[0].tag == TLV_PKT_ITEM_PUT);
+    assert(pkt.items.items[0].as.put.v == 0x1234u);
+    assert(pkt.items.items[1].tag == TLV_PKT_ITEM_DEL);
+    assert(pkt.items.items[1].as.del.k == 9u);
+    assert(pkt.items.items[2].tag == TLV_PKT_ITEM_UNKNOWN);
+    assert(pkt.items.items[2].as.unknown.tag == 0x7fu);
+    assert(pkt.items.items[2].as.unknown.payload.len == 3u);
+    assert(memcmp(pkt.items.items[2].as.unknown.payload.ptr, "abc", 3u) == 0);
+
+    /* Canonicalize in place: bytes after first NUL in name become 0x00 */
+    uint8_t canon_buf[64];
+    memcpy(canon_buf, wire, pos);
+    assert(tlv_pkt_packet_canon_exact_in_place(canon_buf, pos) == TLV_PKT_LENS_OK);
+    for (uint32_t i = 2u; i < 16u; ++i) assert(canon_buf[i] == 0u);
+    assert(memcmp(canon_buf + 16u, wire + 16u, pos - 16u) == 0);
+
+    /* Re-emit matches canonicalized bytes bit-for-bit */
+    uint8_t emitted[64];
+    uint32_t written = 0u, needed = 0u;
+    assert(tlv_pkt_packet_emit(&pkt, emitted, sizeof(emitted), &written, &needed) == TLV_PKT_LENS_OK);
+    assert(written == pos && needed == pos);
+    assert(memcmp(emitted, canon_buf, pos) == 0);
+
+    /* Round-trip equality */
+    TlvPktPacket pkt2;
+    assert(tlv_pkt_packet_parse_exact(emitted, written, &pkt2) == TLV_PKT_LENS_OK);
+    assert(tlv_pkt_packet_eq(&pkt, &pkt2));
+
+    /* Full 16 non-NUL bytes is accepted and always NUL-terminated in memory */
+    uint8_t full[18];
+    memset(full, 'Z', 16u);
+    full[16] = 0u; full[17] = 0u;
+    TlvPktPacket pkt_full;
+    assert(tlv_pkt_packet_parse_exact(full, sizeof(full), &pkt_full) == TLV_PKT_LENS_OK);
+    assert(pkt_full.name.len == 16u);
+    assert(pkt_full.name.bytes[16] == '\0');
+    assert(pkt_full.items.count == 0u);
+
+    /* Embedded NUL inside declared name.len must be rejected with ERR_INVALID_VAL */
+    pkt.name.bytes[0] = 'a'; pkt.name.bytes[1] = '\0'; pkt.name.bytes[2] = 'b'; pkt.name.len = 3u;
+    assert(tlv_pkt_packet_measure(&pkt, &needed) == TLV_PKT_LENS_ERR_INVALID_VAL);
+
+    /* > max_count (9 items > 8) must fail with ERR_WIRE */
+    uint8_t too_many[16 + 2 + 9 * 2];
+    memset(too_many, 0, sizeof(too_many));
+    too_many[16] = 18u; too_many[17] = 0u;
+    for (uint32_t i = 0u; i < 9u; ++i) {
+        too_many[18u + i * 2u] = 2u;
+        too_many[18u + i * 2u + 1u] = (uint8_t)i;
+    }
+    assert(tlv_pkt_packet_parse_exact(too_many, sizeof(too_many), &pkt2) == TLV_PKT_LENS_ERR_WIRE);
+
+    puts("TLV_PKT_OK");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    for (cc, std_flag, lang_args) in [
+        ("clang", "-std=c11", &[][..]),
+        ("clang++", "-std=c++17", &["-x", "c++"][..]),
+    ] {
+        let bin = tmp.path().join(format!("test_tlv_{cc}"));
+        let mut cmd = Command::new(cc);
+        cmd.args([
+            std_flag,
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-I",
+            tmp.path().to_str().unwrap(),
+        ]);
+        cmd.args(lang_args);
+        cmd.args([test_c.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+        let comp = cmd.output().expect("compile tlv test");
+        assert!(
+            comp.status.success(),
+            "{cc} compile failed:\n{}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = Command::new(&bin).output().expect("run tlv test");
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("TLV_PKT_OK"),
+            "{cc} run failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}

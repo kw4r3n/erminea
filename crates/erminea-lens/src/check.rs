@@ -14,6 +14,7 @@ pub struct LensMetrics {
     pub max_wire_bytes: u64,
     pub has_align_pad: bool,
     pub is_unit: bool,
+    pub consumes_to_end: bool,
     pub c_size: u64,
     pub c_align: u64,
 }
@@ -85,6 +86,7 @@ fn collect_refs(expr: &LensExpr, out: &mut Vec<String>) {
         LensExpr::Array { elem, .. }
         | LensExpr::Quotient { sub: elem, .. }
         | LensExpr::DepArray { elem, .. }
+        | LensExpr::RepeatUntilEnd { elem, .. }
         | LensExpr::LengthPrefixed { sub: elem, .. } => collect_refs(elem, out),
         LensExpr::Seq(fields) => {
             for f in fields {
@@ -98,10 +100,12 @@ fn collect_refs(expr: &LensExpr, out: &mut Vec<String>) {
         }
         LensExpr::Scalar(_)
         | LensExpr::IntIn { .. }
+        | LensExpr::IntExcept { .. }
         | LensExpr::AsEnum { .. }
         | LensExpr::AsBitflags { .. }
         | LensExpr::ConstBytes(_)
         | LensExpr::FixedBytes(_)
+        | LensExpr::CStrPadded(_)
         | LensExpr::PadBytes { .. }
         | LensExpr::AlignPad { .. }
         | LensExpr::WireOffset
@@ -111,7 +115,9 @@ fn collect_refs(expr: &LensExpr, out: &mut Vec<String>) {
 
 fn count_constructs(expr: &LensExpr, quotients: &mut usize, alts: &mut usize) {
     match expr {
-        LensExpr::PadBytes { .. } | LensExpr::AlignPad { .. } => *quotients += 1,
+        LensExpr::PadBytes { .. } | LensExpr::AlignPad { .. } | LensExpr::CStrPadded(_) => {
+            *quotients += 1
+        }
         LensExpr::Quotient { sub, .. } => {
             *quotients += 1;
             count_constructs(sub, quotients, alts);
@@ -124,6 +130,7 @@ fn count_constructs(expr: &LensExpr, quotients: &mut usize, alts: &mut usize) {
         }
         LensExpr::Array { elem, .. }
         | LensExpr::DepArray { elem, .. }
+        | LensExpr::RepeatUntilEnd { elem, .. }
         | LensExpr::LengthPrefixed { sub: elem, .. } => {
             count_constructs(elem, quotients, alts);
         }
@@ -140,6 +147,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
     let m = match expr {
         LensExpr::Scalar(s)
         | LensExpr::IntIn { scalar: s, .. }
+        | LensExpr::IntExcept { scalar: s, .. }
         | LensExpr::AsEnum { scalar: s, .. }
         | LensExpr::AsBitflags { scalar: s, .. } => {
             let (cs, ca) = s.c_size_align();
@@ -148,6 +156,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
                 max_wire_bytes: s.byte_len(),
                 has_align_pad: false,
                 is_unit: false,
+                consumes_to_end: false,
                 c_size: cs,
                 c_align: ca,
             }
@@ -157,6 +166,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
             max_wire_bytes: bytes.len() as u64,
             has_align_pad: false,
             is_unit: true,
+            consumes_to_end: false,
             c_size: 0,
             c_align: 1,
         },
@@ -165,14 +175,25 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
             max_wire_bytes: *n as u64,
             has_align_pad: false,
             is_unit: false,
+            consumes_to_end: false,
             c_size: *n as u64,
             c_align: 1,
+        },
+        LensExpr::CStrPadded(n) => LensMetrics {
+            min_wire_bytes: *n as u64,
+            max_wire_bytes: *n as u64,
+            has_align_pad: false,
+            is_unit: false,
+            consumes_to_end: false,
+            c_size: align_up(4 + (*n as u64) + 1, 4)?,
+            c_align: 4,
         },
         LensExpr::PadBytes { count, .. } => LensMetrics {
             min_wire_bytes: *count as u64,
             max_wire_bytes: *count as u64,
             has_align_pad: false,
             is_unit: true,
+            consumes_to_end: false,
             c_size: 0,
             c_align: 1,
         },
@@ -181,6 +202,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
             max_wire_bytes: (*align - 1) as u64,
             has_align_pad: true,
             is_unit: true,
+            consumes_to_end: false,
             c_size: 0,
             c_align: 1,
         },
@@ -189,6 +211,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
             max_wire_bytes: 0,
             has_align_pad: false,
             is_unit: false,
+            consumes_to_end: false,
             c_size: 4,
             c_align: 4,
         },
@@ -199,6 +222,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
                 max_wire_bytes: sm.max_wire_bytes,
                 has_align_pad: sm.has_align_pad,
                 is_unit: true,
+                consumes_to_end: sm.consumes_to_end,
                 c_size: 0,
                 c_align: 1,
             }
@@ -216,6 +240,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
                 max_wire_bytes: checked_mul(*count as u64, em.max_wire_bytes, "array max wire")?,
                 has_align_pad: em.has_align_pad,
                 is_unit: em.is_unit,
+                consumes_to_end: em.consumes_to_end,
                 c_size: c_sz,
                 c_align: if em.is_unit { 1 } else { em.c_align },
             }
@@ -227,11 +252,13 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
             let mut c_off = 0u64;
             let mut c_align = 1u64;
             let mut any_val = false;
+            let mut last_to_end = false;
             for f in fields {
                 let fm = compute_metrics(ctx, &f.lens)?;
                 min_w = checked_add(min_w, fm.min_wire_bytes, "seq min wire")?;
                 max_w = checked_add(max_w, fm.max_wire_bytes, "seq max wire")?;
                 has_ap |= fm.has_align_pad;
+                last_to_end = fm.consumes_to_end;
                 if !fm.is_unit {
                     any_val = true;
                     c_off = align_up(c_off, fm.c_align)?;
@@ -249,6 +276,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
                 max_wire_bytes: max_w,
                 has_align_pad: has_ap,
                 is_unit: !any_val,
+                consumes_to_end: last_to_end,
                 c_size,
                 c_align,
             }
@@ -266,6 +294,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
             )?,
             has_align_pad: false,
             is_unit: false,
+            consumes_to_end: false,
             c_size: 16,
             c_align: 8,
         },
@@ -297,6 +326,31 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
                 max_wire_bytes: max_w,
                 has_align_pad: em.has_align_pad,
                 is_unit: false,
+                consumes_to_end: em.consumes_to_end,
+                c_size,
+                c_align,
+            }
+        }
+        LensExpr::RepeatUntilEnd { max_count, elem } => {
+            let em = compute_metrics(ctx, elem)?;
+            let max_w = checked_mul(
+                *max_count as u64,
+                em.max_wire_bytes,
+                "repeat_until_end max wire",
+            )?;
+            let items_off = align_up(4, em.c_align)?;
+            let items_sz = checked_mul(*max_count as u64, em.c_size, "repeat_until_end C11 size")?;
+            let c_align = 4u64.max(em.c_align);
+            let c_size = align_up(
+                checked_add(items_off, items_sz, "repeat_until_end C11 size")?,
+                c_align,
+            )?;
+            LensMetrics {
+                min_wire_bytes: 0,
+                max_wire_bytes: max_w,
+                has_align_pad: em.has_align_pad,
+                is_unit: false,
+                consumes_to_end: true,
                 c_size,
                 c_align,
             }
@@ -316,6 +370,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
                 max_wire_bytes: checked_add(len_codec.header_bytes(), hi_body, "length_prefixed max")?,
                 has_align_pad: sm.has_align_pad,
                 is_unit: sm.is_unit,
+                consumes_to_end: false,
                 c_size: sm.c_size,
                 c_align: sm.c_align,
             }
@@ -324,6 +379,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
             let mut min_w = u64::MAX;
             let mut max_w = 0u64;
             let mut has_ap = false;
+            let mut any_to_end = false;
             let mut u_size = 0u64;
             let mut u_align = 1u64;
             let mut any_val = false;
@@ -332,6 +388,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
                 min_w = min_w.min(bm.min_wire_bytes);
                 max_w = max_w.max(bm.max_wire_bytes);
                 has_ap |= bm.has_align_pad;
+                any_to_end |= bm.consumes_to_end;
                 if !bm.is_unit {
                     any_val = true;
                     u_size = u_size.max(bm.c_size);
@@ -355,6 +412,7 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
                 max_wire_bytes: max_w,
                 has_align_pad: has_ap,
                 is_unit: false,
+                consumes_to_end: any_to_end,
                 c_size,
                 c_align,
             }
@@ -379,6 +437,16 @@ fn validate_expr(ctx: &CheckedLensModule, lens_name: &str, expr: &LensExpr) -> R
     match expr {
         LensExpr::Scalar(_) => Ok(()),
         LensExpr::IntIn { .. } => Ok(()),
+        LensExpr::IntExcept { scalar, excluded } => {
+            let bits = scalar.bit_width();
+            if bits < 128 && (excluded.len() as u128) >= (1u128 << bits) {
+                return Err(format!(
+                    "in lens `{lens_name}`: `(int_except ...)` excludes all values of {bits}-bit scalar"
+                ));
+            }
+            Ok(())
+        }
+        LensExpr::CStrPadded(_) => Ok(()),
         LensExpr::AsEnum { enum_name, scalar } => {
             let Some(&idx) = ctx.enum_index.get(enum_name) else {
                 return Err(format!("in lens `{lens_name}`: unknown enum `{enum_name}`"));
@@ -421,7 +489,15 @@ fn validate_expr(ctx: &CheckedLensModule, lens_name: &str, expr: &LensExpr) -> R
             }
             Ok(())
         }
-        LensExpr::Array { elem, .. } => validate_expr(ctx, lens_name, elem),
+        LensExpr::Array { elem, .. } => {
+            validate_expr(ctx, lens_name, elem)?;
+            if compute_metrics(ctx, elem)?.consumes_to_end {
+                return Err(format!(
+                    "in lens `{lens_name}`: `array` element must not be an unframed `repeat_until_end` (wrap element in `(length_prefixed ...)`)"
+                ));
+            }
+            Ok(())
+        }
         LensExpr::Quotient { sub, default_bytes } => {
             validate_expr(ctx, lens_name, sub)?;
             let sm = compute_metrics(ctx, sub)?;
@@ -453,9 +529,15 @@ fn validate_expr(ctx: &CheckedLensModule, lens_name: &str, expr: &LensExpr) -> R
         LensExpr::Ref(_) => Ok(()),
         LensExpr::Seq(fields) => {
             let mut seen_c_members: BTreeMap<String, String> = BTreeMap::new();
-            for f in fields {
+            for (fi, f) in fields.iter().enumerate() {
                 validate_expr(ctx, lens_name, &f.lens)?;
                 let fm = compute_metrics(ctx, &f.lens)?;
+                if fm.consumes_to_end && fi + 1 < fields.len() {
+                    return Err(format!(
+                        "in lens `{lens_name}`: field `{}` uses `repeat_until_end` and must be last in `(seq ...)` or wrapped in `(length_prefixed ...)`",
+                        f.name
+                    ));
+                }
                 let is_ignored_name = f.name.starts_with('_');
                 if fm.is_unit && !is_ignored_name {
                     return Err(format!(
@@ -513,6 +595,11 @@ fn validate_expr(ctx: &CheckedLensModule, lens_name: &str, expr: &LensExpr) -> R
                     "in lens `{lens_name}`: `dep_array` element lens must carry a value (non-unit)"
                 ));
             }
+            if em.consumes_to_end {
+                return Err(format!(
+                    "in lens `{lens_name}`: `dep_array` element must not be an unframed `repeat_until_end` (wrap element in `(length_prefixed ...)`)"
+                ));
+            }
             let repr_max = cnt_codec.scalar.uint_repr().unwrap().max_val();
             if (*max_count as u64) > repr_max {
                 return Err(format!(
@@ -523,6 +610,26 @@ fn validate_expr(ctx: &CheckedLensModule, lens_name: &str, expr: &LensExpr) -> R
                 return Err(format!(
                     "in lens `{lens_name}`: `dep_array` count lower bound ({}) exceeds max_count ({max_count})",
                     cnt_codec.lo
+                ));
+            }
+            Ok(())
+        }
+        LensExpr::RepeatUntilEnd { elem, .. } => {
+            validate_expr(ctx, lens_name, elem)?;
+            let em = compute_metrics(ctx, elem)?;
+            if em.is_unit {
+                return Err(format!(
+                    "in lens `{lens_name}`: `repeat_until_end` element lens must carry a value (non-unit)"
+                ));
+            }
+            if em.min_wire_bytes == 0 {
+                return Err(format!(
+                    "in lens `{lens_name}`: `repeat_until_end` element lens must consume at least 1 byte on wire"
+                ));
+            }
+            if em.consumes_to_end {
+                return Err(format!(
+                    "in lens `{lens_name}`: nested unframed `repeat_until_end` is forbidden (wrap inner element in `(length_prefixed ...)`)"
                 ));
             }
             Ok(())
@@ -725,6 +832,10 @@ pub fn accepts_wire_prefix(
             let (v, next) = read_int_i128(buf, cur, *scalar)?;
             (v >= *lo && v <= *hi).then_some(next)
         }
+        LensExpr::IntExcept { scalar, excluded } => {
+            let (v, next) = read_int_i128(buf, cur, *scalar)?;
+            excluded.binary_search(&v).is_err().then_some(next)
+        }
         LensExpr::AsEnum { enum_name, scalar } => {
             let (v, next) = read_uint(buf, cur, *scalar)?;
             let ed = ctx.find_enum(enum_name);
@@ -739,7 +850,7 @@ pub fn accepts_wire_prefix(
             let end = cur.checked_add(pat.len())?;
             (buf.get(cur..end)? == pat.as_slice()).then_some(end)
         }
-        LensExpr::FixedBytes(n) => {
+        LensExpr::FixedBytes(n) | LensExpr::CStrPadded(n) => {
             let end = cur.checked_add(*n as usize)?;
             (end <= buf.len()).then_some(end)
         }
@@ -806,6 +917,18 @@ pub fn accepts_wire_prefix(
             }
             for _ in 0..cnt {
                 c = accepts_wire_prefix(ctx, elem, buf, c)?;
+            }
+            Some(c)
+        }
+        LensExpr::RepeatUntilEnd { max_count, elem } => {
+            let mut c = cur;
+            let mut cnt = 0u32;
+            while c < buf.len() {
+                if cnt >= *max_count {
+                    return None;
+                }
+                c = accepts_wire_prefix(ctx, elem, buf, c)?;
+                cnt += 1;
             }
             Some(c)
         }

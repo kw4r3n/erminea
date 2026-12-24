@@ -161,4 +161,59 @@ mod tests {
         assert!(hdr.contains("m_osc_like_parse_exact"));
         assert!(hdr.contains("m_dyn_tag_canon_in_place"));
     }
+
+    #[test]
+    fn combinators_cstr_padded_u8_except_and_repeat_until_end() {
+        // 1. Disjoint alt with known tags + u8_except catch-all + repeat_until_end inside length_prefixed + cstr_padded
+        let valid = r#"
+(lens_module tlv_demo
+  (lens TlvItem (alt
+    (branch Put (seq (_t (const_u8 1)) (v u16_le)))
+    (branch Del (seq (_t (const_u8 2)) (k u8)))
+    (branch Unknown (seq (tag (u8_except (1 2))) (payload (dep_slice u8 (max_len 32)))))))
+  (lens Packet (seq
+    (name (cstr_padded 16))
+    (items (length_prefixed u16_le (repeat_until_end (max_count 8) TlvItem))))))
+"#;
+        let (checked, hdr, proof) =
+            compile_lens_source_to_c11_with_solver(valid, run_bitwuzla).expect("prove valid tlv");
+        assert_eq!(checked.summary.alts, 1);
+        assert!(proof.alt_pair_checks >= 3);
+        assert!(hdr.contains("memchr("));
+        assert!(hdr.contains("tlv_demo_packet_parse_exact"));
+        assert!(hdr.contains("tlv_demo_packet_canon_in_place"));
+
+        // 2. Forgetting tag 2 in u8_except must fail QF_ABV disjointness!
+        let overlap = r#"
+(lens_module bad_tlv
+  (lens TlvItem (alt
+    (branch Put (seq (_t (const_u8 1)) (v u16_le)))
+    (branch Del (seq (_t (const_u8 2)) (k u8)))
+    (branch Unknown (seq (tag (u8_except (1))) (payload (dep_slice u8 (max_len 32))))))))
+"#;
+        let err = compile_lens_source_to_c11_with_solver(overlap, run_bitwuzla).unwrap_err();
+        assert!(err.contains("Del") && err.contains("Unknown"), "got: {err}");
+
+        // 3. repeat_until_end rejects zero-byte element (termination)
+        let zero_elem = r#"(lens_module m (lens Z (repeat_until_end (max_count 4) wire_offset)))"#;
+        let err2 = check_lens_module(parse_lens_module(zero_elem).unwrap()).unwrap_err();
+        assert!(err2.contains("at least 1 byte"), "got: {err2}");
+
+        // 4. repeat_until_end rejects non-trailing seq placement unless wrapped in length_prefixed
+        let mid_seq = r#"(lens_module m (lens S (seq (items (repeat_until_end (max_count 4) u8)) (tail u8))))"#;
+        let err3 = check_lens_module(parse_lens_module(mid_seq).unwrap()).unwrap_err();
+        assert!(err3.contains("must be last"), "got: {err3}");
+        assert!(err3.contains("length_prefixed"), "got: {err3}");
+
+        // 5. int_except rejects excluding entire scalar domain
+        let full_excl = r#"(lens_module m (lens X (int_except u8 (0 1 2 3 4 5))))"#;
+        assert!(check_lens_module(parse_lens_module(full_excl).unwrap()).is_ok());
+        let all_u8 = (0..=255)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let excl_all = format!("(lens_module m (lens X (u8_except ({all_u8}))))");
+        let err4 = check_lens_module(parse_lens_module(&excl_all).unwrap()).unwrap_err();
+        assert!(err4.contains("excludes all values"), "got: {err4}");
+    }
 }
