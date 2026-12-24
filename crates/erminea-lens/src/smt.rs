@@ -320,6 +320,7 @@ impl<'a> SymEnc<'a> {
                     (ok_b, next)
                 }
             }
+            LensExpr::WireOffset => ("true".to_string(), cur.to_string()),
             LensExpr::Quotient { sub, .. } => self.encode_prefix(sub, cur, bound_len),
             LensExpr::Ref(name) => {
                 let target = self.ctx.find_lens(name).expr.clone();

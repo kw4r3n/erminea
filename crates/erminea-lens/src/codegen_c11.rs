@@ -12,10 +12,41 @@
 //! - `canon_in_place` and `canon` use O(1) stack (no stack-allocated value struct temporary) and
 //!   support `in_buf == out_buf` safely.
 
-use crate::ast::{Endian, LengthCodec, LensExpr, ScalarKind, UIntRepr};
+use crate::ast::{AltBranch, Endian, LengthCodec, LensExpr, ScalarKind, UIntRepr};
 use crate::check::CheckedLensModule;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+
+fn split_pascal_words(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut words = Vec::new();
+    let mut start = 0;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let curr = chars[i];
+        let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+        if curr.is_ascii_uppercase()
+            && (prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_lower)
+        {
+            words.push(chars[start..i].iter().collect());
+            start = i;
+        }
+    }
+    if start < chars.len() {
+        words.push(chars[start..].iter().collect());
+    }
+    words
+}
+
+fn is_unrollable_elem(expr: &LensExpr) -> bool {
+    matches!(
+        expr,
+        LensExpr::Scalar(_)
+            | LensExpr::IntIn { .. }
+            | LensExpr::AsEnum { .. }
+            | LensExpr::AsBitflags { .. }
+    )
+}
 
 fn to_pascal(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -192,6 +223,9 @@ struct Codegen<'a> {
     fns_out: String,
     named_c_type: BTreeMap<String, String>,
     named_is_unit: BTreeMap<String, bool>,
+    enum_c_type: BTreeMap<String, String>,
+    bitflags_c_type: BTreeMap<String, String>,
+    used_c_types: BTreeSet<String>,
     alt_meta: BTreeMap<String, (String, Vec<(String, String, Option<u32>, bool)>)>,
     seq: usize,
 }
@@ -214,8 +248,216 @@ impl<'a> Codegen<'a> {
             fns_out: String::new(),
             named_c_type: BTreeMap::new(),
             named_is_unit: BTreeMap::new(),
+            enum_c_type: BTreeMap::new(),
+            bitflags_c_type: BTreeMap::new(),
+            used_c_types: BTreeSet::new(),
             alt_meta: BTreeMap::new(),
             seq: 0,
+        }
+    }
+
+    fn scoped_type_name(&mut self, hint: &str) -> String {
+        let mod_words = split_pascal_words(&self.mod_pascal);
+        let hint_pascal = to_pascal(hint);
+        let hint_words = split_pascal_words(&hint_pascal);
+        let base = if hint_words == mod_words {
+            self.mod_pascal.clone()
+        } else {
+            let max_k = mod_words.len().min(hint_words.len());
+            let mut overlap = 0usize;
+            for k in (1..=max_k).rev() {
+                if mod_words[mod_words.len() - k..] == hint_words[..k] {
+                    overlap = k;
+                    break;
+                }
+            }
+            if overlap > 0 {
+                let mut out = self.mod_pascal.clone();
+                for w in &hint_words[overlap..] {
+                    out.push_str(w);
+                }
+                out
+            } else if !mod_words.is_empty() && hint_words.len() >= 2 && mod_words[0] == hint_words[0]
+            {
+                let mut out = self.mod_pascal.clone();
+                for w in &hint_words[1..] {
+                    out.push_str(w);
+                }
+                out
+            } else {
+                format!("{}{hint_pascal}", self.mod_pascal)
+            }
+        };
+        if self.used_c_types.insert(base.clone()) {
+            return base;
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{base}_{n}");
+            if self.used_c_types.insert(cand.clone()) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    fn fixed_wire_len(&self, expr: &LensExpr) -> Option<u64> {
+        let m = self.ctx.expr_metrics(expr).ok()?;
+        (m.min_wire_bytes == m.max_wire_bytes && !m.has_align_pad).then_some(m.min_wire_bytes)
+    }
+
+    fn first_const_prefix(&self, expr: &LensExpr) -> Option<Vec<u8>> {
+        fn collect(cg: &Codegen<'_>, e: &LensExpr, out: &mut Vec<u8>) -> bool {
+            match e {
+                LensExpr::ConstBytes(pat) => {
+                    out.extend_from_slice(pat);
+                    true
+                }
+                LensExpr::WireOffset => true,
+                LensExpr::Quotient { sub, .. } => collect(cg, sub, out),
+                LensExpr::Ref(name) => collect(cg, &cg.ctx.find_lens(name).expr, out),
+                LensExpr::Seq(fields) => {
+                    for f in fields {
+                        if !collect(cg, &f.lens, out) || out.len() >= 4 {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+        let mut out = Vec::new();
+        let _ = collect(self, expr, &mut out);
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn alt_switch_keys(&self, branches: &[AltBranch]) -> Option<(usize, Vec<u64>)> {
+        if branches.is_empty() {
+            return None;
+        }
+        let prefixes: Vec<Vec<u8>> = branches
+            .iter()
+            .map(|b| self.first_const_prefix(&b.lens))
+            .collect::<Option<Vec<_>>>()?;
+        for w in [1usize, 2, 4] {
+            if prefixes.iter().any(|p| p.len() < w) {
+                continue;
+            }
+            let mut keys = Vec::with_capacity(branches.len());
+            let mut seen = BTreeSet::new();
+            let mut unique = true;
+            for p in &prefixes {
+                let k = match w {
+                    1 => p[0] as u64,
+                    2 => u16::from_le_bytes([p[0], p[1]]) as u64,
+                    4 => u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as u64,
+                    _ => unreachable!(),
+                };
+                if !seen.insert(k) {
+                    unique = false;
+                    break;
+                }
+                keys.push(k);
+            }
+            if unique {
+                return Some((w, keys));
+            }
+        }
+        None
+    }
+
+    fn emit_const_bytes_check(&mut self, out: &mut String, indent: &str, pat: &[u8], cur: &str, wire: &str) {
+        let p = &self.mod_snake;
+        match pat.len() {
+            1 => {
+                let _ = writeln!(out, "{indent}if (_buf[{cur}] != 0x{:02x}u) return {wire};", pat[0]);
+            }
+            2 => {
+                let v = u16::from_le_bytes([pat[0], pat[1]]);
+                let _ = writeln!(
+                    out,
+                    "{indent}if ({p}_lens_read_u16_le(_buf + {cur}) != 0x{v:04x}u) return {wire};"
+                );
+            }
+            4 => {
+                let v = u32::from_le_bytes([pat[0], pat[1], pat[2], pat[3]]);
+                let _ = writeln!(
+                    out,
+                    "{indent}if ({p}_lens_read_u32_le(_buf + {cur}) != 0x{v:08x}u) return {wire};"
+                );
+            }
+            8 => {
+                let v = u64::from_le_bytes(pat[0..8].try_into().unwrap());
+                let _ = writeln!(
+                    out,
+                    "{indent}if ({p}_lens_read_u64_le(_buf + {cur}) != 0x{v:016x}ull) return {wire};"
+                );
+            }
+            w => {
+                let cname = self.fresh("pat");
+                let _ = writeln!(
+                    out,
+                    "{indent}static const uint8_t {cname}[{w}] = {{ {} }};",
+                    bytes_hex_initializer(pat)
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}if (memcmp(_buf + {cur}, {cname}, {w}u) != 0) return {wire};"
+                );
+            }
+        }
+    }
+
+    fn emit_const_bytes_write(&mut self, out: &mut String, indent: &str, pat: &[u8], cur: &str) {
+        let p = &self.mod_snake;
+        match pat.len() {
+            1 => {
+                let _ = writeln!(out, "{indent}_out[{cur}] = 0x{:02x}u;", pat[0]);
+            }
+            2 => {
+                let v = u16::from_le_bytes([pat[0], pat[1]]);
+                let _ = writeln!(out, "{indent}{p}_lens_write_u16_le(_out + {cur}, 0x{v:04x}u);");
+            }
+            4 => {
+                let v = u32::from_le_bytes([pat[0], pat[1], pat[2], pat[3]]);
+                let _ = writeln!(out, "{indent}{p}_lens_write_u32_le(_out + {cur}, 0x{v:08x}u);");
+            }
+            8 => {
+                let v = u64::from_le_bytes(pat[0..8].try_into().unwrap());
+                let _ = writeln!(out, "{indent}{p}_lens_write_u64_le(_out + {cur}, 0x{v:016x}ull);");
+            }
+            w => {
+                let cname = self.fresh("pat");
+                let _ = writeln!(
+                    out,
+                    "{indent}static const uint8_t {cname}[{w}] = {{ {} }};",
+                    bytes_hex_initializer(pat)
+                );
+                let _ = writeln!(out, "{indent}memcpy(_out + {cur}, {cname}, {w}u);");
+            }
+        }
+    }
+
+    fn emit_switch_key_read(&self, out: &mut String, indent: &str, sw_key: &str, w: usize, cur: &str) {
+        let p = &self.mod_snake;
+        match w {
+            1 => {
+                let _ = writeln!(out, "{indent}uint32_t {sw_key} = (uint32_t)_buf[{cur}];");
+            }
+            2 => {
+                let _ = writeln!(
+                    out,
+                    "{indent}uint32_t {sw_key} = (uint32_t){p}_lens_read_u16_le(_buf + {cur});"
+                );
+            }
+            4 => {
+                let _ = writeln!(
+                    out,
+                    "{indent}uint32_t {sw_key} = {p}_lens_read_u32_le(_buf + {cur});"
+                );
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -265,39 +507,49 @@ impl<'a> Codegen<'a> {
             self.slice_ty, self.slice_ty
         );
 
-        for ed in &self.ctx.module.enums {
-            let ty_nm = format!("{}{}", self.mod_pascal, to_pascal(&ed.name));
-            let _ = writeln!(self.types_out, "typedef {} {ty_nm};", ed.repr.c_type());
-            let eu = to_upper_snake(&ed.name);
-            for (vn, vv) in &ed.variants {
+        self.used_c_types.insert(self.status_ty.clone());
+        self.used_c_types.insert(self.slice_ty.clone());
+
+        for i in 0..self.ctx.module.enums.len() {
+            let name = self.ctx.module.enums[i].name.clone();
+            let repr = self.ctx.module.enums[i].repr;
+            let ty_nm = self.scoped_type_name(&name);
+            self.enum_c_type.insert(name.clone(), ty_nm.clone());
+            let _ = writeln!(self.types_out, "typedef {} {ty_nm};", repr.c_type());
+            let eu = to_upper_snake(&name);
+            for (vn, vv) in &self.ctx.module.enums[i].variants {
                 let vu = to_upper_snake(vn);
                 let _ = writeln!(
                     self.types_out,
                     "#define {}_{eu}_{vu} {}",
                     self.mod_upper,
-                    uint_lit_c(*vv, ed.repr)
+                    uint_lit_c(*vv, repr)
                 );
             }
             self.types_out.push('\n');
         }
-        for bf in &self.ctx.module.bitflags {
-            let ty_nm = format!("{}{}", self.mod_pascal, to_pascal(&bf.name));
-            let _ = writeln!(self.types_out, "typedef {} {ty_nm};", bf.repr.c_type());
-            let bu = to_upper_snake(&bf.name);
-            for (fnm, fv) in &bf.flags {
+        for i in 0..self.ctx.module.bitflags.len() {
+            let name = self.ctx.module.bitflags[i].name.clone();
+            let repr = self.ctx.module.bitflags[i].repr;
+            let all_mask = self.ctx.module.bitflags[i].all_mask;
+            let ty_nm = self.scoped_type_name(&name);
+            self.bitflags_c_type.insert(name.clone(), ty_nm.clone());
+            let _ = writeln!(self.types_out, "typedef {} {ty_nm};", repr.c_type());
+            let bu = to_upper_snake(&name);
+            for (fnm, fv) in &self.ctx.module.bitflags[i].flags {
                 let fu = to_upper_snake(fnm);
                 let _ = writeln!(
                     self.types_out,
                     "#define {}_{bu}_{fu} {}",
                     self.mod_upper,
-                    uint_lit_c(*fv, bf.repr)
+                    uint_lit_c(*fv, repr)
                 );
             }
             let _ = writeln!(
                 self.types_out,
                 "#define {}_{bu}_ALL_MASK {}",
                 self.mod_upper,
-                uint_lit_c(bf.all_mask, bf.repr)
+                uint_lit_c(all_mask, repr)
             );
             self.types_out.push('\n');
         }
@@ -397,19 +649,16 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             LensExpr::Scalar(sk) | LensExpr::IntIn { scalar: sk, .. } => {
                 (sk.c_type().to_string(), None, false)
             }
-            LensExpr::AsEnum { enum_name, .. } => (
-                format!("{}{}", self.mod_pascal, to_pascal(enum_name)),
-                None,
-                false,
-            ),
-            LensExpr::AsBitflags { flags_name, .. } => (
-                format!("{}{}", self.mod_pascal, to_pascal(flags_name)),
-                None,
-                false,
-            ),
+            LensExpr::AsEnum { enum_name, .. } => {
+                (self.enum_c_type[enum_name].clone(), None, false)
+            }
+            LensExpr::AsBitflags { flags_name, .. } => {
+                (self.bitflags_c_type[flags_name].clone(), None, false)
+            }
+            LensExpr::WireOffset => ("uint32_t".to_string(), None, false),
             LensExpr::ConstBytes(_) | LensExpr::PadBytes { .. } | LensExpr::AlignPad { .. } | LensExpr::Quotient { .. } => {
                 if is_top {
-                    let ty = format!("{}{}", self.mod_pascal, to_pascal(hint));
+                    let ty = self.scoped_type_name(hint);
                     let _ = writeln!(
                         self.types_out,
                         "typedef struct {ty} {{\n    uint8_t _unit;\n}} {ty};\n"
@@ -421,7 +670,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             }
             LensExpr::FixedBytes(n) => {
                 if is_top {
-                    let ty = format!("{}{}", self.mod_pascal, to_pascal(hint));
+                    let ty = self.scoped_type_name(hint);
                     let _ = writeln!(
                         self.types_out,
                         "typedef struct {ty} {{\n    uint8_t bytes[{n}];\n}} {ty};\n"
@@ -442,7 +691,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let (et, e_arr, e_unit) = self.declare_type(elem, &format!("{hint}Elem"), false);
                 if e_unit {
                     if is_top {
-                        let ty = format!("{}{}", self.mod_pascal, to_pascal(hint));
+                        let ty = self.scoped_type_name(hint);
                         let _ = writeln!(
                             self.types_out,
                             "typedef struct {ty} {{\n    uint8_t _unit;\n}} {ty};\n"
@@ -453,7 +702,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     }
                 } else if e_arr.is_some() || is_top {
                     let inner_ty = if let Some(inner_n) = e_arr {
-                        let wrap = format!("{}{}Elem", self.mod_pascal, to_pascal(hint));
+                        let wrap = self.scoped_type_name(&format!("{hint}Elem"));
                         let _ = writeln!(
                             self.types_out,
                             "typedef struct {wrap} {{\n    {et} bytes[{inner_n}];\n}} {wrap};\n"
@@ -463,7 +712,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                         et
                     };
                     if is_top {
-                        let ty = format!("{}{}", self.mod_pascal, to_pascal(hint));
+                        let ty = self.scoped_type_name(hint);
                         let _ = writeln!(
                             self.types_out,
                             "typedef struct {ty} {{\n    {inner_ty} items[{count}];\n}} {ty};\n"
@@ -481,7 +730,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             } => {
                 let (et, e_arr, _) = self.declare_type(elem, &format!("{hint}Item"), false);
                 let elem_ty = if let Some(inner_n) = e_arr {
-                    let wrap = format!("{}{}Item", self.mod_pascal, to_pascal(hint));
+                    let wrap = self.scoped_type_name(&format!("{hint}Item"));
                     let _ = writeln!(
                         self.types_out,
                         "typedef struct {wrap} {{\n    {et} bytes[{inner_n}];\n}} {wrap};\n"
@@ -490,7 +739,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 } else {
                     et
                 };
-                let ty = format!("{}{}", self.mod_pascal, to_pascal(hint));
+                let ty = self.scoped_type_name(hint);
                 let _ = writeln!(
                     self.types_out,
                     "typedef struct {ty} {{\n    uint32_t count;\n    {elem_ty} items[{max_count}];\n}} {ty};\n"
@@ -510,16 +759,19 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                         }
                     }
                 }
-                let ty = format!("{}{}", self.mod_pascal, to_pascal(hint));
                 if members.is_empty() {
                     if is_top {
+                        let ty = self.scoped_type_name(hint);
                         let _ = writeln!(
                             self.types_out,
                             "typedef struct {ty} {{\n    uint8_t _unit;\n}} {ty};\n"
                         );
+                        (ty, None, true)
+                    } else {
+                        ("uint8_t".to_string(), None, true)
                     }
-                    (ty, None, true)
                 } else {
+                    let ty = self.scoped_type_name(hint);
                     let _ = writeln!(self.types_out, "typedef struct {ty} {{");
                     for m in members {
                         let _ = writeln!(self.types_out, "{m}");
@@ -529,14 +781,19 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 }
             }
             LensExpr::Alt(branches) => {
-                let ty = format!("{}{}", self.mod_pascal, to_pascal(hint));
-                let tag_ty = format!("{ty}Tag");
-                let upper_ty = to_upper_snake(&ty);
                 let mut u_members = Vec::new();
-                let mut meta_branches = Vec::with_capacity(branches.len());
+                let mut branch_types = Vec::with_capacity(branches.len());
                 for b in branches {
                     let b_hint = format!("{hint}{}", to_pascal(&b.name));
                     let (bt, b_arr, b_unit) = self.declare_type(&b.lens, &b_hint, false);
+                    branch_types.push((bt, b_arr, b_unit));
+                }
+                let ty = self.scoped_type_name(hint);
+                let tag_ty = format!("{ty}Tag");
+                self.used_c_types.insert(tag_ty.clone());
+                let upper_ty = to_upper_snake(&ty);
+                let mut meta_branches = Vec::with_capacity(branches.len());
+                for (b, (bt, b_arr, b_unit)) in branches.iter().zip(branch_types) {
                     let bu = to_upper_snake(&b.name);
                     meta_branches.push((format!("{upper_ty}_{bu}"), bt.clone(), b_arr, b_unit));
                     if !b_unit {
@@ -659,6 +916,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
         dst: &str,
         cur: &str,
         end: &str,
+        prechecked: bool,
     ) {
         let eof = self.st("ERR_EOF");
         let wire = self.st("ERR_WIRE");
@@ -666,7 +924,9 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             LensExpr::Scalar(sk) => {
                 let w = sk.byte_len();
                 let rf = read_fn_name(&self.mod_snake, *sk);
-                let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {eof};");
+                if !prechecked {
+                    let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {eof};");
+                }
                 let _ = writeln!(out, "{indent}({dst}) = {rf}(_buf + {cur});");
                 self.emit_val_pred_check(out, indent, expr, dst, &wire);
                 let _ = writeln!(out, "{indent}{cur} += {w}u;");
@@ -676,28 +936,25 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             | LensExpr::AsBitflags { scalar, .. } => {
                 let w = scalar.byte_len();
                 let rf = read_fn_name(&self.mod_snake, *scalar);
-                let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {eof};");
+                if !prechecked {
+                    let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {eof};");
+                }
                 let _ = writeln!(out, "{indent}({dst}) = {rf}(_buf + {cur});");
                 self.emit_val_pred_check(out, indent, expr, dst, &wire);
                 let _ = writeln!(out, "{indent}{cur} += {w}u;");
             }
             LensExpr::ConstBytes(pat) => {
                 let w = pat.len();
-                let cname = self.fresh("pat");
-                let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {eof};");
-                let _ = writeln!(
-                    out,
-                    "{indent}static const uint8_t {cname}[{w}] = {{ {} }};",
-                    bytes_hex_initializer(pat)
-                );
-                let _ = writeln!(
-                    out,
-                    "{indent}if (memcmp(_buf + {cur}, {cname}, {w}u) != 0) return {wire};"
-                );
+                if !prechecked && w > 0 {
+                    let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {eof};");
+                }
+                self.emit_const_bytes_check(out, indent, pat, cur, &wire);
                 let _ = writeln!(out, "{indent}{cur} += {w}u;");
             }
             LensExpr::FixedBytes(n) => {
-                let _ = writeln!(out, "{indent}if ({end} - {cur} < {n}u) return {eof};");
+                if !prechecked && *n > 0 {
+                    let _ = writeln!(out, "{indent}if ({end} - {cur} < {n}u) return {eof};");
+                }
                 let _ = writeln!(out, "{indent}memcpy({dst}, _buf + {cur}, {n}u);");
                 let _ = writeln!(out, "{indent}{cur} += {n}u;");
             }
@@ -706,7 +963,9 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 fill,
                 strict_fill,
             } => {
-                let _ = writeln!(out, "{indent}if ({end} - {cur} < {count}u) return {eof};");
+                if !prechecked && *count > 0 {
+                    let _ = writeln!(out, "{indent}if ({end} - {cur} < {count}u) return {eof};");
+                }
                 if *strict_fill {
                     let iv = self.fresh("pi");
                     let _ = writeln!(
@@ -737,6 +996,9 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 }
                 let _ = writeln!(out, "{indent}{cur} += {pv};");
             }
+            LensExpr::WireOffset => {
+                let _ = writeln!(out, "{indent}({dst}) = {cur};");
+            }
             LensExpr::Quotient { sub, .. } => {
                 let _ = writeln!(out, "{indent}{{");
                 let inner_ind = format!("{indent}    ");
@@ -744,7 +1006,12 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}}}");
             }
             LensExpr::Ref(name) => {
-                let fn_nm = format!("{}_{}_parse_impl", self.mod_snake, to_snake(name));
+                let suffix = if prechecked && self.fixed_wire_len(&LensExpr::Ref(name.clone())).is_some() {
+                    "parse_uchk_impl"
+                } else {
+                    "parse_impl"
+                };
+                let fn_nm = format!("{}_{}_{suffix}", self.mod_snake, to_snake(name));
                 let ok_st = self.st("OK");
                 let sv = self.fresh("st");
                 if self.named_is_unit[name] {
@@ -763,32 +1030,75 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}if ({sv} != {ok_st}) return {sv};");
             }
             LensExpr::Seq(fields) => {
-                for f in fields {
+                let mut hoisted_k = 0usize;
+                if !prechecked {
+                    let mut prefix_bytes = 0u64;
+                    let mut k = 0usize;
+                    for f in fields {
+                        if let Some(fw) = self.fixed_wire_len(&f.lens) {
+                            prefix_bytes += fw;
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if k >= 2 && prefix_bytes > 0 {
+                        let _ = writeln!(
+                            out,
+                            "{indent}if ({end} - {cur} < {prefix_bytes}u) return {eof};"
+                        );
+                        hoisted_k = k;
+                    }
+                }
+                for (fi, f) in fields.iter().enumerate() {
                     let fm = self.ctx.expr_metrics(&f.lens).unwrap();
                     let fh = format!("{hint}{}", to_pascal(&f.name));
+                    let f_pre = prechecked || fi < hoisted_k;
                     if fm.is_unit {
-                        self.emit_parse_body(out, indent, &f.lens, &fh, "_unused", cur, end);
+                        self.emit_parse_body(out, indent, &f.lens, &fh, "_unused", cur, end, f_pre);
                     } else {
                         let fd = format!("({dst}).{}", f.name);
-                        self.emit_parse_body(out, indent, &f.lens, &fh, &fd, cur, end);
+                        self.emit_parse_body(out, indent, &f.lens, &fh, &fd, cur, end, f_pre);
                     }
                 }
             }
             LensExpr::Array { count, elem } => {
                 let em = self.ctx.expr_metrics(elem).unwrap();
-                let iv = self.fresh("ai");
+                let elem_fixed = self.fixed_wire_len(elem);
+                let mut elem_pre = prechecked && elem_fixed.is_some();
+                if !prechecked && *count > 0 {
+                    if let Some(ew) = elem_fixed {
+                        if ew > 0 {
+                            let tot = (*count as u64) * ew;
+                            let _ = writeln!(out, "{indent}if ({end} - {cur} < {tot}u) return {eof};");
+                        }
+                        elem_pre = true;
+                    }
+                }
                 let eh = format!("{hint}Elem");
-                let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {count}u; ++{iv}) {{");
-                let inner_ind = format!("{indent}    ");
-                let ed = if em.is_unit {
-                    "_unused".to_string()
-                } else if matches!(**elem, LensExpr::FixedBytes(_)) {
-                    format!("({dst})[{iv}].bytes")
+                if *count <= 8 && is_unrollable_elem(elem) {
+                    for idx in 0..*count {
+                        let ed = if em.is_unit {
+                            "_unused".to_string()
+                        } else {
+                            format!("({dst})[{idx}]")
+                        };
+                        self.emit_parse_body(out, indent, elem, &eh, &ed, cur, end, elem_pre);
+                    }
                 } else {
-                    format!("({dst})[{iv}]")
-                };
-                self.emit_parse_body(out, &inner_ind, elem, &eh, &ed, cur, end);
-                let _ = writeln!(out, "{indent}}}");
+                    let iv = self.fresh("ai");
+                    let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {count}u; ++{iv}) {{");
+                    let inner_ind = format!("{indent}    ");
+                    let ed = if em.is_unit {
+                        "_unused".to_string()
+                    } else if matches!(**elem, LensExpr::FixedBytes(_)) {
+                        format!("({dst})[{iv}].bytes")
+                    } else {
+                        format!("({dst})[{iv}]")
+                    };
+                    self.emit_parse_body(out, &inner_ind, elem, &eh, &ed, cur, end, elem_pre);
+                    let _ = writeln!(out, "{indent}}}");
+                }
             }
             LensExpr::DepSlice { len_codec, max_len } => {
                 let hw = len_codec.header_bytes();
@@ -818,6 +1128,17 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}{cur} += {hw}u;");
                 self.emit_len_codec_check(out, indent, *cnt_codec, &cv, &wire);
                 let _ = writeln!(out, "{indent}if ({cv} > {max_count}u) return {wire};");
+                let elem_pre = if let Some(ew) = self.fixed_wire_len(elem) {
+                    if ew > 0 {
+                        let _ = writeln!(
+                            out,
+                            "{indent}if ((uint64_t)({end} - {cur}) < (uint64_t){cv} * {ew}ull) return {eof};"
+                        );
+                    }
+                    true
+                } else {
+                    false
+                };
                 let _ = writeln!(out, "{indent}({dst}).count = {cv};");
                 let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {cv}; ++{iv}) {{");
                 let inner_ind = format!("{indent}    ");
@@ -827,7 +1148,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 } else {
                     format!("({dst}).items[{iv}]")
                 };
-                self.emit_parse_body(out, &inner_ind, elem, &ih, &ed, cur, end);
+                self.emit_parse_body(out, &inner_ind, elem, &ih, &ed, cur, end, elem_pre);
                 let _ = writeln!(out, "{indent}}}");
             }
             LensExpr::LengthPrefixed { len_codec, sub } => {
@@ -841,41 +1162,65 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 self.emit_len_codec_check(out, indent, *len_codec, &lv, &wire);
                 let _ = writeln!(out, "{indent}if ({end} - {cur} < {lv}) return {eof};");
                 let _ = writeln!(out, "{indent}uint32_t {sub_end} = {cur} + {lv};");
-                self.emit_parse_body(out, indent, sub, hint, dst, cur, &sub_end);
+                self.emit_parse_body(out, indent, sub, hint, dst, cur, &sub_end, false);
                 let _ = writeln!(out, "{indent}if ({cur} != {sub_end}) return {wire};");
             }
             LensExpr::Alt(branches) => {
-                let ok_st = self.st("OK");
-                let matched = self.fresh("alt_ok");
-                let _ = writeln!(out, "{indent}bool {matched} = false;");
                 let (_tag_ty, meta_branches) = self.alt_meta[hint].clone();
-                for (i, b) in branches.iter().enumerate() {
-                    let (ref tag_const, ref bty, b_arr, b_unit) = meta_branches[i];
-                    let b_hint = format!("{hint}{}", to_pascal(&b.name));
-                    let helper =
-                        self.emit_alt_branch_parse_fn(&b.lens, &b_hint, bty, b_arr, b_unit);
-                    let try_cur = self.fresh("tcur");
-                    let bst = self.fresh("bst");
-                    let _ = writeln!(out, "{indent}if (!{matched}) {{");
-                    let _ = writeln!(out, "{indent}    uint32_t {try_cur} = {cur};");
-                    let _ = writeln!(
-                        out,
-                        "{indent}    {st} {bst} = {helper}(_buf, {end}, {try_arg}, &{try_cur});",
-                        st = self.status_ty,
-                        try_arg = if b_unit {
-                            "NULL".to_string()
+                if let Some((w, keys)) = self.alt_switch_keys(branches) {
+                    if !prechecked {
+                        let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {wire};");
+                    }
+                    let sw_key = self.fresh("sw");
+                    self.emit_switch_key_read(out, indent, &sw_key, w, cur);
+                    let _ = writeln!(out, "{indent}switch ({sw_key}) {{");
+                    for ((i, b), key) in branches.iter().enumerate().zip(keys) {
+                        let (ref tag_const, _, _, b_unit) = meta_branches[i];
+                        let b_hint = format!("{hint}{}", to_pascal(&b.name));
+                        let b_dst = if b_unit {
+                            "_unused".to_string()
                         } else {
-                            format!("&({dst}).as.{}", to_snake(&b.name))
-                        }
-                    );
-                    let _ = writeln!(out, "{indent}    if ({bst} == {ok_st}) {{");
-                    let _ = writeln!(out, "{indent}        ({dst}).tag = {tag_const};");
-                    let _ = writeln!(out, "{indent}        {cur} = {try_cur};");
-                    let _ = writeln!(out, "{indent}        {matched} = true;");
-                    let _ = writeln!(out, "{indent}    }}");
-                    let _ = writeln!(out, "{indent}}}");
+                            format!("({dst}).as.{}", to_snake(&b.name))
+                        };
+                        let _ = writeln!(out, "{indent}case 0x{key:x}u: {{");
+                        let inner_ind = format!("{indent}    ");
+                        self.emit_parse_body(out, &inner_ind, &b.lens, &b_hint, &b_dst, cur, end, false);
+                        let _ = writeln!(out, "{inner_ind}({dst}).tag = {tag_const};");
+                        let _ = writeln!(out, "{inner_ind}break;\n{indent}}}");
+                    }
+                    let _ = writeln!(out, "{indent}default: return {wire};\n{indent}}}");
+                } else {
+                    let ok_st = self.st("OK");
+                    let matched = self.fresh("alt_ok");
+                    let _ = writeln!(out, "{indent}bool {matched} = false;");
+                    for (i, b) in branches.iter().enumerate() {
+                        let (ref tag_const, ref bty, b_arr, b_unit) = meta_branches[i];
+                        let b_hint = format!("{hint}{}", to_pascal(&b.name));
+                        let helper =
+                            self.emit_alt_branch_parse_fn(&b.lens, &b_hint, bty, b_arr, b_unit);
+                        let try_cur = self.fresh("tcur");
+                        let bst = self.fresh("bst");
+                        let _ = writeln!(out, "{indent}if (!{matched}) {{");
+                        let _ = writeln!(out, "{indent}    uint32_t {try_cur} = {cur};");
+                        let _ = writeln!(
+                            out,
+                            "{indent}    {st} {bst} = {helper}(_buf, {end}, {try_arg}, &{try_cur});",
+                            st = self.status_ty,
+                            try_arg = if b_unit {
+                                "NULL".to_string()
+                            } else {
+                                format!("&({dst}).as.{}", to_snake(&b.name))
+                            }
+                        );
+                        let _ = writeln!(out, "{indent}    if ({bst} == {ok_st}) {{");
+                        let _ = writeln!(out, "{indent}        ({dst}).tag = {tag_const};");
+                        let _ = writeln!(out, "{indent}        {cur} = {try_cur};");
+                        let _ = writeln!(out, "{indent}        {matched} = true;");
+                        let _ = writeln!(out, "{indent}    }}");
+                        let _ = writeln!(out, "{indent}}}");
+                    }
+                    let _ = writeln!(out, "{indent}if (!{matched}) return {wire};");
                 }
-                let _ = writeln!(out, "{indent}if (!{matched}) return {wire};");
             }
         }
     }
@@ -900,9 +1245,9 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
         let ok_st = self.st("OK");
         if is_unit {
             let _ = writeln!(body, "    (void)_out;");
-            self.emit_parse_body(&mut body, "    ", lens, b_hint, "_unused", "_cur", "_end");
+            self.emit_parse_body(&mut body, "    ", lens, b_hint, "_unused", "_cur", "_end", false);
         } else {
-            self.emit_parse_body(&mut body, "    ", lens, b_hint, "*_out", "_cur", "_end");
+            self.emit_parse_body(&mut body, "    ", lens, b_hint, "*_out", "_cur", "_end", false);
         }
         let _ = writeln!(
             self.fns_out,
@@ -929,7 +1274,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
         let fn_nm = self.fresh(&format!("{}_val_sub", self.mod_snake));
         let ok_st = self.st("OK");
         let mut body = String::new();
-        self.emit_validate_body(&mut body, "    ", sub, "_cur", "_end");
+        self.emit_validate_body(&mut body, "    ", sub, "_cur", "_end", false);
         let _ = writeln!(
             self.fns_out,
             "static inline {st} {fn_nm}(const uint8_t *_buf, uint32_t _end, uint32_t *_cur_io) {{
@@ -957,13 +1302,16 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
         expr: &LensExpr,
         cur: &str,
         end: &str,
+        prechecked: bool,
     ) {
         let eof = self.st("ERR_EOF");
         let wire = self.st("ERR_WIRE");
         match expr {
             LensExpr::Scalar(sk) => {
                 let w = sk.byte_len();
-                let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {eof};");
+                if !prechecked {
+                    let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {eof};");
+                }
                 if sk.is_finite_float() {
                     let rf = read_fn_name(&self.mod_snake, *sk);
                     let tv = self.fresh("fv");
@@ -978,7 +1326,9 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let w = scalar.byte_len();
                 let rf = read_fn_name(&self.mod_snake, *scalar);
                 let tv = self.fresh("sv");
-                let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {eof};");
+                if !prechecked {
+                    let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {eof};");
+                }
                 let _ = writeln!(
                     out,
                     "{indent}{} {tv} = {rf}(_buf + {cur});",
@@ -989,21 +1339,16 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             }
             LensExpr::ConstBytes(pat) => {
                 let w = pat.len();
-                let cname = self.fresh("pat");
-                let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {eof};");
-                let _ = writeln!(
-                    out,
-                    "{indent}static const uint8_t {cname}[{w}] = {{ {} }};",
-                    bytes_hex_initializer(pat)
-                );
-                let _ = writeln!(
-                    out,
-                    "{indent}if (memcmp(_buf + {cur}, {cname}, {w}u) != 0) return {wire};"
-                );
+                if !prechecked && w > 0 {
+                    let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {eof};");
+                }
+                self.emit_const_bytes_check(out, indent, pat, cur, &wire);
                 let _ = writeln!(out, "{indent}{cur} += {w}u;");
             }
             LensExpr::FixedBytes(n) => {
-                let _ = writeln!(out, "{indent}if ({end} - {cur} < {n}u) return {eof};");
+                if !prechecked && *n > 0 {
+                    let _ = writeln!(out, "{indent}if ({end} - {cur} < {n}u) return {eof};");
+                }
                 let _ = writeln!(out, "{indent}{cur} += {n}u;");
             }
             LensExpr::PadBytes {
@@ -1011,7 +1356,9 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 fill,
                 strict_fill,
             } => {
-                let _ = writeln!(out, "{indent}if ({end} - {cur} < {count}u) return {eof};");
+                if !prechecked && *count > 0 {
+                    let _ = writeln!(out, "{indent}if ({end} - {cur} < {count}u) return {eof};");
+                }
                 if *strict_fill {
                     let iv = self.fresh("pi");
                     let _ = writeln!(
@@ -1042,11 +1389,17 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 }
                 let _ = writeln!(out, "{indent}{cur} += {pv};");
             }
+            LensExpr::WireOffset => {}
             LensExpr::Quotient { sub, .. } => {
-                self.emit_validate_body(out, indent, sub, cur, end);
+                self.emit_validate_body(out, indent, sub, cur, end, prechecked);
             }
             LensExpr::Ref(name) => {
-                let fn_nm = format!("{}_{}_validate_impl", self.mod_snake, to_snake(name));
+                let suffix = if prechecked && self.fixed_wire_len(&LensExpr::Ref(name.clone())).is_some() {
+                    "validate_uchk_impl"
+                } else {
+                    "validate_impl"
+                };
+                let fn_nm = format!("{}_{}_{suffix}", self.mod_snake, to_snake(name));
                 let ok_st = self.st("OK");
                 let sv = self.fresh("st");
                 let _ = writeln!(
@@ -1057,16 +1410,54 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}if ({sv} != {ok_st}) return {sv};");
             }
             LensExpr::Seq(fields) => {
-                for f in fields {
-                    self.emit_validate_body(out, indent, &f.lens, cur, end);
+                let mut hoisted_k = 0usize;
+                if !prechecked {
+                    let mut prefix_bytes = 0u64;
+                    let mut k = 0usize;
+                    for f in fields {
+                        if let Some(fw) = self.fixed_wire_len(&f.lens) {
+                            prefix_bytes += fw;
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if k >= 2 && prefix_bytes > 0 {
+                        let _ = writeln!(
+                            out,
+                            "{indent}if ({end} - {cur} < {prefix_bytes}u) return {eof};"
+                        );
+                        hoisted_k = k;
+                    }
+                }
+                for (fi, f) in fields.iter().enumerate() {
+                    let f_pre = prechecked || fi < hoisted_k;
+                    self.emit_validate_body(out, indent, &f.lens, cur, end, f_pre);
                 }
             }
             LensExpr::Array { count, elem } => {
-                let iv = self.fresh("ai");
-                let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {count}u; ++{iv}) {{");
-                let inner_ind = format!("{indent}    ");
-                self.emit_validate_body(out, &inner_ind, elem, cur, end);
-                let _ = writeln!(out, "{indent}}}");
+                let elem_fixed = self.fixed_wire_len(elem);
+                let mut elem_pre = prechecked && elem_fixed.is_some();
+                if !prechecked && *count > 0 {
+                    if let Some(ew) = elem_fixed {
+                        if ew > 0 {
+                            let tot = (*count as u64) * ew;
+                            let _ = writeln!(out, "{indent}if ({end} - {cur} < {tot}u) return {eof};");
+                        }
+                        elem_pre = true;
+                    }
+                }
+                if *count <= 8 && is_unrollable_elem(elem) {
+                    for _ in 0..*count {
+                        self.emit_validate_body(out, indent, elem, cur, end, elem_pre);
+                    }
+                } else {
+                    let iv = self.fresh("ai");
+                    let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {count}u; ++{iv}) {{");
+                    let inner_ind = format!("{indent}    ");
+                    self.emit_validate_body(out, &inner_ind, elem, cur, end, elem_pre);
+                    let _ = writeln!(out, "{indent}}}");
+                }
             }
             LensExpr::DepSlice { len_codec, max_len } => {
                 let hw = len_codec.header_bytes();
@@ -1094,9 +1485,20 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}{cur} += {hw}u;");
                 self.emit_len_codec_check(out, indent, *cnt_codec, &cv, &wire);
                 let _ = writeln!(out, "{indent}if ({cv} > {max_count}u) return {wire};");
+                let elem_pre = if let Some(ew) = self.fixed_wire_len(elem) {
+                    if ew > 0 {
+                        let _ = writeln!(
+                            out,
+                            "{indent}if ((uint64_t)({end} - {cur}) < (uint64_t){cv} * {ew}ull) return {eof};"
+                        );
+                    }
+                    true
+                } else {
+                    false
+                };
                 let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {cv}; ++{iv}) {{");
                 let inner_ind = format!("{indent}    ");
-                self.emit_validate_body(out, &inner_ind, elem, cur, end);
+                self.emit_validate_body(out, &inner_ind, elem, cur, end, elem_pre);
                 let _ = writeln!(out, "{indent}}}");
             }
             LensExpr::LengthPrefixed { len_codec, sub } => {
@@ -1110,42 +1512,59 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 self.emit_len_codec_check(out, indent, *len_codec, &lv, &wire);
                 let _ = writeln!(out, "{indent}if ({end} - {cur} < {lv}) return {eof};");
                 let _ = writeln!(out, "{indent}uint32_t {sub_end} = {cur} + {lv};");
-                self.emit_validate_body(out, indent, sub, cur, &sub_end);
+                self.emit_validate_body(out, indent, sub, cur, &sub_end, false);
                 let _ = writeln!(out, "{indent}if ({cur} != {sub_end}) return {wire};");
             }
             LensExpr::Alt(branches) => {
-                let ok_st = self.st("OK");
-                let matched = self.fresh("alt_vok");
-                let _ = writeln!(out, "{indent}bool {matched} = false;");
-                for b in branches {
-                    let fn_nm = self.fresh(&format!("{}_val_br", self.mod_snake));
-                    let mut body = String::new();
-                    self.emit_validate_body(&mut body, "    ", &b.lens, "_cur", "_end");
-                    let _ = writeln!(
-                        self.fns_out,
-                        "static inline {st} {fn_nm}(const uint8_t *_buf, uint32_t _end, uint32_t *_cur_io) {{
+                if let Some((w, keys)) = self.alt_switch_keys(branches) {
+                    if !prechecked {
+                        let _ = writeln!(out, "{indent}if ({end} - {cur} < {w}u) return {wire};");
+                    }
+                    let sw_key = self.fresh("sw");
+                    self.emit_switch_key_read(out, indent, &sw_key, w, cur);
+                    let _ = writeln!(out, "{indent}switch ({sw_key}) {{");
+                    for (b, key) in branches.iter().zip(keys) {
+                        let _ = writeln!(out, "{indent}case 0x{key:x}u: {{");
+                        let inner_ind = format!("{indent}    ");
+                        self.emit_validate_body(out, &inner_ind, &b.lens, cur, end, false);
+                        let _ = writeln!(out, "{inner_ind}break;\n{indent}}}");
+                    }
+                    let _ = writeln!(out, "{indent}default: return {wire};\n{indent}}}");
+                } else {
+                    let ok_st = self.st("OK");
+                    let matched = self.fresh("alt_vok");
+                    let _ = writeln!(out, "{indent}bool {matched} = false;");
+                    for b in branches {
+                        let fn_nm = self.fresh(&format!("{}_val_br", self.mod_snake));
+                        let mut body = String::new();
+                        self.emit_validate_body(&mut body, "    ", &b.lens, "_cur", "_end", false);
+                        let _ = writeln!(
+                            self.fns_out,
+                            "static inline {st} {fn_nm}(const uint8_t *_buf, uint32_t _end, uint32_t *_cur_io) {{
+    (void)_buf; (void)_end;
     uint32_t _cur = *_cur_io;
 {body}    *_cur_io = _cur;
     return {ok_st};
 }}\n",
-                        st = self.status_ty
-                    );
-                    let try_cur = self.fresh("tcur");
-                    let bst = self.fresh("bst");
-                    let _ = writeln!(out, "{indent}if (!{matched}) {{");
-                    let _ = writeln!(out, "{indent}    uint32_t {try_cur} = {cur};");
-                    let _ = writeln!(
-                        out,
-                        "{indent}    {st} {bst} = {fn_nm}(_buf, {end}, &{try_cur});",
-                        st = self.status_ty
-                    );
-                    let _ = writeln!(out, "{indent}    if ({bst} == {ok_st}) {{");
-                    let _ = writeln!(out, "{indent}        {cur} = {try_cur};");
-                    let _ = writeln!(out, "{indent}        {matched} = true;");
-                    let _ = writeln!(out, "{indent}    }}");
-                    let _ = writeln!(out, "{indent}}}");
+                            st = self.status_ty
+                        );
+                        let try_cur = self.fresh("tcur");
+                        let bst = self.fresh("bst");
+                        let _ = writeln!(out, "{indent}if (!{matched}) {{");
+                        let _ = writeln!(out, "{indent}    uint32_t {try_cur} = {cur};");
+                        let _ = writeln!(
+                            out,
+                            "{indent}    {st} {bst} = {fn_nm}(_buf, {end}, &{try_cur});",
+                            st = self.status_ty
+                        );
+                        let _ = writeln!(out, "{indent}    if ({bst} == {ok_st}) {{");
+                        let _ = writeln!(out, "{indent}        {cur} = {try_cur};");
+                        let _ = writeln!(out, "{indent}        {matched} = true;");
+                        let _ = writeln!(out, "{indent}    }}");
+                        let _ = writeln!(out, "{indent}}}");
+                    }
+                    let _ = writeln!(out, "{indent}if (!{matched}) return {wire};");
                 }
-                let _ = writeln!(out, "{indent}if (!{matched}) return {wire};");
             }
         }
     }
@@ -1188,6 +1607,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 );
                 let _ = writeln!(out, "{indent}{cur} += {pv};");
             }
+            LensExpr::WireOffset => {}
             LensExpr::Quotient { default_bytes, .. } => {
                 let w = default_bytes.len();
                 let cname = self.fresh("qdef");
@@ -1248,35 +1668,48 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 self.emit_canon_pass2_body(out, indent, sub, cur, &sub_end);
             }
             LensExpr::Alt(branches) => {
-                let ok_st = self.st("OK");
-                let matched = self.fresh("alt_cok");
-                let _ = writeln!(out, "{indent}bool {matched} = false;");
-                for b in branches {
-                    let vfn = self.fresh(&format!("{}_val_c2br", self.mod_snake));
-                    let mut vbody = String::new();
-                    self.emit_validate_body(&mut vbody, "    ", &b.lens, "_cur", "_end");
-                    let _ = writeln!(
-                        self.fns_out,
-                        "static inline {st} {vfn}(const uint8_t *_buf, uint32_t _end, uint32_t *_cur_io) {{
+                if let Some((w, keys)) = self.alt_switch_keys(branches) {
+                    let sw_key = self.fresh("sw");
+                    self.emit_switch_key_read(out, indent, &sw_key, w, cur);
+                    let _ = writeln!(out, "{indent}switch ({sw_key}) {{");
+                    for (b, key) in branches.iter().zip(keys) {
+                        let _ = writeln!(out, "{indent}case 0x{key:x}u: {{");
+                        let inner_ind = format!("{indent}    ");
+                        self.emit_canon_pass2_body(out, &inner_ind, &b.lens, cur, end);
+                        let _ = writeln!(out, "{inner_ind}break;\n{indent}}}");
+                    }
+                    let _ = writeln!(out, "{indent}default: break;\n{indent}}}");
+                } else {
+                    let ok_st = self.st("OK");
+                    let matched = self.fresh("alt_cok");
+                    let _ = writeln!(out, "{indent}bool {matched} = false;");
+                    for b in branches {
+                        let vfn = self.fresh(&format!("{}_val_c2br", self.mod_snake));
+                        let mut vbody = String::new();
+                        self.emit_validate_body(&mut vbody, "    ", &b.lens, "_cur", "_end", false);
+                        let _ = writeln!(
+                            self.fns_out,
+                            "static inline {st} {vfn}(const uint8_t *_buf, uint32_t _end, uint32_t *_cur_io) {{
     (void)_buf; (void)_end;
     uint32_t _cur = *_cur_io;
 {vbody}    *_cur_io = _cur;
     return {ok_st};
 }}\n",
-                        st = self.status_ty
-                    );
-                    let try_cur = self.fresh("tcur");
-                    let _ = writeln!(out, "{indent}if (!{matched}) {{");
-                    let _ = writeln!(out, "{indent}    uint32_t {try_cur} = {cur};");
-                    let _ = writeln!(
-                        out,
-                        "{indent}    if ({vfn}(_buf, {end}, &{try_cur}) == {ok_st}) {{"
-                    );
-                    let inner_ind = format!("{indent}        ");
-                    self.emit_canon_pass2_body(&mut *out, &inner_ind, &b.lens, cur, end);
-                    let _ = writeln!(out, "{indent}        {matched} = true;");
-                    let _ = writeln!(out, "{indent}    }}");
-                    let _ = writeln!(out, "{indent}}}");
+                            st = self.status_ty
+                        );
+                        let try_cur = self.fresh("tcur");
+                        let _ = writeln!(out, "{indent}if (!{matched}) {{");
+                        let _ = writeln!(out, "{indent}    uint32_t {try_cur} = {cur};");
+                        let _ = writeln!(
+                            out,
+                            "{indent}    if ({vfn}(_buf, {end}, &{try_cur}) == {ok_st}) {{"
+                        );
+                        let inner_ind = format!("{indent}        ");
+                        self.emit_canon_pass2_body(&mut *out, &inner_ind, &b.lens, cur, end);
+                        let _ = writeln!(out, "{indent}        {matched} = true;");
+                        let _ = writeln!(out, "{indent}    }}");
+                        let _ = writeln!(out, "{indent}}}");
+                    }
                 }
             }
         }
@@ -1319,6 +1752,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     "{indent}{cur} += ({align}u - ({cur} & {m}u)) & {m}u;"
                 );
             }
+            LensExpr::WireOffset => {}
             LensExpr::Quotient { default_bytes, .. } => {
                 let _ = writeln!(out, "{indent}{cur} += {}u;", default_bytes.len());
             }
@@ -1354,18 +1788,29 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             }
             LensExpr::Array { count, elem } => {
                 let em = self.ctx.expr_metrics(elem).unwrap();
-                let iv = self.fresh("ai");
-                let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {count}u; ++{iv}) {{");
-                let inner_ind = format!("{indent}    ");
-                let es = if em.is_unit {
-                    "_unused".to_string()
-                } else if matches!(**elem, LensExpr::FixedBytes(_)) {
-                    format!("({src})[{iv}].bytes")
+                if *count <= 8 && is_unrollable_elem(elem) {
+                    for idx in 0..*count {
+                        let es = if em.is_unit {
+                            "_unused".to_string()
+                        } else {
+                            format!("({src})[{idx}]")
+                        };
+                        self.emit_measure_body(out, indent, elem, &es, cur);
+                    }
                 } else {
-                    format!("({src})[{iv}]")
-                };
-                self.emit_measure_body(out, &inner_ind, elem, &es, cur);
-                let _ = writeln!(out, "{indent}}}");
+                    let iv = self.fresh("ai");
+                    let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {count}u; ++{iv}) {{");
+                    let inner_ind = format!("{indent}    ");
+                    let es = if em.is_unit {
+                        "_unused".to_string()
+                    } else if matches!(**elem, LensExpr::FixedBytes(_)) {
+                        format!("({src})[{iv}].bytes")
+                    } else {
+                        format!("({src})[{iv}]")
+                    };
+                    self.emit_measure_body(out, &inner_ind, elem, &es, cur);
+                    let _ = writeln!(out, "{indent}}}");
+                }
             }
             LensExpr::DepSlice { len_codec, max_len } => {
                 let lv = self.fresh("slen");
@@ -1446,6 +1891,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
         expr: &LensExpr,
         src: &str,
         cur: &str,
+        mark_offsets: bool,
     ) {
         match expr {
             LensExpr::Scalar(sk)
@@ -1458,13 +1904,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             }
             LensExpr::ConstBytes(pat) => {
                 let w = pat.len();
-                let cname = self.fresh("pat");
-                let _ = writeln!(
-                    out,
-                    "{indent}static const uint8_t {cname}[{w}] = {{ {} }};",
-                    bytes_hex_initializer(pat)
-                );
-                let _ = writeln!(out, "{indent}memcpy(_out + {cur}, {cname}, {w}u);");
+                self.emit_const_bytes_write(out, indent, pat, cur);
                 let _ = writeln!(out, "{indent}{cur} += {w}u;");
             }
             LensExpr::FixedBytes(n) => {
@@ -1488,6 +1928,11 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 );
                 let _ = writeln!(out, "{indent}{cur} += {pv};");
             }
+            LensExpr::WireOffset => {
+                if mark_offsets {
+                    let _ = writeln!(out, "{indent}({src}) = {cur};");
+                }
+            }
             LensExpr::Quotient { default_bytes, .. } => {
                 let w = default_bytes.len();
                 let cname = self.fresh("qdef");
@@ -1500,10 +1945,16 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}{cur} += {w}u;");
             }
             LensExpr::Ref(name) => {
-                let fn_nm = format!("{}_{}_write_impl", self.mod_snake, to_snake(name));
                 if self.named_is_unit[name] {
+                    let fn_nm = format!("{}_{}_write_impl", self.mod_snake, to_snake(name));
                     let _ = writeln!(out, "{indent}{fn_nm}(NULL, _out, &{cur});");
                 } else {
+                    let suffix = if mark_offsets {
+                        "write_marked_impl"
+                    } else {
+                        "write_impl"
+                    };
+                    let fn_nm = format!("{}_{}_{suffix}", self.mod_snake, to_snake(name));
                     let _ = writeln!(out, "{indent}{fn_nm}(&({src}), _out, &{cur});");
                 }
             }
@@ -1511,27 +1962,38 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 for f in fields {
                     let fm = self.ctx.expr_metrics(&f.lens).unwrap();
                     if fm.is_unit {
-                        self.emit_write_body(out, indent, &f.lens, "_unused", cur);
+                        self.emit_write_body(out, indent, &f.lens, "_unused", cur, mark_offsets);
                     } else {
                         let fs = format!("({src}).{}", f.name);
-                        self.emit_write_body(out, indent, &f.lens, &fs, cur);
+                        self.emit_write_body(out, indent, &f.lens, &fs, cur, mark_offsets);
                     }
                 }
             }
             LensExpr::Array { count, elem } => {
                 let em = self.ctx.expr_metrics(elem).unwrap();
-                let iv = self.fresh("ai");
-                let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {count}u; ++{iv}) {{");
-                let inner_ind = format!("{indent}    ");
-                let es = if em.is_unit {
-                    "_unused".to_string()
-                } else if matches!(**elem, LensExpr::FixedBytes(_)) {
-                    format!("({src})[{iv}].bytes")
+                if *count <= 8 && is_unrollable_elem(elem) {
+                    for idx in 0..*count {
+                        let es = if em.is_unit {
+                            "_unused".to_string()
+                        } else {
+                            format!("({src})[{idx}]")
+                        };
+                        self.emit_write_body(out, indent, elem, &es, cur, mark_offsets);
+                    }
                 } else {
-                    format!("({src})[{iv}]")
-                };
-                self.emit_write_body(out, &inner_ind, elem, &es, cur);
-                let _ = writeln!(out, "{indent}}}");
+                    let iv = self.fresh("ai");
+                    let _ = writeln!(out, "{indent}for (uint32_t {iv} = 0u; {iv} < {count}u; ++{iv}) {{");
+                    let inner_ind = format!("{indent}    ");
+                    let es = if em.is_unit {
+                        "_unused".to_string()
+                    } else if matches!(**elem, LensExpr::FixedBytes(_)) {
+                        format!("({src})[{iv}].bytes")
+                    } else {
+                        format!("({src})[{iv}]")
+                    };
+                    self.emit_write_body(out, &inner_ind, elem, &es, cur, mark_offsets);
+                    let _ = writeln!(out, "{indent}}}");
+                }
             }
             LensExpr::DepSlice { len_codec, .. } => {
                 let wf = write_fn_name(&self.mod_snake, len_codec.scalar);
@@ -1569,7 +2031,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 } else {
                     format!("({src}).items[{iv}]")
                 };
-                self.emit_write_body(out, &inner_ind, elem, &es, cur);
+                self.emit_write_body(out, &inner_ind, elem, &es, cur, mark_offsets);
                 let _ = writeln!(out, "{indent}}}");
             }
             LensExpr::LengthPrefixed { len_codec, sub } => {
@@ -1580,7 +2042,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 let _ = writeln!(out, "{indent}uint32_t {hdr_pos} = {cur};");
                 let _ = writeln!(out, "{indent}{cur} += {hw}u;");
                 let _ = writeln!(out, "{indent}uint32_t {body_pos} = {cur};");
-                self.emit_write_body(out, indent, sub, src, cur);
+                self.emit_write_body(out, indent, sub, src, cur, mark_offsets);
                 let _ = writeln!(
                     out,
                     "{indent}{wf}(_out + {hdr_pos}, ({})({cur} - {body_pos}));",
@@ -1598,7 +2060,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                     } else {
                         format!("({src}).as.{}", to_snake(&b.name))
                     };
-                    self.emit_write_body(out, &inner_ind, &b.lens, &bs, cur);
+                    self.emit_write_body(out, &inner_ind, &b.lens, &bs, cur, mark_offsets);
                     let _ = writeln!(out, "{indent}    break;\n{indent}}}");
                 }
                 let _ = writeln!(out, "{indent}default: break;\n{indent}}}");
@@ -1628,7 +2090,11 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
             | LensExpr::AsBitflags { .. } => {
                 let _ = writeln!(out, "{indent}if (({a}) != ({b})) return false;");
             }
-            LensExpr::ConstBytes(_) | LensExpr::PadBytes { .. } | LensExpr::AlignPad { .. } | LensExpr::Quotient { .. } => {}
+            LensExpr::ConstBytes(_)
+            | LensExpr::PadBytes { .. }
+            | LensExpr::AlignPad { .. }
+            | LensExpr::WireOffset
+            | LensExpr::Quotient { .. } => {}
             LensExpr::FixedBytes(n) => {
                 let _ = writeln!(out, "{indent}if (memcmp({a}, {b}, {n}u) != 0) return false;");
             }
@@ -1723,14 +2189,14 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
         let sn = to_snake(lens_name);
         let (c_ty, arr_opt, is_unit) = self.declare_type(&expr, lens_name, true);
         let eff_ty = if let Some(n) = arr_opt {
-            let wrap = format!("{}{}", self.mod_pascal, to_pascal(lens_name));
+            let wrap = self.scoped_type_name(lens_name);
             let _ = writeln!(
                 self.types_out,
                 "typedef struct {wrap} {{\n    {c_ty} value[{n}];\n}} {wrap};\n"
             );
             wrap
         } else if !is_unit && !self.named_or_struct_is_top(&expr) {
-            let wrap = format!("{}{}", self.mod_pascal, to_pascal(lens_name));
+            let wrap = self.scoped_type_name(lens_name);
             let _ = writeln!(
                 self.types_out,
                 "typedef struct {wrap} {{\n    {c_ty} value;\n}} {wrap};\n"
@@ -1745,22 +2211,47 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
 
         let st = self.status_ty.clone();
         let ok_st = self.st("OK");
+        let err_eof = self.st("ERR_EOF");
         let err_null = self.st("ERR_NULL");
         let err_tr = self.st("ERR_TRAILING");
         let err_ng = self.st("ERR_NEED_GROW");
         let p = self.mod_snake.clone();
+        let fixed_opt = self.fixed_wire_len(&expr);
 
-        let mut vbody = String::new();
-        self.emit_validate_body(&mut vbody, "    ", &expr, "_cur", "_end");
-        let _ = writeln!(
-            self.fns_out,
-            "static inline {st} {p}_{sn}_validate_impl(const uint8_t *_buf, uint32_t _end, uint32_t *_cur_io) {{
+        if let Some(fw) = fixed_opt {
+            let mut vbody = String::new();
+            self.emit_validate_body(&mut vbody, "    ", &expr, "_cur", "_end", true);
+            let chk = if fw > 0 {
+                format!("    if (_end - *_cur_io < {fw}u) return {err_eof};\n")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                self.fns_out,
+                "static inline {st} {p}_{sn}_validate_uchk_impl(const uint8_t *_buf, uint32_t _end, uint32_t *_cur_io) {{
+    (void)_buf; (void)_end;
+    uint32_t _cur = *_cur_io;
+{vbody}    *_cur_io = _cur;
+    return {ok_st};
+}}
+
+static inline {st} {p}_{sn}_validate_impl(const uint8_t *_buf, uint32_t _end, uint32_t *_cur_io) {{
+{chk}    return {p}_{sn}_validate_uchk_impl(_buf, _end, _cur_io);
+}}\n"
+            );
+        } else {
+            let mut vbody = String::new();
+            self.emit_validate_body(&mut vbody, "    ", &expr, "_cur", "_end", false);
+            let _ = writeln!(
+                self.fns_out,
+                "static inline {st} {p}_{sn}_validate_impl(const uint8_t *_buf, uint32_t _end, uint32_t *_cur_io) {{
     (void)_buf; (void)_end;
     uint32_t _cur = *_cur_io;
 {vbody}    *_cur_io = _cur;
     return {ok_st};
 }}\n"
-        );
+            );
+        }
 
         let mut c2body = String::new();
         self.emit_canon_pass2_body(&mut c2body, "    ", &expr, "_cur", "_end");
@@ -1773,7 +2264,6 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
 }}\n"
         );
 
-        let mut pbody = String::new();
         let p_dst = if is_unit {
             "_unused"
         } else if is_wrapped {
@@ -1781,19 +2271,46 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
         } else {
             "*_out"
         };
-        if is_unit {
-            let _ = writeln!(pbody, "    (void)_out;");
-        }
-        self.emit_parse_body(&mut pbody, "    ", &expr, lens_name, p_dst, "_cur", "_end");
-        let _ = writeln!(
-            self.fns_out,
-            "static inline {st} {p}_{sn}_parse_impl(const uint8_t *_buf, uint32_t _end, {eff_ty} *_out, uint32_t *_cur_io) {{
+        if let Some(fw) = fixed_opt {
+            let mut pbody = String::new();
+            if is_unit {
+                let _ = writeln!(pbody, "    (void)_out;");
+            }
+            self.emit_parse_body(&mut pbody, "    ", &expr, lens_name, p_dst, "_cur", "_end", true);
+            let chk = if fw > 0 {
+                format!("    if (_end - *_cur_io < {fw}u) return {err_eof};\n")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                self.fns_out,
+                "static inline {st} {p}_{sn}_parse_uchk_impl(const uint8_t *_buf, uint32_t _end, {eff_ty} *_out, uint32_t *_cur_io) {{
+    (void)_buf; (void)_end;
+    uint32_t _cur = *_cur_io;
+{pbody}    *_cur_io = _cur;
+    return {ok_st};
+}}
+
+static inline {st} {p}_{sn}_parse_impl(const uint8_t *_buf, uint32_t _end, {eff_ty} *_out, uint32_t *_cur_io) {{
+{chk}    return {p}_{sn}_parse_uchk_impl(_buf, _end, _out, _cur_io);
+}}\n"
+            );
+        } else {
+            let mut pbody = String::new();
+            if is_unit {
+                let _ = writeln!(pbody, "    (void)_out;");
+            }
+            self.emit_parse_body(&mut pbody, "    ", &expr, lens_name, p_dst, "_cur", "_end", false);
+            let _ = writeln!(
+                self.fns_out,
+                "static inline {st} {p}_{sn}_parse_impl(const uint8_t *_buf, uint32_t _end, {eff_ty} *_out, uint32_t *_cur_io) {{
     (void)_buf; (void)_end;
     uint32_t _cur = *_cur_io;
 {pbody}    *_cur_io = _cur;
     return {ok_st};
 }}\n"
-        );
+            );
+        }
 
         let mut mbody = String::new();
         let m_src = if is_unit {
@@ -1803,9 +2320,7 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
         } else {
             "*_val"
         };
-        if is_unit {
-            let _ = writeln!(mbody, "    (void)_val;");
-        }
+        let _ = writeln!(mbody, "    (void)_val;");
         self.emit_measure_body(&mut mbody, "    ", &expr, m_src, "_cur");
         let _ = writeln!(
             self.fns_out,
@@ -1817,16 +2332,26 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
         );
 
         let mut wbody = String::new();
-        if is_unit {
-            let _ = writeln!(wbody, "    (void)_val;");
-        }
-        self.emit_write_body(&mut wbody, "    ", &expr, m_src, "_cur");
+        let _ = writeln!(wbody, "    (void)_val;");
+        self.emit_write_body(&mut wbody, "    ", &expr, m_src, "_cur", false);
         let _ = writeln!(
             self.fns_out,
             "static inline void {p}_{sn}_write_impl(const {eff_ty} *_val, uint8_t *_out, uint32_t *_cur_io) {{
     (void)_out;
     uint32_t _cur = *_cur_io;
 {wbody}    *_cur_io = _cur;
+}}\n"
+        );
+
+        let mut wmbody = String::new();
+        let _ = writeln!(wmbody, "    (void)_val;");
+        self.emit_write_body(&mut wmbody, "    ", &expr, m_src, "_cur", true);
+        let _ = writeln!(
+            self.fns_out,
+            "static inline void {p}_{sn}_write_marked_impl({eff_ty} *_val, uint8_t *_out, uint32_t *_cur_io) {{
+    (void)_out;
+    uint32_t _cur = *_cur_io;
+{wmbody}    *_cur_io = _cur;
 }}\n"
         );
 
@@ -1885,6 +2410,21 @@ static inline {st} {p}_{sn}_emit(const {eff_ty} *val, uint8_t *out_buf, uint32_t
     return {ok_st};
 }}
 
+static inline {st} {p}_{sn}_emit_marked({eff_ty} *val, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_written, uint32_t *out_needed) {{
+    if (out_written != NULL) *out_written = 0u;
+    if (out_needed != NULL) *out_needed = 0u;
+    if (val == NULL) return {err_null};
+    uint32_t _needed = 0u;
+    {st} _mst = {p}_{sn}_measure(val, &_needed);
+    if (_mst != {ok_st}) return _mst;
+    if (out_needed != NULL) *out_needed = _needed;
+    if (out_cap < _needed || (_needed > 0u && out_buf == NULL)) return {err_ng};
+    uint32_t _cur = 0u;
+    {p}_{sn}_write_marked_impl(val, out_buf, &_cur);
+    if (out_written != NULL) *out_written = _cur;
+    return {ok_st};
+}}
+
 static inline {st} {p}_{sn}_canon_in_place(uint8_t *buf, uint32_t buf_len, uint32_t *out_consumed) {{
     if (out_consumed != NULL) *out_consumed = 0u;
     if (buf_len > 0u && buf == NULL) return {err_null};
@@ -1930,9 +2470,8 @@ static inline {st} {p}_{sn}_canon(const uint8_t *in_buf, uint32_t in_len, uint8_
         );
 
         let mut ebody = String::new();
-        if is_unit {
-            let _ = writeln!(ebody, "    (void)a; (void)b;");
-        } else {
+        let _ = writeln!(ebody, "    (void)a; (void)b;");
+        if !is_unit {
             let (ea, eb) = if is_wrapped {
                 ("a->value", "b->value")
             } else {
@@ -1955,6 +2494,9 @@ static inline bool {p}_{sn}_try_parse_exact(const uint8_t *buf, uint32_t buf_len
 }}
 static inline bool {p}_{sn}_try_emit(const {eff_ty} *val, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_written, uint32_t *out_needed) {{
     return {p}_{sn}_emit(val, out_buf, out_cap, out_written, out_needed) == {ok_st};
+}}
+static inline bool {p}_{sn}_try_emit_marked({eff_ty} *val, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_written, uint32_t *out_needed) {{
+    return {p}_{sn}_emit_marked(val, out_buf, out_cap, out_written, out_needed) == {ok_st};
 }}
 static inline bool {p}_{sn}_try_canon(const uint8_t *in_buf, uint32_t in_len, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_consumed, uint32_t *out_written, uint32_t *out_needed) {{
     return {p}_{sn}_canon(in_buf, in_len, out_buf, out_cap, out_consumed, out_written, out_needed) == {ok_st};

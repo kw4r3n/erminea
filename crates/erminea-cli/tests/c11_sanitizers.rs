@@ -3502,4 +3502,100 @@ int main() {
         "C++17 lens test failed:\n{}",
         String::from_utf8_lossy(&cxxrun.stderr)
     );
+
+    // 8. wire_offset + emit_marked + _eq invariance under ASan/UBSan + -Wpedantic
+    let mark_lens = tmp.path().join("marked.lens.ermn");
+    fs::write(
+        &mark_lens,
+        r#"(lens_module mark_demo
+  (lens SignedBox
+    (seq
+      (_magic (const_bytes "MK01"))
+      (crc_pos wire_offset)
+      (crc u32_le)
+      (body_pos wire_offset)
+      (payload (dep_slice u16_le (max_len 64)))
+      (end_pos wire_offset))))
+"#,
+    )
+    .unwrap();
+    let mark_hdr = tmp.path().join("generated/mark_demo.h");
+    let em_mark = Command::new(erminea_bin())
+        .args(["emit-lens-c"])
+        .arg(&mark_lens)
+        .arg(&mark_hdr)
+        .output()
+        .expect("emit marked lens header");
+    assert!(
+        em_mark.status.success(),
+        "emit-lens-c marked failed:\n{}",
+        String::from_utf8_lossy(&em_mark.stderr)
+    );
+    let mark_c = tmp.path().join("test_marked.c");
+    let mark_bin = tmp.path().join("test_marked_c11");
+    fs::write(
+        &mark_c,
+        r#"#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "mark_demo.h"
+
+int main(void) {
+    const uint8_t data[3] = { 1u, 2u, 3u };
+    MarkDemoSignedBox box;
+    memset(&box, 0, sizeof(box));
+    box.crc = 0x11223344u;
+    box.crc_pos = 99u;
+    box.body_pos = 88u;
+    box.end_pos = 77u;
+    box.payload.ptr = data;
+    box.payload.len = 3u;
+
+    uint32_t w = 0u, n = 0u;
+    assert(mark_demo_signed_box_emit_marked(&box, NULL, 0u, &w, &n) == MARK_DEMO_LENS_ERR_NEED_GROW);
+    assert(box.crc_pos == 99u && box.body_pos == 88u && box.end_pos == 77u && n == 13u);
+
+    uint8_t wire[32];
+    assert(mark_demo_signed_box_try_emit_marked(&box, wire, sizeof(wire), &w, &n));
+    assert(w == 13u && box.crc_pos == 4u && box.body_pos == 8u && box.end_pos == 13u);
+
+    MarkDemoSignedBox parsed;
+    assert(mark_demo_signed_box_parse_exact(wire, w, &parsed) == MARK_DEMO_LENS_OK);
+    assert(parsed.crc_pos == 4u && parsed.body_pos == 8u && parsed.end_pos == 13u);
+    assert(mark_demo_signed_box_eq(&box, &parsed));
+
+    parsed.crc_pos = 12345u;
+    assert(mark_demo_signed_box_eq(&box, &parsed));
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let mcc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wpedantic",
+            "-fsanitize=address,undefined",
+            "-I",
+        ])
+        .arg(tmp.path().join("generated"))
+        .arg(&mark_c)
+        .arg("-o")
+        .arg(&mark_bin)
+        .output()
+        .expect("compile C11 marked lens test");
+    assert!(
+        mcc.status.success(),
+        "C11 marked compile failed:\n{}",
+        String::from_utf8_lossy(&mcc.stderr)
+    );
+    let mrun = Command::new(&mark_bin).output().expect("run C11 marked test");
+    assert!(
+        mrun.status.success(),
+        "C11 marked test failed:\n{}",
+        String::from_utf8_lossy(&mrun.stderr)
+    );
 }

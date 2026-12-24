@@ -247,6 +247,7 @@ pub enum LensExpr {
         fill: u8,
         strict_fill: bool,
     },
+    WireOffset,
     Ref(String),
     Seq(Vec<SeqField>),
     DepSlice {
@@ -709,6 +710,9 @@ fn parse_lens_expr(node: &Sexp) -> Result<LensExpr, String> {
     if let Ok(atom) = node.as_atom() {
         if let Some(sk) = parse_scalar_atom(atom) {
             return Ok(LensExpr::Scalar(sk));
+        }
+        if atom == "wire_offset" {
+            return Ok(LensExpr::WireOffset);
         }
         if !is_ident(atom) {
             return Err(node.err(format!("unexpected lens atom `{atom}`")));

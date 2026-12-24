@@ -104,6 +104,7 @@ fn collect_refs(expr: &LensExpr, out: &mut Vec<String>) {
         | LensExpr::FixedBytes(_)
         | LensExpr::PadBytes { .. }
         | LensExpr::AlignPad { .. }
+        | LensExpr::WireOffset
         | LensExpr::DepSlice { .. } => {}
     }
 }
@@ -182,6 +183,14 @@ fn compute_metrics(ctx: &CheckedLensModule, expr: &LensExpr) -> Result<LensMetri
             is_unit: true,
             c_size: 0,
             c_align: 1,
+        },
+        LensExpr::WireOffset => LensMetrics {
+            min_wire_bytes: 0,
+            max_wire_bytes: 0,
+            has_align_pad: false,
+            is_unit: false,
+            c_size: 4,
+            c_align: 4,
         },
         LensExpr::Quotient { sub, .. } => {
             let sm = compute_metrics(ctx, sub)?;
@@ -400,7 +409,10 @@ fn validate_expr(ctx: &CheckedLensModule, lens_name: &str, expr: &LensExpr) -> R
             }
             Ok(())
         }
-        LensExpr::ConstBytes(_) | LensExpr::PadBytes { .. } | LensExpr::AlignPad { .. } => Ok(()),
+        LensExpr::ConstBytes(_)
+        | LensExpr::PadBytes { .. }
+        | LensExpr::AlignPad { .. }
+        | LensExpr::WireOffset => Ok(()),
         LensExpr::FixedBytes(n) => {
             if (*n as u64) > MAX_FRAME_BYTES {
                 return Err(format!(
@@ -739,6 +751,7 @@ pub fn accepts_wire_prefix(
             }
             Some(end)
         }
+        LensExpr::WireOffset => Some(cur),
         LensExpr::Quotient { sub, .. } => accepts_wire_prefix(ctx, sub, buf, cur),
         LensExpr::Ref(name) => accepts_wire_prefix(ctx, &ctx.find_lens(name).expr, buf, cur),
         LensExpr::Array { count, elem } => {

@@ -90,6 +90,7 @@ $$L : S / \!\sim_S \;\Longleftrightarrow\; V$$
 - **閉区間・集合制約**: `(u8_in <lo> <hi>)`, `(u16_le_in <lo> <hi>)`, `(u32_le_in <lo> <hi>)`, `(as_enum <Enum> <repr_ty>)`, `(as_bitflags <Flags> <repr_ty>)`
   - `get` と `put` の**双方**で `ValPred`（区間・有効ビットマスク）を検証し、C11 側から不正な `enum` 値を渡して `emit` しようとした場合もフェイルクローズ（`false`）で拒否する。
 - **固定定数（単位型への射影）**: `(const_bytes "...")`, `(const_u8 0x01)` 等。アンダースコア始まりのフィールド名（`_magic`, `_tag`）は C11 構造体メンバを生成せず、`get` では一致照合、`put` では定数自動出力を行う。
+- **ワイヤオフセットマーカ（`wire_offset`）**: 0 バイトの観測フィールド（C11 上は `uint32_t`）であり、パース時および `*_emit_marked` / `*_try_emit_marked` 実行時に先頭からのバイト位置を記録する。チェックサム／署名等の外部 `.spec.ermn` 手続きと連携する際に C11 側へハードコードオフセット（`16u`, `20u` 等）を書かずに済む。`*_eq` 比較では無視され、`ERR_NEED_GROW` 等の失敗時には構造体を書き換えない。
 
 ### 3.2 長さ保存バイナリ商コンビネータ（`pad_bytes` / `quotient` / `align_pad`）
 - **`(pad_bytes <N> (fill <u8_lit>) [(strict_fill <bool>)])`**:
@@ -122,9 +123,10 @@ $$L : S / \!\sim_S \;\Longleftrightarrow\; V$$
 `<stdbool.h>`, `<stddef.h>`, `<stdint.h>`, `<string.h>` のみに依存するフリースタンディング互換ヘッダを生成する（`<math.h>` 不要、`extern "C"` ガード付き）。`ERR_NEED_GROW` と `ERR_INVALID_VAL` を明確に区別する `<Prefix>LensStatus` を返す。
 
 - `*_parse_prefix` / `*_parse_exact`: 冒頭で `memset(out_val, 0, sizeof(*out_val))` を実行して末尾配列・パディングの未初期化ゴミ漏洩を防ぐ。
-- `*_measure` / `*_emit`: 純粋な計測・値域検証パスを先行させる 2 フェーズ構成。`emit(&val, NULL, 0, &written, &needed)` が `ERR_NEED_GROW` と正確な `needed` を返し、容量不足・検証失敗時に `out_buf` を一切汚さない。`out_buf` から `restrict` を外し、`dep_slice` 書き込みには `memmove` を用いてゼロコピー再出力のエイリアシング UB を防ぐ。
+- `*_measure` / `*_emit` / `*_emit_marked`: 純粋な計測・値域検証パスを先行させる 2 フェーズ構成。`emit(&val, NULL, 0, &written, &needed)` が `ERR_NEED_GROW` と正確な `needed` を返し、容量不足・検証失敗時に `out_buf` を一切汚さない。`out_buf` から `restrict` を外し、`dep_slice` 書き込みには `memmove` を用いてゼロコピー再出力のエイリアシング UB を防ぐ。`emit_marked` は `wire_offset` フィールドへ正確な書き込みバイト位置を書き戻す。
+- **型名重複除去と高速化パス**: PascalCase 語境界の重なり除去（例：`ClapState`、`WalFrameRecord`、`VrIpcPacket`、`WavRiffFile`）と衝突回避サフィックス（`_2`, `_3`, ...）を適用し、enum `#define` 定数名はモジュール接頭辞付きのまま維持する。固定長サブレンズの境界チェック巻き上げ（`_parse_uchk_impl` / `_validate_uchk_impl`、`seq` 先頭固定長プレフィックス統合、`array` / `dep_array` 事前境界チェック、スカラ配列 `<= 8` の展開）、定数タグ `alt` の直接 `switch` 分岐（バックトラック補助関数を抑制）、および `1 | 2 | 4 | 8` バイト `ConstBytes` の整数ワード比較／書き込みを生成する。
 - `*_canon_in_place` / `*_canon_exact_in_place` / `*_canon`: 値構造体をスタックに確保しない $O(1)$ スタック・2 パス方式（Pass 1 検証 -> Pass 2 インプレース正準化）。`in_buf == out_buf` でも安全に動作する。
-- `*_eq` / `*_try_parse` / `*_try_parse_exact` / `*_try_emit` / `*_try_canon`: 意味等価比較および `bool` 便利ラッパ。
+- `*_eq` / `*_try_parse` / `*_try_parse_exact` / `*_try_emit` / `*_try_emit_marked` / `*_try_canon`: 意味等価比較および `bool` 便利ラッパ。
 
 ## 5. 段階的実装・検証プラン
 

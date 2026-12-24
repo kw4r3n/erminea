@@ -80,7 +80,7 @@ static uint32_t read_all_stream(MockStream *s, uint8_t *buf, uint32_t cap) {
     return off;
 }
 
-static bool clap_emit_alloc(const ClapStateClapState *st, uint8_t **out_buf, uint32_t *out_len) {
+static bool clap_emit_alloc(const ClapState *st, uint8_t **out_buf, uint32_t *out_len) {
     uint32_t written = 0u, needed = 0u;
     ClapStateLensStatus rc = clap_state_clap_state_emit(st, NULL, 0u, &written, &needed);
     if (rc != CLAP_STATE_LENS_ERR_NEED_GROW && rc != CLAP_STATE_LENS_OK) return false;
@@ -98,9 +98,9 @@ static bool clap_emit_alloc(const ClapStateClapState *st, uint8_t **out_buf, uin
 
 static void verify_a1_clap_state(void) {
     const uint8_t preset[] = "Lattice13";
-    ClapStateClapState v2;
+    ClapState v2;
     memset(&v2, 0, sizeof(v2));
-    v2.body.tag = CLAP_STATE_CLAP_STATE_BODY_V2;
+    v2.body.tag = CLAP_STATE_BODY_V2;
     v2.body.as.v2.core.polyphony = 16u;
     v2.body.as.v2.core.flags = CLAP_STATE_SYNTH_FLAGS_FLG_LEGATO | CLAP_STATE_SYNTH_FLAGS_FLG_JI_LOCK;
     v2.body.as.v2.core.prime_limit = CLAP_STATE_PRIME_LIMIT_LIMIT_13;
@@ -137,7 +137,7 @@ static void verify_a1_clap_state(void) {
     uint32_t rx_len = read_all_stream(&ms, rx, sizeof(rx));
     CHECK(rx_len == (uint32_t)ms.len);
 
-    ClapStateClapState parsed;
+    ClapState parsed;
     CHECK(clap_state_clap_state_parse_exact(rx, rx_len, &parsed) == CLAP_STATE_LENS_OK);
     CHECK(clap_state_clap_state_eq(&v2, &parsed));
 
@@ -152,9 +152,9 @@ static void verify_a1_clap_state(void) {
     CHECK(rx[14] == 0x00u && rx[15] == 0x00u && rx[42] == 0x00u && rx[69] == 0x00u);
 
     /* V1 round-trip */
-    ClapStateClapState v1;
+    ClapState v1;
     memset(&v1, 0, sizeof(v1));
-    v1.body.tag = CLAP_STATE_CLAP_STATE_BODY_V1;
+    v1.body.tag = CLAP_STATE_BODY_V1;
     v1.body.as.v1.core = v2.body.as.v2.core;
     uint8_t *v1_blob = NULL;
     uint32_t v1_len = 0u;
@@ -164,7 +164,7 @@ static void verify_a1_clap_state(void) {
     free(v1_blob);
 
     /* Fail-closed value validation: den==0, NaN cutoff, invalid sparse enum */
-    ClapStateClapState bad = v2;
+    ClapState bad = v2;
     bad.body.as.v2.core.ratios[0].den = 0u;
     uint32_t w = 0u, n = 0u;
     CHECK(clap_state_clap_state_emit(&bad, rx, sizeof(rx), &w, &n) == CLAP_STATE_LENS_ERR_INVALID_VAL);
@@ -184,20 +184,20 @@ static void verify_a1_clap_state(void) {
 /* =========================================================================
  * A2: Embedded KV WAL record envelope + .spec.ermn FNV-1a checksum
  * ========================================================================= */
-static uint32_t wal_emit_signed(const WalFrameWalRecord *rec, uint8_t *out, uint32_t cap) {
-    WalFrameWalRecord tmp = *rec;
-    tmp.crc32 = 0u;
+static uint32_t wal_emit_signed(WalFrameRecord *rec, uint8_t *out, uint32_t cap) {
+    rec->crc32 = 0u;
     uint32_t written = 0u, needed = 0u;
-    CHECK(wal_frame_wal_record_emit(&tmp, out, cap, &written, &needed) == WAL_FRAME_LENS_OK);
-    CHECK(written >= 24u && (written & 7u) == 0u);
-    uint32_t crc = wal_crc_proc_fnv1a32_span(out, written, 20u, written - 20u);
-    wal_frame_lens_write_u32_le(out + 16u, crc);
+    CHECK(wal_frame_wal_record_emit_marked(rec, out, cap, &written, &needed) == WAL_FRAME_LENS_OK);
+    CHECK(rec->end_pos == written && rec->body_pos > rec->crc_pos && rec->body_pos <= written);
+    CHECK((written & 7u) == 0u);
+    uint32_t crc = wal_crc_proc_fnv1a32_span(out, written, rec->body_pos, rec->end_pos - rec->body_pos);
+    wal_frame_lens_write_u32_le(out + rec->crc_pos, crc);
     return written;
 }
 
-static bool wal_verify_crc(const uint8_t *rec_buf, uint32_t rec_len, const WalFrameWalRecord *parsed) {
-    if (rec_len < 24u) return false;
-    uint32_t calc = wal_crc_proc_fnv1a32_span(rec_buf, rec_len, 20u, rec_len - 20u);
+static bool wal_verify_crc(const uint8_t *rec_buf, uint32_t rec_len, const WalFrameRecord *parsed) {
+    if (parsed->end_pos > rec_len || parsed->body_pos > parsed->end_pos) return false;
+    uint32_t calc = wal_crc_proc_fnv1a32_span(rec_buf, rec_len, parsed->body_pos, parsed->end_pos - parsed->body_pos);
     return calc == parsed->crc32;
 }
 
@@ -206,11 +206,11 @@ static void verify_a2_wal_frame(void) {
     uint32_t off = 0u;
     const uint8_t delta_bytes[5] = { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u };
 
-    WalFrameWalRecord r0, r1, r2;
+    WalFrameRecord r0, r1, r2;
     memset(&r0, 0, sizeof(r0));
     r0.lsn = 100ull;
     r0.tx_id = 7u;
-    r0.payload.tag = WAL_FRAME_WAL_PAYLOAD_PAGE_DELTA;
+    r0.payload.tag = WAL_FRAME_PAYLOAD_PAGE_DELTA;
     r0.payload.as.page_delta.page_id = 42u;
     r0.payload.as.page_delta.page_off = 128u;
     r0.payload.as.page_delta.delta.ptr = delta_bytes;
@@ -220,20 +220,20 @@ static void verify_a2_wal_frame(void) {
     memset(&r1, 0, sizeof(r1));
     r1.lsn = 101ull;
     r1.tx_id = 7u;
-    r1.payload.tag = WAL_FRAME_WAL_PAYLOAD_COMMIT;
+    r1.payload.tag = WAL_FRAME_PAYLOAD_COMMIT;
     r1.payload.as.commit.commit_ts_ns = 1234567890123ull;
     off += wal_emit_signed(&r1, log + off, sizeof(log) - off);
 
     memset(&r2, 0, sizeof(r2));
     r2.lsn = 102ull;
     r2.tx_id = 0u;
-    r2.payload.tag = WAL_FRAME_WAL_PAYLOAD_CHECKPOINT;
+    r2.payload.tag = WAL_FRAME_PAYLOAD_CHECKPOINT;
     r2.payload.as.checkpoint.safe_lsn = 101ull;
     r2.payload.as.checkpoint.active_pages = 19u;
     off += wal_emit_signed(&r2, log + off, sizeof(log) - off);
 
     /* Full 3-record replay */
-    WalFrameWalRecord got[3];
+    WalFrameRecord got[3];
     uint32_t pos = 0u, count = 0u;
     while (pos < off) {
         uint32_t cons = 0u;
@@ -254,7 +254,7 @@ static void verify_a2_wal_frame(void) {
     WalFrameLensStatus tail_st = WAL_FRAME_LENS_OK;
     while (pos < torn_len) {
         uint32_t cons = 0u;
-        WalFrameWalRecord tmp;
+        WalFrameRecord tmp;
         tail_st = wal_frame_wal_record_parse_prefix(log + pos, torn_len - pos, &tmp, &cons);
         if (tail_st != WAL_FRAME_LENS_OK) break;
         CHECK(wal_verify_crc(log + pos, cons, &tmp));
@@ -268,13 +268,13 @@ static void verify_a2_wal_frame(void) {
     memcpy(flipped, log, off);
     flipped[24u + 11u] ^= 0x01u;
     uint32_t cons = 0u;
-    WalFrameWalRecord chk;
+    WalFrameRecord chk;
     CHECK(wal_frame_wal_record_parse_prefix(flipped, off, &chk, &cons) == WAL_FRAME_LENS_OK);
     CHECK(!wal_verify_crc(flipped, cons, &chk));
 
     /* Corrupt payload tag triggers ERR_WIRE */
     memcpy(flipped, log, off);
-    flipped[24u] = 0x7Fu;
+    flipped[r0.body_pos + 4u] = 0x7Fu;
     CHECK(wal_frame_wal_record_parse_prefix(flipped, off, &chk, &cons) == WAL_FRAME_LENS_ERR_WIRE);
 
     printf("[A2 WAL + SPEC CRC]  OK | 3 aligned records=%uB | torn=ERR_EOF(2 recovered) | bitflip=CRC fail | tag=ERR_WIRE\n", off);
@@ -311,7 +311,7 @@ static void verify_a4_wav_riff(void) {
     uint8_t ref_hdr[58];
     microdaw_ref_wav_header(ref_hdr, frames);
 
-    WavRiffWavFile wf;
+    WavRiffFile wf;
     memset(&wf, 0, sizeof(wf));
     wf.body.fmt.channels = 2u;
     wf.body.fmt.sample_rate = 48000u;
@@ -327,7 +327,7 @@ static void verify_a4_wav_riff(void) {
     CHECK(w == 58u + pcm_len);
     CHECK(memcmp(out, ref_hdr, 58u) == 0);
 
-    WavRiffWavFile parsed;
+    WavRiffFile parsed;
     CHECK(wav_riff_wav_file_parse_exact(out, w, &parsed) == WAV_RIFF_LENS_OK);
     CHECK(wav_riff_wav_file_eq(&wf, &parsed));
     /* Cross-chunk invariant enforced in host layer */
@@ -383,12 +383,12 @@ static inline void hand_wf32(uint8_t *b, float f) {
     uint32_t u = 0u; memcpy(&u, &f, 4u); hand_w32(b, u);
 }
 
-static inline VrIpcLensStatus hand_vr_emit_impl(const VrIpcVrPacket *val, uint8_t *out, uint32_t cap, uint32_t *written, uint32_t *needed) {
+static inline VrIpcLensStatus hand_vr_emit_impl(const VrIpcPacket *val, uint8_t *out, uint32_t cap, uint32_t *written, uint32_t *needed) {
     if (written) *written = 0u;
     if (needed) *needed = 0u;
     if (!val) return VR_IPC_LENS_ERR_NULL;
     uint32_t need = 0u;
-    if (val->msg.tag == VR_IPC_VR_PACKET_MSG_POSE_BATCH) {
+    if (val->msg.tag == VR_IPC_PACKET_MSG_POSE_BATCH) {
         uint32_t cnt = val->msg.as.pose_batch.trackers.count;
         if (cnt > 16u) return VR_IPC_LENS_ERR_INVALID_VAL;
         need = 17u + cnt * 32u;
@@ -422,7 +422,7 @@ static inline VrIpcLensStatus hand_vr_emit_impl(const VrIpcVrPacket *val, uint8_
     return VR_IPC_LENS_ERR_INVALID_VAL;
 }
 
-static inline VrIpcLensStatus hand_vr_parse_exact_impl(const uint8_t *buf, uint32_t len, VrIpcVrPacket *out) {
+static inline VrIpcLensStatus hand_vr_parse_exact_impl(const uint8_t *buf, uint32_t len, VrIpcPacket *out) {
     if (!out || (len > 0u && !buf)) return VR_IPC_LENS_ERR_NULL;
     memset(out, 0, sizeof(*out));
     if (len < 7u) return VR_IPC_LENS_ERR_EOF;
@@ -436,7 +436,7 @@ static inline VrIpcLensStatus hand_vr_parse_exact_impl(const uint8_t *buf, uint3
         uint32_t need = 17u + cnt * 32u;
         if (len < need) return VR_IPC_LENS_ERR_EOF;
         if (len != need) return VR_IPC_LENS_ERR_TRAILING;
-        out->msg.tag = VR_IPC_VR_PACKET_MSG_POSE_BATCH;
+        out->msg.tag = VR_IPC_PACKET_MSG_POSE_BATCH;
         out->msg.as.pose_batch.timestamp_us = hand_r64(buf + 8);
         out->msg.as.pose_batch.trackers.count = cnt;
         uint32_t cur = 17u;
@@ -466,19 +466,19 @@ static inline VrIpcLensStatus hand_vr_parse_exact_impl(const uint8_t *buf, uint3
 }
 
 __attribute__((noinline))
-static VrIpcLensStatus bench_lens_emit(const VrIpcVrPacket *v, uint8_t *o, uint32_t c, uint32_t *w, uint32_t *n) {
+static VrIpcLensStatus bench_lens_emit(const VrIpcPacket *v, uint8_t *o, uint32_t c, uint32_t *w, uint32_t *n) {
     return vr_ipc_vr_packet_emit(v, o, c, w, n);
 }
 __attribute__((noinline))
-static VrIpcLensStatus bench_hand_emit(const VrIpcVrPacket *v, uint8_t *o, uint32_t c, uint32_t *w, uint32_t *n) {
+static VrIpcLensStatus bench_hand_emit(const VrIpcPacket *v, uint8_t *o, uint32_t c, uint32_t *w, uint32_t *n) {
     return hand_vr_emit_impl(v, o, c, w, n);
 }
 __attribute__((noinline))
-static VrIpcLensStatus bench_lens_parse(const uint8_t *b, uint32_t l, VrIpcVrPacket *o) {
+static VrIpcLensStatus bench_lens_parse(const uint8_t *b, uint32_t l, VrIpcPacket *o) {
     return vr_ipc_vr_packet_parse_exact(b, l, o);
 }
 __attribute__((noinline))
-static VrIpcLensStatus bench_hand_parse(const uint8_t *b, uint32_t l, VrIpcVrPacket *o) {
+static VrIpcLensStatus bench_hand_parse(const uint8_t *b, uint32_t l, VrIpcPacket *o) {
     return hand_vr_parse_exact_impl(b, l, o);
 }
 
@@ -490,10 +490,10 @@ static int cmp_u64(const void *a, const void *b) {
 #endif
 
 static void bench_a3_vr_ipc(void) {
-    VrIpcVrPacket pkt;
+    VrIpcPacket pkt;
     memset(&pkt, 0, sizeof(pkt));
     pkt.epoch = 42u;
-    pkt.msg.tag = VR_IPC_VR_PACKET_MSG_POSE_BATCH;
+    pkt.msg.tag = VR_IPC_PACKET_MSG_POSE_BATCH;
     pkt.msg.as.pose_batch.timestamp_us = 9876543210ull;
     pkt.msg.as.pose_batch.trackers.count = 8u;
     for (uint32_t i = 0u; i < 8u; ++i) {
@@ -511,7 +511,7 @@ static void bench_a3_vr_ipc(void) {
     CHECK(bench_hand_emit(&pkt, wire_h, sizeof(wire_h), &wh, &nh) == VR_IPC_LENS_OK);
     CHECK(wl == 273u && wh == 273u && memcmp(wire_l, wire_h, 273u) == 0);
 
-    VrIpcVrPacket pl, ph;
+    VrIpcPacket pl, ph;
     CHECK(bench_lens_parse(wire_l, wl, &pl) == VR_IPC_LENS_OK);
     CHECK(bench_hand_parse(wire_h, wh, &ph) == VR_IPC_LENS_OK);
     CHECK(vr_ipc_vr_packet_eq(&pkt, &pl) && vr_ipc_vr_packet_eq(&pkt, &ph));
