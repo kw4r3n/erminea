@@ -355,7 +355,65 @@ static void verify_glue_regressions(void) {
     CHECK(erminea_kv_mount(&kv_interleave, &rep_bad, &tr_bad) == ERMINEA_KV_OK);
     CHECK(rep_bad == 0u && kv_interleave.wal_len == 0u && tr_bad > 0u && kv_interleave.next_tx_id == 1u);
 
-    printf("[KV REGRESS]    OK | zero-fill compact | empty-tx | 3-tx idempotent replay | bad-pid CORRUPT | stray-commit truncated\n");
+    /* 6. NO-STEAL power-loss mid uncommitted tx: zero volatile RAM (stage/ctrl/env), keep disk+wal */
+    static ErmineaKv kv_crash;
+    CHECK(erminea_kv_format(&kv_crash, 2u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_mount(&kv_crash, NULL, NULL) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_begin_write(&kv_crash) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_crash, (const uint8_t *)"kA", 2u, (const uint8_t *)"v1", 2u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_commit_write(&kv_crash) == ERMINEA_KV_OK);
+    /* Snapshot committed disk before a second committed tx to simulate torn flush below. */
+    static uint8_t snap_disk_p0[KV_PAGE_PAGE_BYTES];
+    memcpy(snap_disk_p0, erminea_kv_disk_page_ptr(&kv_crash, 0u), KV_PAGE_PAGE_BYTES);
+    CHECK(erminea_kv_begin_write(&kv_crash) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_crash, (const uint8_t *)"kA", 2u, (const uint8_t *)"DIRTY", 5u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_crash, (const uint8_t *)"kB", 2u, (const uint8_t *)"UNCOMMITTED", 11u) == ERMINEA_KV_OK);
+    /* Simulate power loss before COMMIT */
+    memset(kv_crash.stage, 0xCC, sizeof(kv_crash.stage));
+    memset(&kv_crash.ctrl, 0, sizeof(kv_crash.ctrl));
+    memset(&kv_crash.env, 0, sizeof(kv_crash.env));
+    kv_tx_init(&kv_crash.ctrl, &kv_crash.env);
+    uint32_t rep_c1 = 0u, tr_c1 = 0u;
+    CHECK(erminea_kv_mount(&kv_crash, &rep_c1, &tr_c1) == ERMINEA_KV_OK);
+    CHECK(tr_c1 > 0u);
+    CHECK(erminea_kv_begin_read(&kv_crash) == ERMINEA_KV_OK);
+    KvWireSlice sv_c;
+    CHECK(erminea_kv_get(&kv_crash, (const uint8_t *)"kA", 2u, &sv_c) == ERMINEA_KV_OK);
+    CHECK(sv_c.len == 2u && memcmp(sv_c.ptr, "v1", 2u) == 0);
+    CHECK(erminea_kv_get(&kv_crash, (const uint8_t *)"kB", 2u, &sv_c) == ERMINEA_KV_NOT_FOUND);
+    CHECK(erminea_kv_end_read(&kv_crash) == ERMINEA_KV_OK);
+
+    /* 7. Torn post-commit flush: revert disk page 0 to pre-commit snapshot while WAL holds COMMIT */
+    CHECK(erminea_kv_begin_write(&kv_crash) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_crash, (const uint8_t *)"kA", 2u, (const uint8_t *)"v2", 2u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_put(&kv_crash, (const uint8_t *)"kC", 2u, (const uint8_t *)"v3", 2u) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_commit_write(&kv_crash) == ERMINEA_KV_OK);
+    memcpy(erminea_kv_disk_page_ptr(&kv_crash, 0u), snap_disk_p0, KV_PAGE_PAGE_BYTES);
+    memset(kv_crash.stage, 0xDD, sizeof(kv_crash.stage));
+    memset(&kv_crash.ctrl, 0, sizeof(kv_crash.ctrl));
+    memset(&kv_crash.env, 0, sizeof(kv_crash.env));
+    kv_tx_init(&kv_crash.ctrl, &kv_crash.env);
+    CHECK(erminea_kv_mount(&kv_crash, &rep_c1, &tr_c1) == ERMINEA_KV_OK);
+    CHECK(tr_c1 == 0u);
+    CHECK(erminea_kv_begin_read(&kv_crash) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_get(&kv_crash, (const uint8_t *)"kA", 2u, &sv_c) == ERMINEA_KV_OK);
+    CHECK(sv_c.len == 2u && memcmp(sv_c.ptr, "v2", 2u) == 0);
+    CHECK(erminea_kv_get(&kv_crash, (const uint8_t *)"kC", 2u, &sv_c) == ERMINEA_KV_OK);
+    CHECK(sv_c.len == 2u && memcmp(sv_c.ptr, "v3", 2u) == 0);
+    CHECK(erminea_kv_end_read(&kv_crash) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_checkpoint(&kv_crash) == ERMINEA_KV_OK);
+    /* Re-mount after checkpoint confirms replayed torn page was flushed before WAL truncation */
+    CHECK(erminea_kv_close(&kv_crash) == ERMINEA_KV_OK);
+    memset(kv_crash.stage, 0xEE, sizeof(kv_crash.stage));
+    CHECK(erminea_kv_mount(&kv_crash, &rep_c1, &tr_c1) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_begin_read(&kv_crash) == ERMINEA_KV_OK);
+    CHECK(erminea_kv_get(&kv_crash, (const uint8_t *)"kA", 2u, &sv_c) == ERMINEA_KV_OK);
+    CHECK(sv_c.len == 2u && memcmp(sv_c.ptr, "v2", 2u) == 0);
+    CHECK(erminea_kv_get(&kv_crash, (const uint8_t *)"kC", 2u, &sv_c) == ERMINEA_KV_OK);
+    CHECK(sv_c.len == 2u && memcmp(sv_c.ptr, "v3", 2u) == 0);
+    CHECK(erminea_kv_end_read(&kv_crash) == ERMINEA_KV_OK);
+
+    printf("[KV REGRESS]    OK | zero-fill compact | empty-tx | 3-tx idempotent replay | bad-pid CORRUPT | stray-commit truncated | NO-STEAL+torn-flush\n");
 }
 
 static void bench_kv(void) {

@@ -1869,12 +1869,6 @@ static inline bool {p}_lens_slice_eq({slice_ty} a, {slice_ty} b) {{
                 self.emit_canon_pass2_body(out, &inner_ind, elem, cur, end);
                 let _ = writeln!(out, "{indent}}}");
             }
-            LensExpr::RepeatUntilEnd { elem, .. } => {
-                let _ = writeln!(out, "{indent}while ({cur} < {end}) {{");
-                let inner_ind = format!("{indent}    ");
-                self.emit_canon_pass2_body(out, &inner_ind, elem, cur, end);
-                let _ = writeln!(out, "{indent}}}");
-            }
             LensExpr::DepSlice { len_codec, .. } => {
                 let hw = len_codec.header_bytes();
                 let rf = read_fn_name(&self.mod_snake, len_codec.scalar);

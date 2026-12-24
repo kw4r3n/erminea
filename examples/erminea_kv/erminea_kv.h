@@ -106,12 +106,16 @@ typedef struct ErmineaKv {
     uint8_t wal[ERMINEA_KV_WAL_CAP];
 } ErmineaKv;
 
-static inline uint8_t *erminea_kv_page_ptr(ErmineaKv *kv, uint32_t page_id) {
+static inline uint8_t *erminea_kv_disk_page_ptr(ErmineaKv *kv, uint32_t page_id) {
     return kv->disk + ERMINEA_KV_SB_BYTES + page_id * KV_PAGE_PAGE_BYTES;
 }
 
+static inline uint8_t *erminea_kv_page_ptr(ErmineaKv *kv, uint32_t page_id) {
+    return kv->stage + page_id * KV_PAGE_PAGE_BYTES;
+}
+
 static inline const uint8_t *erminea_kv_page_cptr(const ErmineaKv *kv, uint32_t page_id) {
-    return kv->disk + ERMINEA_KV_SB_BYTES + page_id * KV_PAGE_PAGE_BYTES;
+    return kv->stage + page_id * KV_PAGE_PAGE_BYTES;
 }
 
 static inline uint32_t erminea_kv_route_page(const ErmineaKv *kv, const uint8_t *key, uint32_t key_len) {
@@ -164,8 +168,9 @@ static inline ErmineaKvStatus erminea_kv_format(ErmineaKv *kv, uint32_t page_cou
     kv->next_tx_id = 1u;
     kv_tx_init(&kv->ctrl, &kv->env);
     for (uint32_t p = 0u; p < page_count; ++p) {
-        kv_page_proc_page_init(erminea_kv_page_ptr(kv, p), KV_PAGE_PAGE_BYTES, 0u);
+        kv_page_proc_page_init(erminea_kv_disk_page_ptr(kv, p), KV_PAGE_PAGE_BYTES, 0u);
     }
+    memcpy(kv->stage, kv->disk + ERMINEA_KV_SB_BYTES, (size_t)page_count * KV_PAGE_PAGE_BYTES);
     return erminea_kv_write_superblock(kv, 0ull);
 }
 
@@ -226,6 +231,7 @@ static inline ErmineaKvStatus erminea_kv_mount(ErmineaKv *kv, uint32_t *out_repl
     kv->checkpoint_lsn = sb.checkpoint_lsn;
     kv->next_lsn = sb.checkpoint_lsn + 1ull;
     kv->next_tx_id = 1u;
+    memcpy(kv->stage, kv->disk + ERMINEA_KV_SB_BYTES, (size_t)kv->page_count * KV_PAGE_PAGE_BYTES);
 
     for (uint32_t p = 0u; p < kv->page_count; ++p) {
         if (!kv_page_proc_page_validate(erminea_kv_page_cptr(kv, p), KV_PAGE_PAGE_BYTES)) {
@@ -373,6 +379,10 @@ static inline ErmineaKvStatus erminea_kv_mount(ErmineaKv *kv, uint32_t *out_repl
     if (out_truncated_bytes != NULL) *out_truncated_bytes = kv->wal_len - committed_end;
     kv->wal_len = committed_end;
     if (out_replayed_ops != NULL) *out_replayed_ops = replayed;
+    /* Persist recovered stage so subsequent begin_write+abort cannot revert committed state. */
+    if (replayed > 0u) {
+        memcpy(kv->disk + ERMINEA_KV_SB_BYTES, kv->stage, (size_t)kv->page_count * KV_PAGE_PAGE_BYTES);
+    }
 
     cst = kv_tx_finish_recovery(&kv->ctrl, &kv->env);
     if (cst != KV_TX_OK) return erminea_kv_map_ctrl_err(cst);
@@ -425,7 +435,6 @@ static inline ErmineaKvStatus erminea_kv_begin_write(ErmineaKv *kv) {
     kv->active_tx_ops = 0u;
     kv->tx_saved_wal_len = kv->wal_len;
     kv->tx_saved_next_lsn = kv->next_lsn;
-    memcpy(kv->stage, kv->disk + ERMINEA_KV_SB_BYTES, (size_t)kv->page_count * KV_PAGE_PAGE_BYTES);
     return ERMINEA_KV_OK;
 }
 
@@ -532,13 +541,15 @@ static inline ErmineaKvStatus erminea_kv_commit_write(ErmineaKv *kv) {
     if (wst != ERMINEA_KV_OK) return wst;
     kv->next_lsn++;
     kv->active_tx_ops = 0u;
+    /* NO-STEAL redo-only: COMMIT is durable in WAL before flushing volatile stage -> disk. */
+    memcpy(kv->disk + ERMINEA_KV_SB_BYTES, kv->stage, (size_t)kv->page_count * KV_PAGE_PAGE_BYTES);
     kv_tx_status_t cst = kv_tx_commit_write(&kv->ctrl, &kv->env);
     return cst == KV_TX_OK ? ERMINEA_KV_OK : erminea_kv_map_ctrl_err(cst);
 }
 
 static inline ErmineaKvStatus erminea_kv_abort_write(ErmineaKv *kv) {
     if (!kv_tx_policy(&kv->ctrl, &kv->env)->writable) return ERMINEA_KV_BAD_STATE;
-    memcpy(kv->disk + ERMINEA_KV_SB_BYTES, kv->stage, (size_t)kv->page_count * KV_PAGE_PAGE_BYTES);
+    memcpy(kv->stage, kv->disk + ERMINEA_KV_SB_BYTES, (size_t)kv->page_count * KV_PAGE_PAGE_BYTES);
     kv->wal_len = kv->tx_saved_wal_len;
     kv->next_lsn = kv->tx_saved_next_lsn;
     kv->active_tx_ops = 0u;
@@ -549,6 +560,8 @@ static inline ErmineaKvStatus erminea_kv_abort_write(ErmineaKv *kv) {
 static inline ErmineaKvStatus erminea_kv_checkpoint(ErmineaKv *kv) {
     kv_tx_status_t cst = kv_tx_begin_checkpoint(&kv->ctrl, &kv->env);
     if (cst != KV_TX_OK) return erminea_kv_map_ctrl_err(cst);
+    /* Flush recovered/committed volatile stage before advancing checkpoint_lsn and truncating WAL. */
+    memcpy(kv->disk + ERMINEA_KV_SB_BYTES, kv->stage, (size_t)kv->page_count * KV_PAGE_PAGE_BYTES);
     uint64_t safe = kv->next_lsn - 1ull;
     ErmineaKvStatus sst = erminea_kv_write_superblock(kv, safe);
     if (sst != ERMINEA_KV_OK) {

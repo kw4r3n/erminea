@@ -43,6 +43,7 @@ pub enum ManifestTarget {
     HostWasm(HostWasmTarget),
     CtrlC(CtrlCTarget),
     LensC(LensCTarget),
+    Model(ModelTarget),
     UmbrellaC(UmbrellaCTarget),
     Bundle(BundleTarget),
 }
@@ -99,6 +100,11 @@ pub struct CtrlCTarget {
 pub struct LensCTarget {
     pub lens: String,
     pub out: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelTarget {
+    pub model: String,
 }
 
 #[derive(Debug, Clone)]
@@ -318,6 +324,14 @@ pub fn load_project_manifest(manifest_path: &Path) -> Result<ProjectManifest, St
                 let t = parse_lens_c_target(clause, args)?;
                 register_output(&t.out, clause)?;
                 ManifestTarget::LensC(t)
+            }
+            "model" => {
+                if args.len() != 1 {
+                    return Err(clause.err("expected `(model \"<path.model.ermn>\")`"));
+                }
+                ManifestTarget::Model(ModelTarget {
+                    model: parse_nonempty_str(&args[0], "model")?,
+                })
             }
             "umbrella_c" => {
                 let t = parse_umbrella_c_target(clause, args)?;
@@ -735,6 +749,9 @@ pub fn referenced_check_paths(manifest: &ProjectManifest) -> Vec<PathBuf> {
             }
             ManifestTarget::LensC(l) => {
                 set.insert(resolve_rel(&manifest.base_dir, &l.lens));
+            }
+            ManifestTarget::Model(m) => {
+                set.insert(resolve_rel(&manifest.base_dir, &m.model));
             }
             ManifestTarget::Bundle(b) => {
                 set.insert(resolve_rel(&manifest.base_dir, &b.spec));
@@ -1392,6 +1409,26 @@ pub fn sync_project(path_arg: &Path, opts: SyncOptions) -> Result<(bool, JsonVal
             ManifestTarget::HostWasm(t) => sync_host_wasm(&manifest.base_dir, t, opts),
             ManifestTarget::CtrlC(t) => sync_ctrl_c(&manifest.base_dir, t, opts),
             ManifestTarget::LensC(t) => sync_lens_c(&manifest.base_dir, t, opts),
+            ManifestTarget::Model(t) => {
+                let mpath = resolve_rel(&manifest.base_dir, &t.model);
+                match erminea_spec::state_model::load_state_model_from_path(&mpath) {
+                    Ok(model) => match erminea_spec::state_model::check_state_model(&model) {
+                        Ok(rep) => Ok(json_val!({
+                            "kind": "model",
+                            "status": "verified",
+                            "model": t.model,
+                            "reachable_states": rep.reachable_states,
+                            "transitions_checked": rep.transitions_checked,
+                        })),
+                        Err(v) => Err(format!(
+                            "model `{}` violated: {}",
+                            t.model,
+                            erminea_spec::state_model::format_model_violation(&v)
+                        )),
+                    },
+                    Err(e) => Err(e),
+                }
+            }
             ManifestTarget::UmbrellaC(t) => sync_umbrella_c(&manifest.base_dir, t, opts),
             ManifestTarget::Bundle(t) => sync_bundle(&manifest.base_dir, t, forbid_assumed, opts),
         };

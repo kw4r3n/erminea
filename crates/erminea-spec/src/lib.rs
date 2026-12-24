@@ -10,6 +10,7 @@ pub mod interp;
 pub mod json;
 pub(crate) mod scalar_parse;
 pub mod sexp;
+pub mod state_model;
 
 pub use action::{
     infer_action_expr_type, init_spec_state, parse_action_expr, parse_action_expr_with_consts,

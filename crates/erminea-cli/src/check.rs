@@ -25,6 +25,7 @@ fn collect_check_files_rec(
     spec_out: &mut Vec<PathBuf>,
     ctrl_out: &mut Vec<PathBuf>,
     lens_out: &mut Vec<PathBuf>,
+    model_out: &mut Vec<PathBuf>,
     fmt_out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     if p.is_file() {
@@ -37,7 +38,9 @@ fn collect_check_files_rec(
             if crate::sync_proj::is_manifest_file(p) {
                 let manifest = crate::sync_proj::load_project_manifest(p)?;
                 for ref_path in crate::sync_proj::referenced_check_paths(&manifest) {
-                    collect_check_files_rec(&ref_path, spec_out, ctrl_out, lens_out, fmt_out)?;
+                    collect_check_files_rec(
+                        &ref_path, spec_out, ctrl_out, lens_out, model_out, fmt_out,
+                    )?;
                 }
                 return Ok(());
             }
@@ -45,6 +48,8 @@ fn collect_check_files_rec(
                 ctrl_out.push(pb);
             } else if name.ends_with(".lens.ermn") || name.ends_with(".lens.sexp") {
                 lens_out.push(pb);
+            } else if name.ends_with(".model.ermn") || name.ends_with(".model.sexp") {
+                model_out.push(pb);
             } else if !name.ends_with(".sched.ermn") && !name.ends_with(".sched.sexp") {
                 spec_out.push(pb);
             }
@@ -71,7 +76,7 @@ fn collect_check_files_rec(
         };
         if ft.is_dir() {
             if !is_skipped_walk_dir(name) {
-                collect_check_files_rec(&path, spec_out, ctrl_out, lens_out, fmt_out)?;
+                collect_check_files_rec(&path, spec_out, ctrl_out, lens_out, model_out, fmt_out)?;
             }
         } else if ft.is_file() && (name.ends_with(".ermn") || name.ends_with(".sexp")) {
             fmt_out.push(path.clone());
@@ -79,6 +84,8 @@ fn collect_check_files_rec(
                 ctrl_out.push(path);
             } else if name.contains(".lens.") {
                 lens_out.push(path);
+            } else if name.contains(".model.") {
+                model_out.push(path);
             } else if name.contains(".spec.") {
                 spec_out.push(path);
             }
@@ -161,6 +168,7 @@ pub(crate) fn check_paths_report(
     let mut spec_files = Vec::new();
     let mut ctrl_files = Vec::new();
     let mut lens_files = Vec::new();
+    let mut model_files = Vec::new();
     let mut fmt_files = Vec::new();
     for r in roots {
         collect_check_files_rec(
@@ -168,6 +176,7 @@ pub(crate) fn check_paths_report(
             &mut spec_files,
             &mut ctrl_files,
             &mut lens_files,
+            &mut model_files,
             &mut fmt_files,
         )?;
     }
@@ -177,10 +186,16 @@ pub(crate) fn check_paths_report(
     ctrl_files.dedup();
     lens_files.sort();
     lens_files.dedup();
+    model_files.sort();
+    model_files.dedup();
     fmt_files.sort();
     fmt_files.dedup();
-    if spec_files.is_empty() && ctrl_files.is_empty() && lens_files.is_empty() {
-        return Err("no `*.spec.ermn`, `*.spec.sexp`, `*.ctrl.ermn`, `*.ctrl.sexp`, `*.lens.ermn`, or `*.lens.sexp` files found in target path(s)".to_string());
+    if spec_files.is_empty()
+        && ctrl_files.is_empty()
+        && lens_files.is_empty()
+        && model_files.is_empty()
+    {
+        return Err("no `*.spec.ermn`, `*.spec.sexp`, `*.ctrl.ermn`, `*.ctrl.sexp`, `*.lens.ermn`, `*.lens.sexp`, `*.model.ermn`, or `*.model.sexp` files found in target path(s)".to_string());
     }
 
     let results = par_map_ordered(&spec_files, |sp| {
@@ -272,6 +287,67 @@ pub(crate) fn check_paths_report(
         lens_reports.push(rep);
     }
 
+    let model_results = par_map_ordered(&model_files, |mp| {
+        let mp_str = mp.to_string_lossy().into_owned();
+        let mt0 = std::time::Instant::now();
+        match erminea_spec::state_model::load_state_model_from_path(mp) {
+            Err(e) => (
+                false,
+                json_val!({
+                    "path": mp_str,
+                    "ok": false,
+                    "kind": "model",
+                    "experimental": true,
+                    "verification": "explicit_state_bfs",
+                    "smt_verified": false,
+                    "error": e,
+                }),
+            ),
+            Ok(model) => {
+                let (durable, volatile, invs) = model.summary_counts();
+                match erminea_spec::state_model::check_state_model(&model) {
+                    Ok(rep) => (
+                        true,
+                        json_val!({
+                            "path": mp_str,
+                            "ok": true,
+                            "kind": "model",
+                            "experimental": true,
+                            "verification": "explicit_state_bfs",
+                            "smt_verified": false,
+                            "durable_vars": durable,
+                            "volatile_vars": volatile,
+                            "invariants": invs,
+                            "reachable_states": rep.reachable_states,
+                            "transitions_checked": rep.transitions_checked,
+                            "elapsed_ms": mt0.elapsed().as_secs_f64() * 1000.0,
+                        }),
+                    ),
+                    Err(v) => (
+                        false,
+                        json_val!({
+                            "path": mp_str,
+                            "ok": false,
+                            "kind": "model",
+                            "experimental": true,
+                            "verification": "explicit_state_bfs",
+                            "smt_verified": false,
+                            "violation": erminea_spec::state_model::format_model_violation(&v),
+                            "elapsed_ms": mt0.elapsed().as_secs_f64() * 1000.0,
+                        }),
+                    ),
+                }
+            }
+        }
+    });
+    let mut model_reports = Vec::with_capacity(model_results.len());
+    for (ok, rep) in model_results {
+        if !ok {
+            all_ok = false;
+        }
+        model_reports.push(rep);
+    }
+
     let mut unformatted_files = Vec::new();
     let mut fmt_errors = Vec::new();
     if fmt_check {
@@ -304,6 +380,7 @@ pub(crate) fn check_paths_report(
         "checked_specs": spec_reports.len(),
         "checked_controls": ctrl_reports.len(),
         "checked_lenses": lens_reports.len(),
+        "checked_models": model_reports.len(),
         "probe_enabled": run_probe,
         "fmt_check_enabled": fmt_check,
         "forbid_assumed": forbid_assumed,
@@ -313,6 +390,7 @@ pub(crate) fn check_paths_report(
         "specs": spec_reports,
         "controls": ctrl_reports,
         "lenses": lens_reports,
+        "models": model_reports,
     });
     Ok((all_ok, report))
 }
@@ -690,6 +768,41 @@ pub fn run_check_cmd(args: &[String]) -> i32 {
                         }
                     }
                 }
+                if let Some(models) = report.get("models").and_then(JsonValue::as_array) {
+                    for item in models {
+                        let item_ok = item
+                            .get("ok")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        let path_s = item.get("path").and_then(JsonValue::as_str).unwrap_or("?");
+                        if let Some(err) = item.get("error").and_then(JsonValue::as_str) {
+                            println!("  [MODEL FAIL] {path_s} — {err}");
+                        } else if let Some(viol) = item.get("violation").and_then(JsonValue::as_str) {
+                            println!("  [MODEL FAIL] {path_s} — {viol}");
+                        } else {
+                            let states = item
+                                .get("reachable_states")
+                                .and_then(JsonValue::as_i64)
+                                .unwrap_or(0);
+                            let trans = item
+                                .get("transitions_checked")
+                                .and_then(JsonValue::as_i64)
+                                .unwrap_or(0);
+                            let ms = item
+                                .get("elapsed_ms")
+                                .and_then(JsonValue::as_f64)
+                                .unwrap_or(0.0);
+                            println!(
+                                "  [{}] {:<45} (states={:<5}, trans={:<6}, {:.1} ms) | experimental bfs",
+                                if item_ok { "MODEL OK" } else { "MODEL FAIL" },
+                                path_s,
+                                states,
+                                trans,
+                                ms
+                            );
+                        }
+                    }
+                }
                 if let Some(unf) = report
                     .get("unformatted_files")
                     .and_then(JsonValue::as_array)
@@ -707,23 +820,48 @@ pub fn run_check_cmd(args: &[String]) -> i32 {
                         }
                     }
                 }
-                println!(
-                    "[CHECK {}] {} spec(s) proved, {} ctrl(s) structurally checked, {} lens(es) verified in {:.2} ms",
-                    if ok { "OK" } else { "FAILED" },
-                    report
-                        .get("checked_specs")
-                        .and_then(JsonValue::as_i64)
-                        .unwrap_or(0),
-                    report
-                        .get("checked_controls")
-                        .and_then(JsonValue::as_i64)
-                        .unwrap_or(0),
-                    report
-                        .get("checked_lenses")
-                        .and_then(JsonValue::as_i64)
-                        .unwrap_or(0),
-                    elapsed
-                );
+                let model_n = report
+                    .get("checked_models")
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(0);
+                if model_n > 0 {
+                    println!(
+                        "[CHECK {}] {} spec(s) proved, {} ctrl(s) structurally checked, {} lens(es) verified, {} model(s) explored in {:.2} ms",
+                        if ok { "OK" } else { "FAILED" },
+                        report
+                            .get("checked_specs")
+                            .and_then(JsonValue::as_i64)
+                            .unwrap_or(0),
+                        report
+                            .get("checked_controls")
+                            .and_then(JsonValue::as_i64)
+                            .unwrap_or(0),
+                        report
+                            .get("checked_lenses")
+                            .and_then(JsonValue::as_i64)
+                            .unwrap_or(0),
+                        model_n,
+                        elapsed
+                    );
+                } else {
+                    println!(
+                        "[CHECK {}] {} spec(s) proved, {} ctrl(s) structurally checked, {} lens(es) verified in {:.2} ms",
+                        if ok { "OK" } else { "FAILED" },
+                        report
+                            .get("checked_specs")
+                            .and_then(JsonValue::as_i64)
+                            .unwrap_or(0),
+                        report
+                            .get("checked_controls")
+                            .and_then(JsonValue::as_i64)
+                            .unwrap_or(0),
+                        report
+                            .get("checked_lenses")
+                            .and_then(JsonValue::as_i64)
+                            .unwrap_or(0),
+                        elapsed
+                    );
+                }
             }
             if ok { 0 } else { 1 }
         }
