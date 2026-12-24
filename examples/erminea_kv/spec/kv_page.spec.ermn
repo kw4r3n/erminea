@@ -192,7 +192,9 @@
       (ensures
         {
         (result == 0 || result == 2 || result == 3 || result == 4)
-          && (result == 0 ==> (page_header_ok(page, page_len) && read_u32_le(page, 12) == lsn))
+          && (result != ST_OK ==> slice_unchanged(page))
+          && (result == 0 ==> (page_header_ok(page, page_len) && read_u32_le(page, 12) == lsn && (to_u32(read_u16_le(page, 4)) == old(to_u32(read_u16_le(page, 4))) || to_u32(read_u16_le(page, 4)) == old(to_u32(read_u16_le(page, 4))) + 1) && to_u32(read_u16_le(page, 6)) <= old(to_u32(read_u16_le(page, 6)))))
+          && ((old(page_header_ok(page, page_len)) && old(to_u32(read_u16_le(page, 4))) == MAX_SLOTS && result == ST_OK) ==> to_u32(read_u16_le(page, 4)) == MAX_SLOTS)
       })
       (let ok bool { page_header_ok(page, page_len) })
       (when { !ok } (return ST_CORRUPT))
@@ -296,7 +298,8 @@
       (ensures
         {
         (result == 0 || result == 1 || result == 4)
-          && (result == 0 ==> (page_header_ok(page, page_len) && read_u32_le(page, 12) == lsn))
+          && (result != ST_OK ==> slice_unchanged(page))
+          && (result == 0 ==> (page_header_ok(page, page_len) && read_u32_le(page, 12) == lsn && old(to_u32(read_u16_le(page, 4))) >= 1 && to_u32(read_u16_le(page, 4)) + 1 == old(to_u32(read_u16_le(page, 4))) && to_u32(read_u16_le(page, 6)) == old(to_u32(read_u16_le(page, 6)))))
       })
       (let ok bool { page_header_ok(page, page_len) })
       (when { !ok } (return ST_CORRUPT))
@@ -615,4 +618,180 @@
           && l2 == v2_len
           && read_u8(dst, o2) == read_u8(v2, 0)
           && read_u8(dst, o2 + l2 - 1) == read_u8(v2, v2_len - 1)
+      }))
+
+    (law law_append_space_cliff_and_skolem_witness
+      (unroll 2)
+      (params
+        (k0 (slice u8 k0_len))
+        (k0_len u32)
+        (k1 (slice u8 k1_len))
+        (k1_len u32)
+        (v1 (slice u8 v1_len))
+        (v1_len u32)
+        (w_pos u32)
+        (any_pos u32)
+        (lsn u32))
+      (slice_buf page u8 PAGE_BYTES)
+      (requires
+        {
+        k0_len == 1
+          && k1_len == 1
+          && v1_len <= MAX_VAL_LEN
+          && read_u8(k0, 0) != read_u8(k1, 0)
+          && read_u32_le(page, 0) == PAGE_MAGIC
+          && read_u16_le(page, 4) == 1
+          && to_u32(read_u16_le(page, 6)) >= HDR_BYTES + 8
+          && to_u32(read_u16_le(page, 6)) <= PAGE_BYTES
+          && to_u32(read_u16_le(page, 8)) <= PAGE_BYTES - to_u32(read_u16_le(page, 6))
+          && read_u16_le(page, 10) == 0
+          && to_u32(read_u16_le(page, 18)) == 1
+          && to_u32(read_u16_le(page, 20)) <= MAX_VAL_LEN
+          && to_u32(read_u16_le(page, 16)) >= to_u32(read_u16_le(page, 6))
+          && to_u32(read_u16_le(page, 16)) <= PAGE_BYTES
+          && to_u32(read_u16_le(page, 18)) + to_u32(read_u16_le(page, 20)) <= PAGE_BYTES - to_u32(read_u16_le(page, 16))
+          && read_u16_le(page, 22) == hash16_key(k0, 1)
+          && read_u8(page, to_u32(read_u16_le(page, 16))) == read_u8(k0, 0)
+          && w_pos >= to_u32(read_u16_le(page, 6))
+          && w_pos < PAGE_BYTES
+          && any_pos < PAGE_BYTES
+      })
+      (let free0 u32 { to_u32(read_u16_le(page, 6)) })
+      (let dead0 u32 { to_u32(read_u16_le(page, 8)) })
+      (let avail0 u32 { free0 - (HDR_BYTES + 8) })
+      (let need u32 { 8 + k1_len + v1_len })
+      (let old_s0_w0 u32 { read_u32_le(page, 16) })
+      (let old_s0_w1 u32 { read_u32_le(page, 20) })
+      (let old_wb u8 { read_u8(page, w_pos) })
+      (let old_any u8 { read_u8(page, any_pos) })
+      (let st u8 { page_put(page, PAGE_BYTES, k1, k1_len, v1, v1_len, lsn) })
+      (when
+        { avail0 < need }
+        (assert
+          {
+          read_u8(page, any_pos) == old_any
+            && ((avail0 + dead0 >= need) ==> st == ST_NEED_COMPACT)
+            && ((avail0 + dead0 < need) ==> st == ST_FULL)
+        }))
+      (when
+        { avail0 == need }
+        (assert
+          {
+          st == ST_OK
+            && read_u16_le(page, 4) == 2
+            && to_u32(read_u16_le(page, 6)) == HDR_BYTES + 16
+            && read_u32_le(page, 16) == old_s0_w0
+            && read_u32_le(page, 20) == old_s0_w1
+            && read_u8(page, w_pos) == old_wb
+        })
+        (var i0 u32 0)
+        (var o0 u32 0)
+        (var l0 u32 0)
+        (let f0 u8 { page_find_slot(page, PAGE_BYTES, k0, 1, i0, o0, l0) })
+        (var i1 u32 0)
+        (var o1 u32 0)
+        (var l1 u32 0)
+        (let f1 u8 { page_find_slot(page, PAGE_BYTES, k1, 1, i1, o1, l1) })
+        (assert { f0 == ST_OK && i0 == 0 && f1 == ST_OK && i1 == 1 && l1 == v1_len })))
+
+    (law law_max_slots_128_ceiling_and_skolem_witness
+      (unroll 1)
+      (params
+        (k0 (slice u8 k0_len))
+        (k0_len u32)
+        (v_new (slice u8 v_new_len))
+        (v_new_len u32)
+        (w_idx u32)
+        (w_pos u32))
+      (slice_buf page u8 PAGE_BYTES)
+      (requires
+        {
+        k0_len == 1
+          && v_new_len == 4
+          && read_u32_le(page, 0) == PAGE_MAGIC
+          && to_u32(read_u16_le(page, 4)) == MAX_SLOTS
+          && to_u32(read_u16_le(page, 6)) >= HDR_BYTES + MAX_SLOTS * 8
+          && to_u32(read_u16_le(page, 6)) <= PAGE_BYTES
+          && read_u16_le(page, 8) == 0
+          && read_u16_le(page, 10) == 0
+          && to_u32(read_u16_le(page, 18)) == 1
+          && to_u32(read_u16_le(page, 20)) == 4
+          && to_u32(read_u16_le(page, 16)) >= to_u32(read_u16_le(page, 6))
+          && to_u32(read_u16_le(page, 16)) <= PAGE_BYTES
+          && 5 <= PAGE_BYTES - to_u32(read_u16_le(page, 16))
+          && read_u16_le(page, 22) == hash16_key(k0, 1)
+          && read_u8(page, to_u32(read_u16_le(page, 16))) == read_u8(k0, 0)
+          && w_idx >= 1
+          && w_idx < MAX_SLOTS
+          && w_pos >= to_u32(read_u16_le(page, 6))
+          && w_pos < PAGE_BYTES
+          && (w_pos < to_u32(read_u16_le(page, 16)) + 1 || w_pos >= to_u32(read_u16_le(page, 16)) + 5)
+      })
+      (let w_soff u32 { HDR_BYTES + w_idx * 8 })
+      (let old_w0 u32 { read_u32_le(page, w_soff) })
+      (let old_w1 u32 { read_u32_le(page, w_soff + 4) })
+      (let old_wb u8 { read_u8(page, w_pos) })
+      (let st u8 { page_put(page, PAGE_BYTES, k0, 1, v_new, 4, 99) })
+      (assert
+        {
+        st == ST_OK
+          && to_u32(read_u16_le(page, 4)) == MAX_SLOTS
+          && read_u32_le(page, w_soff) == old_w0
+          && read_u32_le(page, w_soff + 4) == old_w1
+          && read_u8(page, w_pos) == old_wb
+      }))
+
+    (law law_delete_skolem_witness_shift
+      (unroll 3)
+      (params (k1 (slice u8 k1_len)) (k1_len u32) (w_idx u32) (w_pos u32))
+      (slice_buf page u8 PAGE_BYTES)
+      (requires
+        {
+        k1_len == 1
+          && read_u32_le(page, 0) == PAGE_MAGIC
+          && read_u16_le(page, 4) == 3
+          && to_u32(read_u16_le(page, 6)) >= HDR_BYTES + 24
+          && to_u32(read_u16_le(page, 6)) <= PAGE_BYTES
+          && to_u32(read_u16_le(page, 8)) <= PAGE_BYTES - to_u32(read_u16_le(page, 6))
+          && read_u16_le(page, 10) == 0
+          && to_u32(read_u16_le(page, 18)) == 1
+          && to_u32(read_u16_le(page, 20)) <= MAX_VAL_LEN
+          && to_u32(read_u16_le(page, 16)) >= to_u32(read_u16_le(page, 6))
+          && to_u32(read_u16_le(page, 16)) <= PAGE_BYTES
+          && 1 + to_u32(read_u16_le(page, 20)) <= PAGE_BYTES - to_u32(read_u16_le(page, 16))
+          && read_u8(page, to_u32(read_u16_le(page, 16))) != read_u8(k1, 0)
+          && to_u32(read_u16_le(page, 26)) == 1
+          && to_u32(read_u16_le(page, 28)) <= MAX_VAL_LEN
+          && to_u32(read_u16_le(page, 24)) >= to_u32(read_u16_le(page, 6))
+          && to_u32(read_u16_le(page, 24)) <= PAGE_BYTES
+          && 1 + to_u32(read_u16_le(page, 28)) <= PAGE_BYTES - to_u32(read_u16_le(page, 24))
+          && read_u16_le(page, 30) == hash16_key(k1, 1)
+          && read_u8(page, to_u32(read_u16_le(page, 24))) == read_u8(k1, 0)
+          && to_u32(read_u16_le(page, 8)) + 1 + to_u32(read_u16_le(page, 28)) <= PAGE_BYTES - to_u32(read_u16_le(page, 6))
+          && to_u32(read_u16_le(page, 34)) == 1
+          && to_u32(read_u16_le(page, 36)) <= MAX_VAL_LEN
+          && to_u32(read_u16_le(page, 32)) >= to_u32(read_u16_le(page, 6))
+          && to_u32(read_u16_le(page, 32)) <= PAGE_BYTES
+          && 1 + to_u32(read_u16_le(page, 36)) <= PAGE_BYTES - to_u32(read_u16_le(page, 32))
+          && w_idx < 3
+          && w_idx != 1
+          && w_pos >= to_u32(read_u16_le(page, 6))
+          && w_pos < PAGE_BYTES
+      })
+      (let free0 u32 { to_u32(read_u16_le(page, 6)) })
+      (let w_soff u32 { HDR_BYTES + w_idx * 8 })
+      (let old_w0 u32 { read_u32_le(page, w_soff) })
+      (let old_w1 u32 { read_u32_le(page, w_soff + 4) })
+      (let old_wb u8 { read_u8(page, w_pos) })
+      (let st u8 { page_delete(page, PAGE_BYTES, k1, 1, 55) })
+      (let dst_idx u32 { select(w_idx < 1, w_idx, w_idx - 1) })
+      (let dst_soff u32 { HDR_BYTES + dst_idx * 8 })
+      (assert
+        {
+        st == ST_OK
+          && read_u16_le(page, 4) == 2
+          && to_u32(read_u16_le(page, 6)) == free0
+          && read_u8(page, w_pos) == old_wb
+          && read_u32_le(page, dst_soff) == old_w0
+          && read_u32_le(page, dst_soff + 4) == old_w1
       }))))

@@ -18,7 +18,8 @@ fn proc_expr_any(expr: &ProcExpr, pred: &dyn Fn(&ProcExpr) -> bool) -> bool {
         | ProcExpr::IntLit(_, _)
         | ProcExpr::FloatLit(_, _)
         | ProcExpr::Var(_, _)
-        | ProcExpr::OutRead(_, _) => false,
+        | ProcExpr::OutRead(_, _)
+        | ProcExpr::SliceUnchanged { .. } => false,
         ProcExpr::ColAt { idx, .. }
         | ProcExpr::SliceAt { idx, .. }
         | ProcExpr::FkAt { idx, .. } => proc_expr_any(idx, pred),
@@ -34,7 +35,8 @@ fn proc_expr_any(expr: &ProcExpr, pred: &dyn Fn(&ProcExpr) -> bool) -> bool {
         ProcExpr::Neg(inner, _)
         | ProcExpr::Abs(inner, _)
         | ProcExpr::BitNot(inner, _)
-        | ProcExpr::Not(inner) => proc_expr_any(inner, pred),
+        | ProcExpr::Not(inner)
+        | ProcExpr::Old(inner, _) => proc_expr_any(inner, pred),
         ProcExpr::BinOp(_, l, r, _)
         | ProcExpr::MinMax { lhs: l, rhs: r, .. }
         | ProcExpr::Cmp(_, l, r, _)
@@ -156,6 +158,7 @@ pub(crate) fn build_proc_probe_vc(spec: &HostSpecModule, proc_def: &HostProcDef)
     }
     let pc_req = st.pc.clone();
     let entry_st = st.clone();
+    vc.proc_entry_st = Some(entry_st.clone());
     let req_logic = if vc.uses_fp { "QF_ABVFP" } else { "QF_ABV" };
     let get_vals = if model_vars.is_empty() {
         String::new()
@@ -228,6 +231,8 @@ pub(crate) fn build_proc_probe_vc(spec: &HostSpecModule, proc_def: &HostProcDef)
                     loop_stack: Vec::new(),
                     law_unroll_k: None,
                     inline_stack: Vec::new(),
+                    proc_entry_st: Some(entry_st.clone()),
+                    eval_old_state: Some(entry_st.clone()),
                 };
                 let mut s1 = entry_st.clone();
                 let mut s2 = entry_st.clone();

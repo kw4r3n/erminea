@@ -238,6 +238,8 @@ pub(super) struct VcBuilder<'a> {
     pub(super) loop_stack: Vec<LoopFrame>,
     pub(super) law_unroll_k: Option<u32>,
     pub(super) inline_stack: Vec<InlineCallFrame>,
+    pub(super) proc_entry_st: Option<SymState>,
+    pub(super) eval_old_state: Option<SymState>,
 }
 
 impl<'a> VcBuilder<'a> {
@@ -938,10 +940,13 @@ impl<'a> VcBuilder<'a> {
                     let _ = writeln!(self.decls, "(assert {fin})");
                 }
                 if let Some(ens) = &callee_def.ensures {
+                    let pre_callee_st = entry_st.clone();
                     entry_st
                         .vars
                         .insert("result".to_string(), (ret_sym.clone(), *ret_ty));
+                    let prev_old = self.eval_old_state.replace(pre_callee_st);
                     let ens_s = self.eval_expr(ens, &entry_st, active_pc);
+                    self.eval_old_state = prev_old;
                     if assume_guard != "false" {
                         let _ = writeln!(self.decls, "(assert (=> {assume_guard} {ens_s}))");
                     }
@@ -1285,6 +1290,24 @@ impl<'a> VcBuilder<'a> {
                     sub_st.vars.insert(vname.clone(), (v, *vty));
                 }
                 self.eval_expr(body, &sub_st, active_pc)
+            }
+            ProcExpr::Old(inner, _) => {
+                let old_st = self
+                    .eval_old_state
+                    .take()
+                    .expect("ProcExpr::Old evaluated outside ensures");
+                let res = self.eval_expr(inner, &old_st, active_pc);
+                self.eval_old_state = Some(old_st);
+                res
+            }
+            ProcExpr::SliceUnchanged { slice_param, .. } => {
+                let old_st = self
+                    .eval_old_state
+                    .as_ref()
+                    .expect("ProcExpr::SliceUnchanged evaluated outside ensures");
+                let cur_arr = &st.slices[slice_param].0;
+                let old_arr = &old_st.slices[slice_param].0;
+                self.bind_def("sl_unchg", "Bool", &format!("(= {cur_arr} {old_arr})"))
             }
         }
     }
@@ -1853,6 +1876,7 @@ impl<'a> VcBuilder<'a> {
                 }
 
                 // 2. Havoc callee write frame (columns, foreign tables, mut_slice args, and out args)
+                let pre_callee_st = entry_st.clone();
                 for wc in &callee_def.writes {
                     let cty = st.cols[wc].1;
                     self.havoc_col_array(st, "call", wc);
@@ -1942,7 +1966,9 @@ impl<'a> VcBuilder<'a> {
                             post_st
                                 .vars
                                 .insert("result".to_string(), (ret_sym.clone(), rty));
+                            let prev_old = self.eval_old_state.replace(pre_callee_st.clone());
                             let ens_s = self.eval_expr(ens, &post_st, &assume_guard);
+                            self.eval_old_state = prev_old;
                             if assume_guard != "false" {
                                 let _ = writeln!(self.decls, "(assert (=> {assume_guard} {ens_s}))");
                             }
@@ -1972,7 +1998,9 @@ impl<'a> VcBuilder<'a> {
                     }
                     ProcRetTy::Void => {
                         if let Some(ens) = &callee_def.ensures {
+                            let prev_old = self.eval_old_state.replace(pre_callee_st.clone());
                             let ens_s = self.eval_expr(ens, &post_st, &assume_guard);
+                            self.eval_old_state = prev_old;
                             if assume_guard != "false" {
                                 let _ = writeln!(self.decls, "(assert (=> {assume_guard} {ens_s}))");
                             }
@@ -2031,12 +2059,6 @@ impl<'a> VcBuilder<'a> {
                 }
 
                 let unroll_k_opt = if let Some(lk) = self.law_unroll_k {
-                    let active_rng = smt_and(&cur_pc, &format!("(bvult {s_s} {e_s})"));
-                    self.record_violation(
-                        &active_rng,
-                        "law_for_unroll_bound",
-                        &format!("(not (bvule (bvsub {e_s} {s_s}) #x{lk:08x}))"),
-                    );
                     Some(lk)
                 } else {
                     max_iters.filter(|&k| k <= 32 && invariants.is_empty())
@@ -2082,6 +2104,14 @@ impl<'a> VcBuilder<'a> {
                         e_st.pc =
                             self.bind_def("pc_sk", "Bool", &smt_and(&step_pc, &smt_not(&in_loop)));
                         *st = self.merge_states(&in_loop, &t_st, &e_st);
+                    }
+                    if self.law_unroll_k.is_some() && st.pc != "false" {
+                        let rem_rng = smt_and(&st.pc, &format!("(bvult {s_s} {e_s})"));
+                        self.record_violation(
+                            &rem_rng,
+                            "law_for_unroll_bound",
+                            &format!("(not (bvule (bvsub {e_s} {s_s}) #x{k:08x}))"),
+                        );
                     }
                     for b_st in all_breaks {
                         let cond_s = st.pc.clone();
@@ -2360,13 +2390,21 @@ impl<'a> VcBuilder<'a> {
                     if let Some(ens) = &proc_def.ensures {
                         let mut ens_st = st.clone();
                         ens_st.vars.insert("result".to_string(), (r_val, r_ty));
+                        let prev_old = self
+                            .eval_old_state
+                            .replace(self.proc_entry_st.clone().expect("proc_entry_st"));
                         let ens_ok = self.eval_expr(ens, &ens_st, cur_pc);
+                        self.eval_old_state = prev_old;
                         self.record_violation(cur_pc, "ensures_postcondition", &smt_not(&ens_ok));
                     }
                 }
                 (None, ProcRetTy::Void) => {
                     if let Some(ens) = &proc_def.ensures {
+                        let prev_old = self
+                            .eval_old_state
+                            .replace(self.proc_entry_st.clone().expect("proc_entry_st"));
                         let ens_ok = self.eval_expr(ens, st, cur_pc);
+                        self.eval_old_state = prev_old;
                         self.record_violation(cur_pc, "ensures_postcondition", &smt_not(&ens_ok));
                     }
                 }
@@ -2561,6 +2599,8 @@ pub(super) fn init_proc_vc<'a>(
         loop_stack: Vec::new(),
         law_unroll_k: None,
         inline_stack: Vec::new(),
+        proc_entry_st: None,
+        eval_old_state: None,
     };
 
     let target_tbl = spec
@@ -2712,6 +2752,7 @@ pub fn prove_host_proc_smt(
         }
     }
 
+    vc.proc_entry_st = Some(st.clone());
     vc.exec_block(&proc_def.body, &mut st);
     if st.pc != "false" {
         let fallthrough_pc = st.pc.clone();
@@ -2719,7 +2760,11 @@ pub fn prove_host_proc_smt(
             ProcRetTy::Void => {
                 vc.check_all_outs_initialized_on_return(&fallthrough_pc, &st);
                 if let Some(ens) = &proc_def.ensures {
+                    let prev_old = vc
+                        .eval_old_state
+                        .replace(vc.proc_entry_st.clone().expect("proc_entry_st"));
                     let ens_ok = vc.eval_expr(ens, &st, &fallthrough_pc);
+                    vc.eval_old_state = prev_old;
                     vc.record_violation(&fallthrough_pc, "ensures_postcondition", &smt_not(&ens_ok));
                 }
             }
@@ -2823,6 +2868,8 @@ pub(super) fn init_law_vc<'a>(
         loop_stack: Vec::new(),
         law_unroll_k: Some(law_def.unroll),
         inline_stack: Vec::new(),
+        proc_entry_st: None,
+        eval_old_state: None,
     };
 
     let target_tbl = spec
@@ -3647,5 +3694,98 @@ mod tests {
 
         let r_widen = prove_host_proc_smt(&spec, &procs[8]).expect("prove f32_to_f64_widen");
         assert!(r_widen.proved, "f32_to_f64_widen failed: {r_widen:?}");
+    }
+
+    #[test]
+    fn proves_old_and_slice_unchanged_and_rejects_partial_write_on_error() {
+        let src = r#"
+        (host_spec fail_atomic_spec
+          (context rt (forbid alloc lock syscall))
+          (single_owner
+            (proc bump_ok (ctx rt)
+              (params (buf (mut_slice u8 len)) (len u32) (fail bool))
+              (requires { len >= 4 })
+              (returns u8)
+              (ensures {
+                (result != 0 ==> slice_unchanged(buf))
+                  && (result == 0 ==> read_u8(buf, 0) == old(read_u8(buf, 0)) + 1)
+              })
+              (when { fail } (return 1))
+              (let cur u8 { read_u8(buf, 0) })
+              (write_u8 buf 0 { cur + 1 })
+              (return 0))
+            (proc bump_buggy (ctx rt)
+              (params (buf (mut_slice u8 len)) (len u32) (fail bool))
+              (requires { len >= 4 })
+              (returns u8)
+              (ensures {
+                (result != 0 ==> slice_unchanged(buf))
+                  && (result == 0 ==> read_u8(buf, 0) == old(read_u8(buf, 0)) + 1)
+              })
+              (let cur u8 { read_u8(buf, 0) })
+              (write_u8 buf 0 { cur + 1 })
+              (when { fail } (return 1))
+              (return 0))))
+        "#;
+        let spec = load_host_spec_sexp(src).expect("parse fail_atomic_spec");
+        let procs = &spec.single_owner.as_ref().unwrap().procs;
+
+        let ok_res = prove_host_proc_smt(&spec, &procs[0]).expect("prove bump_ok");
+        assert!(ok_res.proved, "bump_ok should verify: {ok_res:?}");
+
+        let bad_res = prove_host_proc_smt(&spec, &procs[1]).expect("prove bump_buggy");
+        assert!(
+            !bad_res.proved && bad_res.detail.contains("ensures_postcondition"),
+            "bump_buggy must fail ensures_postcondition, got: {bad_res:?}"
+        );
+    }
+
+    #[test]
+    fn dynamic_law_for_unroll_bound_allows_early_break_and_catches_overflow() {
+        let src = r#"
+        (host_spec dyn_unroll_spec
+          (context rt (forbid alloc lock syscall))
+          (single_owner
+            (proc scan_hit_zero (ctx rt)
+              (params (buf (slice u8 len)) (len u32) (n u32))
+              (requires { len == 128 && n == 128 })
+              (returns u32)
+              (var out u32 999)
+              (for i 0 n
+                (invariant { i <= n })
+                (when { i == 0 } (set_var out 7) (break)))
+              (return out))
+            (proc scan_miss (ctx rt)
+              (params (buf (slice u8 len)) (len u32) (n u32))
+              (requires { len == 128 && n == 128 })
+              (returns u32)
+              (var out u32 999)
+              (for i 0 n
+                (invariant { i <= n })
+                (when { read_u8(buf, i) == 42 } (set_var out i) (break)))
+              (return out))
+            (law law_break_step0
+              (unroll 1)
+              (slice_buf buf u8 128)
+              (let r u32 { scan_hit_zero(buf, 128, 128) })
+              (assert { r == 7 }))
+            (law law_miss_overflow
+              (unroll 1)
+              (slice_buf buf u8 128)
+              (requires { read_u8(buf, 0) != 42 })
+              (let r u32 { scan_miss(buf, 128, 128) })
+              (assert { r == 999 }))))
+        "#;
+        let spec = load_host_spec_sexp(src).expect("parse dyn_unroll_spec");
+        let laws = &spec.single_owner.as_ref().unwrap().laws;
+
+        let ok_res = prove_host_law_smt(&spec, &laws[0]).expect("prove law_break_step0");
+        assert!(ok_res.proved, "law_break_step0 should verify: {ok_res:?}");
+
+        let bad_res = prove_host_law_smt(&spec, &laws[1]).expect("prove law_miss_overflow");
+        assert!(
+            !bad_res.proved && bad_res.detail.contains("law_for_unroll_bound"),
+            "law_miss_overflow must fail law_for_unroll_bound, got: {bad_res:?}"
+        );
     }
 }

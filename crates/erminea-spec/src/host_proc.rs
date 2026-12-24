@@ -592,12 +592,22 @@ pub enum ProcExpr {
         ty: ProcValTy,
     },
     Let(Vec<(String, ProcExpr, ProcValTy)>, Box<ProcExpr>, ProcValTy),
+    Old(Box<ProcExpr>, ProcValTy),
+    SliceUnchanged {
+        slice_param: String,
+        elem_ty: HostScalarTy,
+    },
 }
 
 impl ProcExpr {
     pub fn val_ty(&self) -> ProcValTy {
         match self {
-            Self::BoolLit(_) | Self::Not(_) | Self::Cmp(..) | Self::Logic(..) | Self::SliceEqLit { .. } => ProcValTy::Bool,
+            Self::BoolLit(_)
+            | Self::Not(_)
+            | Self::Cmp(..)
+            | Self::Logic(..)
+            | Self::SliceEqLit { .. }
+            | Self::SliceUnchanged { .. } => ProcValTy::Bool,
             Self::IntLit(_, t)
             | Self::ColAt { ty: t, .. }
             | Self::SliceAt { elem_ty: t, .. }
@@ -615,7 +625,8 @@ impl ProcExpr {
             | Self::OutRead(_, ty)
             | Self::PureProcCall { ret_ty: ty, .. }
             | Self::Select { ty, .. }
-            | Self::Let(_, _, ty) => *ty,
+            | Self::Let(_, _, ty)
+            | Self::Old(_, ty) => *ty,
         }
     }
 
@@ -912,6 +923,8 @@ struct TypeScope<'a> {
     ret_ty: ProcRetTy,
     loop_depth: usize,
     is_law: bool,
+    in_ensures: bool,
+    in_old: bool,
 }
 
 impl<'a> TypeScope<'a> {
@@ -1186,6 +1199,8 @@ pub fn parse_host_proc(
         ret_ty,
         loop_depth: 0,
         is_law: false,
+        in_ensures: false,
+        in_old: false,
     };
     if !table.name.is_empty() {
         scope.vars.insert(
@@ -1250,6 +1265,8 @@ pub fn parse_host_proc(
 
     let ensures = if let Some(en) = raw_ens {
         let mut ens_scope = scope.clone();
+        ens_scope.in_ensures = true;
+        ens_scope.in_old = false;
         if let ProcRetTy::Scalar(rty) = ret_ty {
             ens_scope
                 .vars
@@ -1467,6 +1484,8 @@ pub fn parse_host_law(
         ret_ty: ProcRetTy::Void,
         loop_depth: 0,
         is_law: true,
+        in_ensures: false,
+        in_old: false,
     };
     if !table.name.is_empty() {
         scope.vars.insert(
@@ -2944,6 +2963,52 @@ fn parse_proc_expr(
                 then_e: Box::new(t_e),
                 else_e: Box::new(e_e),
                 ty,
+            })
+        }
+        "old" => {
+            if !scope.in_ensures {
+                return Err(s.err("`old(...)` is only allowed inside proc `(ensures ...)`"));
+            }
+            if scope.in_old {
+                return Err(s.err("nested `old(...)` is not allowed"));
+            }
+            if args.len() != 1 {
+                return Err(s.err("`old(expr)` expects 1 argument"));
+            }
+            let mut old_scope = scope.clone();
+            old_scope.in_old = true;
+            old_scope.outs.clear();
+            old_scope.vars.remove("result");
+            let inner = parse_proc_expr(&args[0], &old_scope, hint)?;
+            let ty = inner.val_ty();
+            Ok(ProcExpr::Old(Box::new(inner), ty))
+        }
+        "slice_unchanged" => {
+            if !scope.in_ensures {
+                return Err(
+                    s.err("`slice_unchanged(...)` is only allowed inside proc `(ensures ...)`")
+                );
+            }
+            if scope.in_old {
+                return Err(s.err("`slice_unchanged(...)` is not allowed inside `old(...)`"));
+            }
+            if args.len() != 1 {
+                return Err(s.err("`slice_unchanged(mut_slice)` expects 1 argument"));
+            }
+            let sl_nm = args[0].as_atom()?;
+            let info = scope.slices.get(sl_nm).ok_or_else(|| {
+                args[0].err(format!(
+                    "unknown slice parameter `{sl_nm}` in `slice_unchanged`"
+                ))
+            })?;
+            if !info.is_mut {
+                return Err(args[0].err(format!(
+                    "`slice_unchanged({sl_nm})` requires a `mut_slice` parameter"
+                )));
+            }
+            Ok(ProcExpr::SliceUnchanged {
+                slice_param: sl_nm.to_string(),
+                elem_ty: info.elem_ty,
             })
         }
         other => {
