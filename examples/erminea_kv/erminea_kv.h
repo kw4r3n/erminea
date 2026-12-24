@@ -529,7 +529,7 @@ static inline ErmineaKvStatus erminea_kv_delete(
     return ERMINEA_KV_OK;
 }
 
-static inline ErmineaKvStatus erminea_kv_commit_write(ErmineaKv *kv) {
+static inline ErmineaKvStatus erminea_kv_commit_wal_only(ErmineaKv *kv) {
     if (!kv_tx_policy(&kv->ctrl, &kv->env)->writable) return ERMINEA_KV_BAD_STATE;
     KvWireWalRecord rec;
     memset(&rec, 0, sizeof(rec));
@@ -541,10 +541,20 @@ static inline ErmineaKvStatus erminea_kv_commit_write(ErmineaKv *kv) {
     if (wst != ERMINEA_KV_OK) return wst;
     kv->next_lsn++;
     kv->active_tx_ops = 0u;
-    /* NO-STEAL redo-only: COMMIT is durable in WAL before flushing volatile stage -> disk. */
-    memcpy(kv->disk + ERMINEA_KV_SB_BYTES, kv->stage, (size_t)kv->page_count * KV_PAGE_PAGE_BYTES);
     kv_tx_status_t cst = kv_tx_commit_write(&kv->ctrl, &kv->env);
     return cst == KV_TX_OK ? ERMINEA_KV_OK : erminea_kv_map_ctrl_err(cst);
+}
+
+static inline void erminea_kv_flush_stage_to_disk(ErmineaKv *kv) {
+    memcpy(kv->disk + ERMINEA_KV_SB_BYTES, kv->stage, (size_t)kv->page_count * KV_PAGE_PAGE_BYTES);
+}
+
+static inline ErmineaKvStatus erminea_kv_commit_write(ErmineaKv *kv) {
+    ErmineaKvStatus wst = erminea_kv_commit_wal_only(kv);
+    if (wst != ERMINEA_KV_OK) return wst;
+    /* NO-STEAL redo-only: COMMIT is durable in WAL before flushing volatile stage -> disk. */
+    erminea_kv_flush_stage_to_disk(kv);
+    return ERMINEA_KV_OK;
 }
 
 static inline ErmineaKvStatus erminea_kv_abort_write(ErmineaKv *kv) {

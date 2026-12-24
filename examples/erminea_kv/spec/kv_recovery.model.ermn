@@ -4,15 +4,16 @@
   (const OP_PUT 1)
   (const OP_COMMIT 2)
   (const OP_CKPT 3)
+  (const OP_DEL 4)
   (const WAL_CAP 4)
-  (enum Phase (Closed Idle Writing Crashed))
+  (enum Phase (Closed Idle Writing Committing Crashed))
 
   ; Durable storage state (survives power loss)
   (durable disk_val (range 0 2) (init 0))
   (durable disk_lsn (range 0 6) (init 0))
   (durable checkpoint_lsn (range 0 6) (init 0))
   (durable wal_len (range 0 4) (init 0))
-  (durable_array wal_op (len 4) (range 0 3) (init 0))
+  (durable_array wal_op (len 4) (range 0 4) (init 0))
   (durable_array wal_tx (len 4) (range 0 3) (init 0))
   (durable_array wal_lsn (len 4) (range 0 6) (init 0))
   (durable_array wal_val (len 4) (range 0 6) (init 0))
@@ -29,9 +30,6 @@
   (volatile active_ops (range 0 4) (init 0))
   (volatile tx_saved_wal_len (range 0 4) (init 0))
   (volatile tx_saved_lsn (range 1 6) (init 1))
-  (volatile tx_saved_val (range 0 2) (init 0))
-  (volatile tx_saved_stage_lsn (range 0 6) (init 0))
-  (volatile pending_flush (range 0 1) (init 0))
 
   (step begin_write
     (guard { phase == Idle && next_tx < 3 })
@@ -40,9 +38,7 @@
     (set next_tx { next_tx + 1 })
     (set active_ops 0)
     (set tx_saved_wal_len wal_len)
-    (set tx_saved_lsn next_lsn)
-    (set tx_saved_val stage_val)
-    (set tx_saved_stage_lsn stage_lsn))
+    (set tx_saved_lsn next_lsn))
 
   ; NO-STEAL: uncommitted put writes WAL and volatile stage only (never disk_val).
   (step put
@@ -58,6 +54,20 @@
     (set next_lsn { next_lsn + 1 })
     (set active_ops { active_ops + 1 }))
 
+  (step delete
+    (guard
+      { phase == Writing && stage_val != 0 && wal_len < WAL_CAP && next_lsn < 6 && active_ops < 2 })
+    (set_at wal_op wal_len OP_DEL)
+    (set_at wal_tx wal_len active_tx)
+    (set_at wal_lsn wal_len next_lsn)
+    (set_at wal_val wal_len 0)
+    (set wal_len { wal_len + 1 })
+    (set stage_val 0)
+    (set stage_lsn next_lsn)
+    (set next_lsn { next_lsn + 1 })
+    (set active_ops { active_ops + 1 }))
+
+  ; Mid-commit window: WAL COMMIT is durable before stage -> disk flush completes.
   (step commit
     (guard { phase == Writing && wal_len < WAL_CAP && next_lsn < 6 })
     (set_at wal_op wal_len OP_COMMIT)
@@ -67,22 +77,21 @@
     (set wal_len { wal_len + 1 })
     (set next_lsn { next_lsn + 1 })
     (set oracle_val stage_val)
-    (set pending_flush 1)
     (set active_tx 0)
     (set active_ops 0)
-    (set phase Idle))
+    (set phase Committing))
 
-  ; Asynchronous post-commit flush (may be skipped before a crash -> torn flush).
   (step flush_disk
-    (guard { phase == Idle && pending_flush == 1 })
+    (guard { phase == Committing })
     (set disk_val stage_val)
     (set disk_lsn stage_lsn)
-    (set pending_flush 0))
+    (set phase Idle))
 
+  ; Matches erminea_kv_abort_write: restores volatile stage directly from durable disk.
   (step abort
     (guard { phase == Writing })
-    (set stage_val tx_saved_val)
-    (set stage_lsn tx_saved_stage_lsn)
+    (set stage_val disk_val)
+    (set stage_lsn disk_lsn)
     (set wal_len tx_saved_wal_len)
     (set next_lsn tx_saved_lsn)
     (set active_tx 0)
@@ -93,7 +102,6 @@
     (guard { phase == Idle && next_lsn < 6 })
     (set disk_val stage_val)
     (set disk_lsn stage_lsn)
-    (set pending_flush 0)
     (let safe { next_lsn - 1 })
     (set checkpoint_lsn safe)
     (set_at wal_op 0 OP_CKPT)
@@ -103,10 +111,10 @@
     (set wal_len 1)
     (set next_lsn { next_lsn + 1 }))
 
-  ; Arbitrary power loss from any state resets all volatile RAM and requires mount.
+  ; Arbitrary power loss from any state (including Committing) resets volatile RAM.
   (crash_step power_loss (set phase Crashed))
 
-  ; ARIES redo-only recovery matching examples/erminea_kv/erminea_kv.h:mount().
+  ; ARIES redo-only recovery matching examples/erminea_kv/erminea_kv.h:erminea_kv_mount().
   (step mount
     (guard { phase == Closed || phase == Crashed })
     (set stage_val disk_val)
@@ -116,8 +124,7 @@
     (var has_pending 0)
     (var pending_tx 0)
     (var pending_cnt 0)
-    (var pending_lsn 0)
-    (var pending_val 0)
+    (var pending_start 0)
     (var committed_end 0)
     (for i
       0
@@ -142,15 +149,14 @@
                 (set_var committed_end { i + 1 })))
             (else
               (if_stmt
-                { op == OP_PUT }
+                { op == OP_PUT || op == OP_DEL }
                 (then
                   (when
                     { tx != 0 && (has_pending == 0 || tx == pending_tx) }
+                    (when { has_pending == 0 } (set_var pending_start i))
                     (set_var has_pending 1)
                     (set_var pending_tx tx)
-                    (set_var pending_cnt { pending_cnt + 1 })
-                    (set_var pending_lsn lsn)
-                    (set_var pending_val val)))
+                    (set_var pending_cnt { pending_cnt + 1 })))
                 (else
                   (when
                     { op == OP_COMMIT }
@@ -160,9 +166,21 @@
                     (when
                       { tx != 0 && (valid_empty || valid_nonempty) }
                       (when
-                        { valid_nonempty && pending_lsn > stage_lsn }
-                        (set stage_val pending_val)
-                        (set stage_lsn pending_lsn))
+                        { valid_nonempty }
+                        (for j
+                          pending_start
+                          i
+                          (let pop { wal_op[j] })
+                          (let plsn { wal_lsn[j] })
+                          (let pval { wal_val[j] })
+                          (when
+                            { pop == OP_PUT && plsn > stage_lsn }
+                            (set stage_val pval)
+                            (set stage_lsn plsn))
+                          (when
+                            { pop == OP_DEL && plsn > stage_lsn && stage_val != 0 }
+                            (set stage_val 0)
+                            (set stage_lsn plsn))))
                       (when { lsn >= next_lsn && lsn < 6 } (set next_lsn { lsn + 1 }))
                       (when { tx >= next_tx && tx < 3 } (set next_tx { tx + 1 }))
                       (set_var has_pending 0)
@@ -170,8 +188,11 @@
                       (set_var pending_cnt 0)
                       (set_var committed_end { i + 1 }))))))))))
     (set wal_len committed_end)
-    (set pending_flush { select(stage_lsn > disk_lsn, 1, 0) })
+    (when { stage_lsn > disk_lsn } (set disk_val stage_val) (set disk_lsn stage_lsn))
     (set phase Idle))
 
-  ; Core durability invariant: whenever mounted Idle, stage matches last committed oracle.
-  (invariant recovered_matches_oracle { phase == Idle ==> stage_val == oracle_val }))
+  ; Core durability and sync invariants.
+  (invariant recovered_matches_oracle
+    { (phase == Idle || phase == Committing) ==> stage_val == oracle_val })
+  (invariant idle_disk_synced
+    { phase == Idle ==> (disk_val == stage_val && disk_lsn == stage_lsn) }))

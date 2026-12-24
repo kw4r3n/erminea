@@ -8,6 +8,7 @@ pub(crate) mod host_c_common;
 pub mod host_proc_c;
 pub mod host_proto_c;
 pub mod sched_ast;
+pub mod state_model_c;
 pub mod stencil2d;
 
 pub use codegen::{

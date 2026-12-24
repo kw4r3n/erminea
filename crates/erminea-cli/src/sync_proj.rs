@@ -105,6 +105,7 @@ pub struct LensCTarget {
 #[derive(Debug, Clone)]
 pub struct ModelTarget {
     pub model: String,
+    pub out: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -325,13 +326,28 @@ pub fn load_project_manifest(manifest_path: &Path) -> Result<ProjectManifest, St
                 register_output(&t.out, clause)?;
                 ManifestTarget::LensC(t)
             }
-            "model" => {
-                if args.len() != 1 {
-                    return Err(clause.err("expected `(model \"<path.model.ermn>\")`"));
+            "model" | "model_c" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(clause.err(
+                        "expected `(model \"<path.model.ermn>\" [(out \"<hdr.h>\")])`",
+                    ));
                 }
-                ManifestTarget::Model(ModelTarget {
-                    model: parse_nonempty_str(&args[0], "model")?,
-                })
+                let model = parse_nonempty_str(&args[0], "model")?;
+                let out = if args.len() == 2 {
+                    let ol = args[1].expect_tagged_list("out")?;
+                    if ol.len() != 1 {
+                        return Err(args[1].err("expected `(out \"<hdr.h>\")`"));
+                    }
+                    let op = parse_nonempty_str(&ol[0], "out")?;
+                    register_output(&op, clause)?;
+                    Some(op)
+                } else {
+                    if tag == "model_c" {
+                        return Err(clause.err("`model_c` requires `(out \"<hdr.h>\")`"));
+                    }
+                    None
+                };
+                ManifestTarget::Model(ModelTarget { model, out })
             }
             "umbrella_c" => {
                 let t = parse_umbrella_c_target(clause, args)?;
@@ -1413,13 +1429,59 @@ pub fn sync_project(path_arg: &Path, opts: SyncOptions) -> Result<(bool, JsonVal
                 let mpath = resolve_rel(&manifest.base_dir, &t.model);
                 match erminea_spec::state_model::load_state_model_from_path(&mpath) {
                     Ok(model) => match erminea_spec::state_model::check_state_model(&model) {
-                        Ok(rep) => Ok(json_val!({
-                            "kind": "model",
-                            "status": "verified",
-                            "model": t.model,
-                            "reachable_states": rep.reachable_states,
-                            "transitions_checked": rep.transitions_checked,
-                        })),
+                        Ok(rep) => {
+                            if let Some(ref out_rel) = t.out {
+                                let out_path = resolve_rel(&manifest.base_dir, out_rel);
+                                let hdr =
+                                    erminea_ir::state_model_c::emit_state_model_c11_header(&model);
+                                if opts.check_only {
+                                    check_file_matches_bytes(
+                                        &out_path,
+                                        hdr.as_bytes(),
+                                        "model C11 header",
+                                    )
+                                    .map(|()| {
+                                        json_val!({
+                                            "kind": "model_c",
+                                            "experimental": true,
+                                            "spec": t.model,
+                                            "out": out_rel,
+                                            "status": "up_to_date",
+                                            "verification": "bfs_explicit_state_model",
+                                            "smt_verified": false,
+                                            "reachable_states": rep.reachable_states,
+                                            "transitions_checked": rep.transitions_checked,
+                                        })
+                                    })
+                                } else {
+                                    write_bytes_atomic_if_changed(&out_path, hdr.as_bytes()).map(
+                                        |updated| {
+                                            json_val!({
+                                                "kind": "model_c",
+                                                "experimental": true,
+                                                "spec": t.model,
+                                                "out": out_rel,
+                                                "status": if updated { "updated" } else { "unchanged" },
+                                                "verification": "bfs_explicit_state_model",
+                                                "smt_verified": false,
+                                                "bytes": hdr.len(),
+                                                "reachable_states": rep.reachable_states,
+                                                "transitions_checked": rep.transitions_checked,
+                                            })
+                                        },
+                                    )
+                                }
+                            } else {
+                                Ok(json_val!({
+                                    "kind": "model",
+                                    "status": "verified",
+                                    "spec": t.model,
+                                    "model": t.model,
+                                    "reachable_states": rep.reachable_states,
+                                    "transitions_checked": rep.transitions_checked,
+                                }))
+                            }
+                        }
                         Err(v) => Err(format!(
                             "model `{}` violated: {}",
                             t.model,

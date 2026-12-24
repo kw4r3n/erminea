@@ -61,6 +61,7 @@ fn print_usage() {
          \x20 erminea emit-host-c    <host.spec.ermn> [host.sched.ermn] <out.h> [--json]\n\
          \x20 erminea emit-ctrl-c    <ctrl.ermn> <out.h> [--json]              Check structural control-plane spec & emit C11 header\n\
          \x20 erminea emit-lens-c    <lens.ermn> <out.h> [--json]              [Experimental] Prove QF_ABV lens & emit C11 header\n\
+         \x20 erminea emit-model-c   <model.ermn> <out.h> [--json]             [Experimental] Explore BFS model & emit C11 conformance header\n\
          \x20 erminea emit-host-wasm <host.spec.ermn> [host.sched.ermn] <out.wasm> [--json]\n\
          \x20 erminea autotune-host  <host.spec.ermn> [--out best.sched.ermn] [--trials N] [--no-loop-tune] [--header-out out.h [--build-cmd \"<cmd>\"] --bench-cmd \"<cmd>\" --metric k1[,k2,...]] [--json]\n\
          \x20 erminea emit-bundle    <spec.sexp> [--out-dir <dir>] [--sweep-capacities N1,N2,...] [--cpu-arch <arch|none>]\n\
@@ -967,6 +968,75 @@ fn run_emit_lens_c_cmd(args: &[String]) -> i32 {
             checked.summary.quotients,
             checked.summary.alts,
             proof.total_obligations
+        );
+    }
+    0
+}
+
+fn run_emit_model_c_cmd(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!("Usage: erminea emit-model-c <model.ermn> <out.h> [--json]");
+        return 0;
+    }
+    let (json_out, rest) = split_json_flag(args);
+    if rest.len() != 2 {
+        emit_cli_error(
+            json_out,
+            "Usage: erminea emit-model-c <model.ermn> <out.h> [--json]",
+        );
+        return 1;
+    }
+    let (model_path, out_path) = (rest[0], rest[1]);
+    if let Err(e) = reject_source_output_path(out_path) {
+        emit_cli_error(json_out, &e);
+        return 1;
+    }
+    let model = match erminea_spec::state_model::load_state_model_from_path(Path::new(model_path)) {
+        Ok(m) => m,
+        Err(e) => {
+            emit_cli_error(json_out, &e);
+            return 1;
+        }
+    };
+    let bfs = match erminea_spec::state_model::check_state_model(&model) {
+        Ok(rep) => rep,
+        Err(v) => {
+            emit_cli_error(
+                json_out,
+                &format!(
+                    "model `{model_path}` violated: {}",
+                    erminea_spec::state_model::format_model_violation(&v)
+                ),
+            );
+            return 1;
+        }
+    };
+    let hdr = erminea_ir::state_model_c::emit_state_model_c11_header(&model);
+    if let Err(e) = write_lockfile(out_path, &hdr) {
+        emit_cli_error(json_out, &e);
+        return 1;
+    }
+    if json_out {
+        println!(
+            "{}",
+            erminea_spec::json::to_json_pretty(&erminea_spec::json_val!({
+                "ok": true,
+                "kind": "model",
+                "experimental": true,
+                "verification": "bfs_explicit_state_model",
+                "smt_verified": false,
+                "out_path": out_path,
+                "bytes": hdr.len(),
+                "reachable_states": bfs.reachable_states,
+                "transitions_checked": bfs.transitions_checked,
+            }))
+        );
+    } else {
+        println!(
+            "[MODEL OK] emitted {out_path} ({} bytes | states={} trans={} | experimental bfs)",
+            hdr.len(),
+            bfs.reachable_states,
+            bfs.transitions_checked
         );
     }
     0
@@ -2263,6 +2333,7 @@ pub fn main_entry() {
         Some("emit-host-c") => run_emit_host_c_cmd(&args[1..]),
         Some("emit-ctrl-c") => run_emit_ctrl_c_cmd(&args[1..]),
         Some("emit-lens-c") => run_emit_lens_c_cmd(&args[1..]),
+        Some("emit-model-c") => run_emit_model_c_cmd(&args[1..]),
         Some("emit-host-wasm") => run_emit_host_wasm_cmd(&args[1..]),
         Some("autotune-host") => host_autotune::run_autotune_host_cmd(&args[1..]),
         Some("canon-sexp") => run_canon_sexp_cmd(&args[1..]),

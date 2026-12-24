@@ -55,7 +55,7 @@ pub struct ModelAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MBinOp {
+pub enum MBinOp {
     Add,
     Sub,
     Mul,
@@ -76,13 +76,13 @@ enum MBinOp {
 }
 
 #[derive(Debug, Clone)]
-enum VarRef {
+pub enum VarRef {
     StateScalar(usize),
     Local(String),
 }
 
 #[derive(Debug, Clone)]
-enum MExpr {
+pub enum MExpr {
     Int(i32),
     Bool(bool),
     Var(VarRef),
@@ -99,7 +99,7 @@ enum MExpr {
 }
 
 #[derive(Debug, Clone)]
-enum MStmt {
+pub enum MStmt {
     Let {
         name: String,
         val: MExpr,
@@ -140,28 +140,30 @@ enum MStmt {
 }
 
 #[derive(Debug, Clone)]
-struct StepDef {
-    name: String,
-    is_crash: bool,
-    choices: Vec<(String, ModelDomain)>,
-    guard: Option<MExpr>,
-    body: Vec<MStmt>,
+pub struct StepDef {
+    pub name: String,
+    pub is_crash: bool,
+    pub choices: Vec<(String, ModelDomain)>,
+    pub guard: Option<MExpr>,
+    pub body: Vec<MStmt>,
 }
 
 #[derive(Debug, Clone)]
-struct InvDef {
-    name: String,
-    expr: MExpr,
+pub struct InvDef {
+    pub name: String,
+    pub expr: MExpr,
 }
 
 #[derive(Debug, Clone)]
 pub struct CompiledStateModel {
     pub name: String,
     pub max_states: usize,
+    pub consts: Vec<(String, i32)>,
+    pub enums: Vec<(String, Vec<String>)>,
     pub vars: Vec<ModelVarMeta>,
-    init_slots: Vec<i32>,
-    steps: Vec<StepDef>,
-    invariants: Vec<InvDef>,
+    pub init_slots: Vec<i32>,
+    pub steps: Vec<StepDef>,
+    pub invariants: Vec<InvDef>,
 }
 
 impl CompiledStateModel {
@@ -916,6 +918,8 @@ pub fn parse_state_model(src: &str) -> Result<CompiledStateModel, String> {
     let mut init_slots = Vec::new();
     let mut raw_steps: Vec<(bool, &Sexp, &[Sexp])> = Vec::new();
     let mut raw_invs: Vec<(&Sexp, &[Sexp])> = Vec::new();
+    let mut declared_consts: Vec<(String, i32)> = Vec::new();
+    let mut declared_enums: Vec<(String, Vec<String>)> = Vec::new();
 
     for clause in &body[1..] {
         let items = clause.as_list()?;
@@ -946,7 +950,8 @@ pub fn parse_state_model(src: &str) -> Result<CompiledStateModel, String> {
                 if env.consts.contains_key(&cname) || env.var_idx.contains_key(&cname) {
                     return Err(args[0].err(format!("duplicate identifier `{cname}`")));
                 }
-                env.consts.insert(cname, val);
+                env.consts.insert(cname.clone(), val);
+                declared_consts.push((cname, val));
             }
             "enum" => {
                 if args.len() != 2 {
@@ -957,20 +962,23 @@ pub fn parse_state_model(src: &str) -> Result<CompiledStateModel, String> {
                 if variants.is_empty() {
                     return Err(args[1].err(format!("enum `{ename}` must have at least 1 variant")));
                 }
+                let mut variant_names = Vec::with_capacity(variants.len());
                 for (i, vn) in variants.iter().enumerate() {
                     let vname = vn.as_atom()?.to_string();
                     if env.consts.contains_key(&vname) {
                         return Err(vn.err(format!("duplicate enum variant `{vname}`")));
                     }
-                    env.consts.insert(vname, i as i32);
+                    env.consts.insert(vname.clone(), i as i32);
+                    variant_names.push(vname);
                 }
                 env.enums.insert(
-                    ename,
+                    ename.clone(),
                     ModelDomain {
                         lo: 0,
                         hi: (variants.len() - 1) as i32,
                     },
                 );
+                declared_enums.push((ename, variant_names));
             }
             "durable" | "volatile" => {
                 if args.len() != 3 {
@@ -1145,6 +1153,8 @@ pub fn parse_state_model(src: &str) -> Result<CompiledStateModel, String> {
     Ok(CompiledStateModel {
         name,
         max_states,
+        consts: declared_consts,
+        enums: declared_enums,
         vars: env.vars,
         init_slots,
         steps,
@@ -1178,7 +1188,10 @@ mod tests {
         let m_steal = parse_state_model(&steal).expect("parse steal");
         let v_steal = check_state_model(&m_steal).expect_err("STEAL must fail");
         let msg_steal = format_model_violation(&v_steal);
-        assert!(msg_steal.contains("power_loss"), "got: {msg_steal}");
+        assert!(
+            msg_steal.contains("power_loss") || msg_steal.contains("abort"),
+            "got: {msg_steal}"
+        );
 
         // 2. Bug A: stray empty-commit accepted when has_pending == 1 (simulated by dropping valid_empty check)
         //    More directly: inject a torn empty-commit WAL bug where commit with val=0 drops pending ops,

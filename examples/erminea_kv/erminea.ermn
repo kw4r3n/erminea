@@ -3,4 +3,4 @@
   (lens_c "spec/kv_wire.lens.ermn" (out "generated/kv_wire.h"))
   (host_c "spec/kv_page.spec.ermn" (out "generated/kv_page.h"))
   (ctrl_c "spec/kv_tx.ctrl.ermn" (out "generated/kv_tx_ctrl.h"))
-  (model "spec/kv_recovery.model.ermn"))
+  (model "spec/kv_recovery.model.ermn" (out "generated/kv_recovery_model.h")))

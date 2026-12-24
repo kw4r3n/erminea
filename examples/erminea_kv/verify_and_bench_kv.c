@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "erminea_kv.h"
+#include "generated/kv_recovery_model.h"
 
 #define CHECK(expr)                                                                     \
     do {                                                                                \
@@ -511,10 +512,250 @@ static void bench_kv(void) {
 #endif
 }
 
+static bool kv_bisim_match_val(const uint8_t *pg, uint32_t voff, uint32_t vlen, uint8_t pst, int32_t exp_val) {
+    if (exp_val == 0) return pst == KV_PAGE_ST_NOT_FOUND;
+    if (pst != KV_PAGE_ST_OK || vlen != 2u) return false;
+    const uint8_t *exp_bytes = (exp_val == 1) ? (const uint8_t *)"v1" : (const uint8_t *)"v2";
+    return pg[voff] == exp_bytes[0] && pg[voff + 1u] == exp_bytes[1];
+}
+
+typedef struct KvBisimCtx {
+    bool inject_skip_flush_bug;
+} KvBisimCtx;
+
+static bool kv_bisim_init(void *u, void *p, char *err, size_t err_cap) {
+    (void)u;
+    ErmineaKv *kv = (ErmineaKv *)p;
+    if (erminea_kv_format(kv, 1u) != ERMINEA_KV_OK) {
+        (void)kv_recovery_model_append_str(err, err_cap, 0u, "format failed");
+        return false;
+    }
+    return true;
+}
+
+static void kv_bisim_clone(void *u, void *dst_p, const void *src_p) {
+    (void)u;
+    ErmineaKv *dst = (ErmineaKv *)dst_p;
+    const ErmineaKv *src = (const ErmineaKv *)src_p;
+    memcpy(dst, src, offsetof(ErmineaKv, pending_off));
+    memcpy(dst->disk, src->disk, ERMINEA_KV_SB_BYTES + KV_PAGE_PAGE_BYTES);
+    memcpy(dst->stage, src->stage, KV_PAGE_PAGE_BYTES);
+    if (src->wal_len > 0u) {
+        memcpy(dst->wal, src->wal, src->wal_len);
+    }
+}
+
+static bool kv_bisim_apply(
+    void *u,
+    void *p,
+    const KvRecoveryAction *act,
+    const KvRecoveryModelState *pre,
+    const KvRecoveryModelState *post,
+    char *err,
+    size_t err_cap
+) {
+    (void)pre;
+    (void)post;
+    KvBisimCtx *ctx = (KvBisimCtx *)u;
+    ErmineaKv *kv = (ErmineaKv *)p;
+    static const uint8_t k0[2] = { 'k', '0' };
+    static const uint8_t v1[2] = { 'v', '1' };
+    static const uint8_t v2[2] = { 'v', '2' };
+    ErmineaKvStatus st = ERMINEA_KV_OK;
+    switch (act->kind) {
+        case KV_RECOVERY_STEP_BEGIN_WRITE:
+            st = erminea_kv_begin_write(kv);
+            break;
+        case KV_RECOVERY_STEP_PUT: {
+            const uint8_t *vp = (act->args[0] == 1) ? v1 : v2;
+            st = erminea_kv_put(kv, k0, 2u, vp, 2u);
+            break;
+        }
+        case KV_RECOVERY_STEP_DELETE:
+            st = erminea_kv_delete(kv, k0, 2u);
+            break;
+        case KV_RECOVERY_STEP_COMMIT:
+            st = erminea_kv_commit_wal_only(kv);
+            break;
+        case KV_RECOVERY_STEP_FLUSH_DISK:
+            if (!ctx->inject_skip_flush_bug) {
+                erminea_kv_flush_stage_to_disk(kv);
+            }
+            break;
+        case KV_RECOVERY_STEP_ABORT:
+            st = erminea_kv_abort_write(kv);
+            break;
+        case KV_RECOVERY_STEP_CHECKPOINT:
+            st = erminea_kv_checkpoint(kv);
+            break;
+        case KV_RECOVERY_STEP_POWER_LOSS:
+            /* Wipe all volatile RAM state while preserving durable disk + wal + wal_len. */
+            memset(&kv->ctrl, 0, sizeof(kv->ctrl));
+            memset(&kv->env, 0, sizeof(kv->env));
+            kv->page_count = 0u;
+            kv->checkpoint_lsn = 0ull;
+            kv->next_lsn = 0ull;
+            kv->next_tx_id = 0u;
+            kv->active_tx_id = 0u;
+            kv->active_tx_ops = 0u;
+            kv->tx_saved_wal_len = 0u;
+            kv->tx_saved_next_lsn = 0ull;
+            memset(kv->stage, 0, KV_PAGE_PAGE_BYTES);
+            break;
+        case KV_RECOVERY_STEP_MOUNT:
+            st = erminea_kv_mount(kv, NULL, NULL);
+            break;
+    }
+    if (st != ERMINEA_KV_OK) {
+        (void)kv_recovery_model_append_str(err, err_cap, 0u, "apply action returned error");
+        return false;
+    }
+    return true;
+}
+
+static bool kv_bisim_check(
+    void *u,
+    void *p,
+    const KvRecoveryModelState *exp,
+    char *err,
+    size_t err_cap
+) {
+    (void)u;
+    ErmineaKv *kv = (ErmineaKv *)p;
+    static const uint8_t k0[2] = { 'k', '0' };
+
+    /* 1. Durable superblock + durable disk page 0 must match in every state (including Crashed). */
+    KvWireSuperblock sb;
+    if (kv_wire_superblock_parse_exact(kv->disk, ERMINEA_KV_SB_BYTES, &sb) != KV_WIRE_LENS_OK) {
+        (void)kv_recovery_model_append_str(err, err_cap, 0u, "superblock parse failed");
+        return false;
+    }
+    if (sb.checkpoint_lsn != (uint64_t)exp->checkpoint_lsn) {
+        (void)kv_recovery_model_append_str(err, err_cap, 0u, "durable checkpoint_lsn mismatch");
+        return false;
+    }
+    const uint8_t *dpg = kv->disk + ERMINEA_KV_SB_BYTES;
+    uint32_t d_lsn = kv_wire_lens_read_u32_le(dpg + 12u);
+    if (d_lsn != (uint32_t)exp->disk_lsn) {
+        (void)kv_recovery_model_append_str(err, err_cap, 0u, "durable disk_lsn mismatch");
+        return false;
+    }
+    uint32_t d_idx = 0u, d_off = 0u, d_len = 0u;
+    uint8_t d_pst = KV_PAGE_ST_CORRUPT;
+    if (!kv_page_try_page_find_slot(dpg, KV_PAGE_PAGE_BYTES, k0, 2u, &d_idx, &d_off, &d_len, &d_pst) ||
+        !kv_bisim_match_val(dpg, d_off, d_len, d_pst, exp->disk_val)) {
+        (void)kv_recovery_model_append_str(err, err_cap, 0u, "durable disk_val mismatch");
+        return false;
+    }
+
+    if (exp->phase == KV_RECOVERY_PHASE_CRASHED) {
+        if (kv->page_count != 0u) {
+            (void)kv_recovery_model_append_str(err, err_cap, 0u, "volatile page_count survived power_loss");
+            return false;
+        }
+        return true;
+    }
+
+    const kv_tx_policy_t *pol = kv_tx_policy(&kv->ctrl, &kv->env);
+    if (exp->phase == KV_RECOVERY_PHASE_CLOSED) {
+        if (pol->readable || pol->writable) {
+            (void)kv_recovery_model_append_str(err, err_cap, 0u, "Closed phase must not be readable/writable");
+            return false;
+        }
+        return true;
+    }
+
+    if (exp->phase == KV_RECOVERY_PHASE_WRITING) {
+        if (!pol->readable || !pol->writable) {
+            (void)kv_recovery_model_append_str(err, err_cap, 0u, "Writing phase policy mismatch");
+            return false;
+        }
+    } else {
+        if (!pol->readable || pol->writable) {
+            (void)kv_recovery_model_append_str(err, err_cap, 0u, "Idle/Committing phase policy mismatch");
+            return false;
+        }
+    }
+
+    if (kv->next_lsn != (uint64_t)exp->next_lsn || kv->next_tx_id != (uint32_t)exp->next_tx) {
+        (void)kv_recovery_model_append_str(err, err_cap, 0u, "next_lsn or next_tx mismatch");
+        return false;
+    }
+    const uint8_t *spg = erminea_kv_page_cptr(kv, 0u);
+    if (kv_wire_lens_read_u32_le(spg + 12u) != (uint32_t)exp->stage_lsn) {
+        (void)kv_recovery_model_append_str(err, err_cap, 0u, "stage_lsn mismatch");
+        return false;
+    }
+
+    bool opened_read = false;
+    if (exp->phase != KV_RECOVERY_PHASE_WRITING) {
+        if (erminea_kv_begin_read(kv) != ERMINEA_KV_OK) {
+            (void)kv_recovery_model_append_str(err, err_cap, 0u, "begin_read failed");
+            return false;
+        }
+        opened_read = true;
+    }
+    KvWireSlice got;
+    ErmineaKvStatus gst = erminea_kv_get(kv, k0, 2u, &got);
+    bool val_ok = false;
+    if (exp->stage_val == 0) {
+        val_ok = (gst == ERMINEA_KV_NOT_FOUND);
+    } else if (gst == ERMINEA_KV_OK && got.len == 2u && got.ptr != NULL) {
+        const uint8_t *ev = (exp->stage_val == 1) ? (const uint8_t *)"v1" : (const uint8_t *)"v2";
+        val_ok = (got.ptr[0] == ev[0] && got.ptr[1] == ev[1]);
+    }
+    if (opened_read) {
+        if (erminea_kv_end_read(kv) != ERMINEA_KV_OK) {
+            (void)kv_recovery_model_append_str(err, err_cap, 0u, "end_read failed");
+            return false;
+        }
+    }
+    if (!val_ok) {
+        (void)kv_recovery_model_append_str(err, err_cap, 0u, "stage_val via erminea_kv_get mismatch");
+        return false;
+    }
+    return true;
+}
+
+static void verify_model_bisimulation(void) {
+    static KvRecoveryModelArena arena;
+    static KvRecoveryConformanceReport rep;
+    static ErmineaKv scratch;
+    static ErmineaKv stack_kvs[24];
+    void *stack_ptrs[24];
+    for (uint32_t i = 0u; i < 24u; ++i) stack_ptrs[i] = &stack_kvs[i];
+
+    KvBisimCtx ok_ctx = { false };
+    KvRecoveryConformanceAdapter adapter = {
+        &ok_ctx, &scratch, stack_ptrs, 24u,
+        kv_bisim_init, kv_bisim_clone, kv_bisim_apply, kv_bisim_check
+    };
+    if (!kv_recovery_model_run_conformance(&arena, &adapter, &rep)) {
+        fprintf(stderr, "BISIM FAILED at state=%u action=%s detail=%s trace=%s\n",
+                rep.failed_state_idx,
+                rep.failed_action ? rep.failed_action : "(none)",
+                rep.detail,
+                rep.shortest_trace);
+        abort();
+    }
+    CHECK(rep.ok && rep.reachable_states > 10000u && rep.transitions_checked > 50000ull);
+    uint32_t ok_states = rep.reachable_states;
+    uint64_t ok_trans = rep.transitions_checked;
+
+    /* Negative test: skipping disk flush must be caught with shortest BFS trace. */
+    KvBisimCtx bad_ctx = { true };
+    adapter.user_ctx = &bad_ctx;
+    CHECK(!kv_recovery_model_run_conformance(&arena, &adapter, &rep));
+    CHECK(rep.shortest_trace[0] != '\0');
+    printf("[KV BISIM]      OK | states=%u transitions=%llu | negative drift caught (%s)\n",
+           ok_states, (unsigned long long)ok_trans, rep.shortest_trace);
+}
+
 int main(void) {
     verify_fuzz_and_recovery();
     verify_ctrl_holds_and_preempt();
     verify_glue_regressions();
+    verify_model_bisimulation();
     bench_kv();
     return 0;
 }
