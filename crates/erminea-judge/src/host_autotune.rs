@@ -230,10 +230,7 @@ fn execute_host_autotune(
         let win_hdr = emit_host_protocol_c11_header(spec, &winner.schedule);
         write_file_with_parent(hdr_p, &win_hdr, "emitting header")?;
         if let Some(bcmd) = opts.build_cmd {
-            let bout = Command::new("/bin/sh")
-                .arg("-c")
-                .arg(bcmd)
-                .output()
+            let bout = run_shell_command(bcmd)
                 .map_err(|e| format!("failed spawning final `--build-cmd`: {e}"))?;
             if !bout.status.success() {
                 return Err(format!(
@@ -598,10 +595,7 @@ fn benchmark_candidates_external(
             write_file_with_parent(header_out, &hdr, "writing")?;
 
             if let Some(bcmd) = build_cmd {
-                let bout = Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(bcmd)
-                    .output()
+                let bout = run_shell_command(bcmd)
                     .map_err(|e| format!("failed spawning `--build-cmd`: {e}"))?;
                 if !bout.status.success() {
                     return Err(format!(
@@ -615,10 +609,7 @@ fn benchmark_candidates_external(
             let mut samples = Vec::with_capacity(trials);
             let mut last_chk = None;
             for _ in 0..trials {
-                let output = Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(bench_cmd)
-                    .output()
+                let output = run_shell_command(bench_cmd)
                     .map_err(|e| format!("failed spawning `--bench-cmd`: {e}"))?;
                 if !output.status.success() {
                     return Err(format!(
@@ -662,6 +653,17 @@ fn benchmark_candidates_external(
         }
     }
     run
+}
+
+fn run_shell_command(cmd_str: &str) -> std::io::Result<std::process::Output> {
+    #[cfg(unix)]
+    {
+        Command::new("/bin/sh").arg("-c").arg(cmd_str).output()
+    }
+    #[cfg(windows)]
+    {
+        Command::new("cmd").arg("/C").arg(cmd_str).output()
+    }
 }
 
 fn parse_metric_line(stdout: &str, key: &str) -> Option<f64> {
@@ -710,12 +712,16 @@ pub fn benchmark_candidates_synthetic(
         fs::write(&hdr_path, &hdr)
             .map_err(|e| format!("failed writing `{hdr_path:?}`: {e}"))?;
 
-        let bin_path: PathBuf = tmp_dir.join(format!("bench_bin_{ci}"));
+        let bin_path: PathBuf = tmp_dir.join(format!("bench_bin_{ci}{}", std::env::consts::EXE_SUFFIX));
         let status = Command::new("clang")
             .args([
                 "-std=c11",
                 "-O2",
-                "-march=native",
+                if cfg!(target_arch = "aarch64") {
+                    "-mcpu=native"
+                } else {
+                    "-march=native"
+                },
                 "-DNDEBUG",
                 "-Wall",
                 "-Wextra",
@@ -912,11 +918,12 @@ fn generate_single_owner_synthetic_c(
     let iters = (4_000_000usize / n_elems.max(1)).clamp(50, 4000);
 
     let mut c = String::with_capacity(8192);
-    c.push_str("#define _POSIX_C_SOURCE 200809L\n");
-    c.push_str("#include <stdio.h>\n#include <string.h>\n#include <time.h>\n#include \"candidate_host.h\"\n\n");
+    c.push_str("#ifndef _WIN32\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
+    c.push_str("#include <stdio.h>\n#include <string.h>\n#ifdef _WIN32\n#include <windows.h>\n#else\n#include <time.h>\n#endif\n#include \"candidate_host.h\"\n\n");
     c.push_str("static inline uint64_t now_ns(void) {\n");
+    c.push_str("#ifdef _WIN32\n    LARGE_INTEGER freq, cnt;\n    QueryPerformanceFrequency(&freq);\n    QueryPerformanceCounter(&cnt);\n    return (uint64_t)((double)cnt.QuadPart * 1000000000.0 / (double)freq.QuadPart);\n#else\n");
     c.push_str("    struct timespec ts;\n    clock_gettime(CLOCK_MONOTONIC, &ts);\n");
-    c.push_str("    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;\n}\n\n");
+    c.push_str("    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;\n#endif\n}\n\n");
 
     let proto_extra_tbl = spec
         .protocol
@@ -1208,11 +1215,12 @@ fn generate_protocol_synthetic_c(spec: &HostSpecModule) -> Result<String, String
     let tname = &tbl.name;
     let cap = tbl.cap.max(1);
     let mut c = String::with_capacity(4096);
-    c.push_str("#define _POSIX_C_SOURCE 200809L\n");
-    c.push_str("#include <stdio.h>\n#include <string.h>\n#include <time.h>\n#include \"candidate_host.h\"\n\n");
+    c.push_str("#ifndef _WIN32\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
+    c.push_str("#include <stdio.h>\n#include <string.h>\n#ifdef _WIN32\n#include <windows.h>\n#else\n#include <time.h>\n#endif\n#include \"candidate_host.h\"\n\n");
     c.push_str("static inline uint64_t now_ns(void) {\n");
+    c.push_str("#ifdef _WIN32\n    LARGE_INTEGER freq, cnt;\n    QueryPerformanceFrequency(&freq);\n    QueryPerformanceCounter(&cnt);\n    return (uint64_t)((double)cnt.QuadPart * 1000000000.0 / (double)freq.QuadPart);\n#else\n");
     c.push_str("    struct timespec ts;\n    clock_gettime(CLOCK_MONOTONIC, &ts);\n");
-    c.push_str("    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;\n}\n\n");
+    c.push_str("    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;\n#endif\n}\n\n");
     let _ = writeln!(c, "static {tname} g_ring;");
     c.push_str("int main(void) {\n");
     let _ = writeln!(c, "    {prefix}_init(&g_ring);");

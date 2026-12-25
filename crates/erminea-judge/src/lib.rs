@@ -37,7 +37,7 @@ pub use smt_gen::{
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -241,6 +241,14 @@ pub fn resolve_erminea_cache_dir() -> PathBuf {
     PathBuf::from(".erminea-cache")
 }
 
+fn push_exe_variants(out: &mut Vec<PathBuf>, dir: &Path, bin_name: &str) {
+    let suffix = env::consts::EXE_SUFFIX;
+    if !suffix.is_empty() && !bin_name.ends_with(suffix) {
+        out.push(dir.join(format!("{bin_name}{suffix}")));
+    }
+    out.push(dir.join(bin_name));
+}
+
 fn solver_candidates(env_key: &str, bin_name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(explicit) = env::var(env_key) {
@@ -250,14 +258,18 @@ fn solver_candidates(env_key: &str, bin_name: &str) -> Vec<PathBuf> {
     }
     if let Some(paths) = env::var_os("PATH") {
         for dir in env::split_paths(&paths) {
-            out.push(dir.join(bin_name));
+            push_exe_variants(&mut out, &dir, bin_name);
         }
     }
-    if let Ok(home) = env::var("HOME") {
-        out.push(PathBuf::from(home).join(".local/bin").join(bin_name));
+    if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE")) {
+        push_exe_variants(&mut out, &PathBuf::from(home).join(".local/bin"), bin_name);
     }
-    out.push(resolve_erminea_cache_dir().join("tools/bin").join(bin_name));
-    out.push(PathBuf::from("/usr/bin").join(bin_name));
+    push_exe_variants(
+        &mut out,
+        &resolve_erminea_cache_dir().join("tools/bin"),
+        bin_name,
+    );
+    push_exe_variants(&mut out, Path::new("/usr/bin"), bin_name);
     out
 }
 
@@ -265,6 +277,7 @@ fn find_solver(env_key: &str, bin_name: &str) -> Option<(PathBuf, String)> {
     type SolverCacheKey = (
         String,
         String,
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
@@ -278,6 +291,7 @@ fn find_solver(env_key: &str, bin_name: &str) -> Option<(PathBuf, String)> {
         env::var(env_key).ok(),
         env::var("PATH").ok(),
         env::var("HOME").ok(),
+        env::var("USERPROFILE").ok(),
         env::var("ERMINEA_CACHE_DIR").ok(),
     );
     let cache = SOLVER_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));

@@ -9,7 +9,7 @@ Contributions to Erminea are welcome. Read the architectural invariants in [AGEN
 Match the CI environment defined in [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
 - Rust stable (`cargo` and `rustc`)
-- `bitwuzla` `0.11.1` (static Linux x86_64 release or system install)
+- `bitwuzla` `0.11.1` (official static release binaries for Linux, macOS, or Windows, or a system install)
 - `clang` (for C11 and C++17 single-header builds and sanitizer tests)
 - Optional tools `mlir-opt`, `mlir-translate`, and a Vulkan 1.3 ICD when running data-parallel CPU/GPU bundles or `erminea judge`
 

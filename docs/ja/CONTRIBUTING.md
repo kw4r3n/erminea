@@ -9,7 +9,7 @@ Erminea へのコントリビューションを歓迎する。変更前に [AGEN
 CI（[.github/workflows/ci.yml](../../.github/workflows/ci.yml)）と同一の構成で開発する。
 
 - Rust stable（`cargo`、`rustc`）
-- `bitwuzla` `0.11.1`（静的 Linux x86_64 バイナリ、またはシステム導入）
+- `bitwuzla` `0.11.1`（公式の Linux / macOS / Windows 向け静的バイナリ、またはシステム導入）
 - `clang`（C11/C++17 単一ヘッダおよびサニタイザテスト用）
 - 任意: `mlir-opt`、`mlir-translate`、Vulkan 1.3 ICD（データ並列 CPU/GPU バンドルや `judge` を実行する場合）
 

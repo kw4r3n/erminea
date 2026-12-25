@@ -616,6 +616,7 @@ fn open_vulkan_loader_and_instance() -> Result<(DynLib, PfnGetInstanceProcAddr, 
         .or_else(|_| DynLib::open_cstr(c"libvulkan.so"))
         .or_else(|_| DynLib::open_cstr(c"libvulkan.1.dylib"))
         .or_else(|_| DynLib::open_cstr(c"libMoltenVK.dylib"))
+        .or_else(|_| DynLib::open_cstr(c"vulkan-1.dll"))
         .map_err(|e| format!("libvulkan loader not found: {e}"))?;
 
     let gipa_raw = lib.get_raw("vkGetInstanceProcAddr")?;

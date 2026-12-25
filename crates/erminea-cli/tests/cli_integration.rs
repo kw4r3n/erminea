@@ -592,16 +592,15 @@ fn host_proc_proves_and_executes_c11_across_aos_soa_and_groups() {
     for cand in &cands {
         let hdr = host_proto_c::emit_host_protocol_c11_header(&hspec, cand);
         fs::write(tmp_dir.join("test_proc_host.h"), &hdr).unwrap();
-        let bin = tmp_dir.join("driver_bin");
-        let st = std::process::Command::new("clang")
-            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I"])
+        let bin = common::exe_path(&tmp_dir, "driver_bin");
+        let mut cc = std::process::Command::new("clang");
+        cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I"])
             .arg(&tmp_dir)
-            .arg(&c_path)
-            .arg("-lm")
-            .arg("-o")
-            .arg(&bin)
-            .status()
-            .unwrap();
+            .arg(&c_path);
+        if cfg!(not(windows)) {
+            cc.arg("-lm");
+        }
+        let st = cc.arg("-o").arg(&bin).status().unwrap();
         assert!(st.success(), "clang failed for layout `{}`", cand.name);
         let out = std::process::Command::new(&bin).output().unwrap();
         assert!(out.status.success());
@@ -772,7 +771,7 @@ fn host_proc_writes_roundtrip_copy_fill_and_modular_calls_prove_and_run() {
         }
     "#;
     let c_path = tmp_dir.join("driver.c");
-    let bin_path = tmp_dir.join("driver_bin");
+    let bin_path = common::exe_path(&tmp_dir, "driver_bin");
     fs::write(&c_path, driver).unwrap();
     let st = std::process::Command::new("clang")
         .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I"])
@@ -949,7 +948,7 @@ fn host_proc_out_scalar_multi_output_and_forwarding_prove_and_run_c11() {
         }
     "#;
     let c_path = tmp_dir.join("driver.c");
-    let bin_path = tmp_dir.join("driver_bin");
+    let bin_path = common::exe_path(&tmp_dir, "driver_bin");
     fs::write(&c_path, driver).unwrap();
     let st = std::process::Command::new("clang")
         .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I"])
@@ -1092,7 +1091,7 @@ fn erminea_init_scaffolds_proves_compiles_and_runs_cleanly() {
     let hdr = host_proto_c::emit_host_protocol_c11_header(&spec, &sched);
     fs::write(tmp_dir.join("generated/packet_cache_host.h"), &hdr).unwrap();
 
-    let bin_path = tmp_dir.join("build_app");
+    let bin_path = common::exe_path(&tmp_dir, "build_app");
     let st = std::process::Command::new("clang")
         .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(tmp_dir.join("src/main.c"))
@@ -1212,7 +1211,7 @@ fn char_literals_named_consts_and_slice_string_predicates_prove_and_run_c11() {
         }
     "#;
     fs::write(tmp_dir.join("main.c"), c_main).unwrap();
-    let bin = tmp_dir.join("app");
+    let bin = common::exe_path(&tmp_dir, "app");
     let st = std::process::Command::new("clang")
         .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(tmp_dir.join("main.c"))

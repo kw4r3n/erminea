@@ -157,6 +157,14 @@ pub struct MlirToolchain {
     pub clang: PathBuf,
 }
 
+fn push_exe_variants(out: &mut Vec<PathBuf>, dir: &Path, bin_name: &str) {
+    let suffix = env::consts::EXE_SUFFIX;
+    if !suffix.is_empty() && !bin_name.ends_with(suffix) {
+        out.push(dir.join(format!("{bin_name}{suffix}")));
+    }
+    out.push(dir.join(bin_name));
+}
+
 fn candidate_paths(env_key: &str, bin_name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(explicit) = env::var(env_key) {
@@ -166,14 +174,14 @@ fn candidate_paths(env_key: &str, bin_name: &str) -> Vec<PathBuf> {
     }
     if let Some(paths) = env::var_os("PATH") {
         for dir in env::split_paths(&paths) {
-            out.push(dir.join(bin_name));
+            push_exe_variants(&mut out, &dir, bin_name);
         }
     }
-    if let Ok(home) = env::var("HOME") {
-        out.push(PathBuf::from(home).join(".local/bin").join(bin_name));
+    if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE")) {
+        push_exe_variants(&mut out, &PathBuf::from(home).join(".local/bin"), bin_name);
     }
-    out.push(PathBuf::from("/opt/rocm/lib/llvm/bin").join(bin_name));
-    out.push(PathBuf::from("/usr/bin").join(bin_name));
+    push_exe_variants(&mut out, Path::new("/opt/rocm/lib/llvm/bin"), bin_name);
+    push_exe_variants(&mut out, Path::new("/usr/bin"), bin_name);
     out
 }
 
@@ -331,7 +339,11 @@ impl MlirToolchain {
             let mut cmd = Command::new(&self.clang);
             cmd.arg("-O3");
             if let Some(arch) = march {
-                cmd.arg(format!("-march={arch}"));
+                if arch == "native" && cfg!(target_arch = "aarch64") {
+                    cmd.arg("-mcpu=native");
+                } else {
+                    cmd.arg(format!("-march={arch}"));
+                }
             }
             let clang_out = cmd
                 .args(["-c", "-fPIC", "-Wno-override-module"])
@@ -649,7 +661,11 @@ i32 erminea_wasm_dispatch({col_params_str}, u32 capacity, u32 out_off) {{
             let mut cmd = Command::new(&self.clang);
             cmd.arg("-O3");
             if let Some(arch) = march {
-                cmd.arg(format!("-march={arch}"));
+                if arch == "native" && cfg!(target_arch = "aarch64") {
+                    cmd.arg("-mcpu=native");
+                } else {
+                    cmd.arg(format!("-march={arch}"));
+                }
             }
             let clang_out = cmd
                 .args(["-shared", "-fPIC", "-Wno-override-module"])

@@ -749,19 +749,32 @@ fn render_sched_template(m: &str, tbl: &str) -> String {
 
 fn render_main_c_template(m: &str, tbl: &str) -> String {
     format!(
-        r#"#define _POSIX_C_SOURCE 200809L
+        r#"#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <time.h>
+#endif
 
 #include "../generated/{m}_host.h"
 
 static inline uint64_t now_ns(void) {{
+#ifdef _WIN32
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    return (uint64_t)((double)cnt.QuadPart * 1000000000.0 / (double)freq.QuadPart);
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
 }}
 
 static {tbl} g_table;
@@ -869,7 +882,7 @@ fn render_makefile_template(m: &str) -> String {
     format!(
         r#"ERMINEA ?= erminea
 CC      ?= clang
-CFLAGS       ?= -std=c11 -O2 -march=native -Wall -Wextra -Werror
+CFLAGS       ?= -std=c11 -O2 -Wall -Wextra -Werror
 BENCH_CFLAGS ?= $(CFLAGS) -DNDEBUG
 
 SPEC    := spec/{m}.spec.ermn
