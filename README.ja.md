@@ -6,6 +6,9 @@
 
 Rust ワークスペースの外部 crates.io 依存はゼロ（100% Rust `std` のみ、proc-macro ゼロ）で、128-bit 永続 SMT 証明キャッシュ（`.erminea-cache/`）と組み合わせることで、高速なクリーンビルドと繰り返し検証を維持している。
 
+> [!NOTE]
+> 本リポジトリおよび各ドキュメントは AI を用いて作成されている。記述内容や実装には誤りが含まれ得る点に留意し、利用前に `.ermn` 仕様、`erminea check` による検証結果、および生成コードを必ず確認すること。
+
 ## 主な機能
 
 1. **ホスト層 `AoS ⇄ SoA ⇄ Groups` 分離と C FFI Lease 検証（`prove-host` / `emit-host-c` / `emit-host-wasm`）**:
@@ -74,6 +77,7 @@ erminea sync --check
 
 - [言語・CLI・MCP リファレンス（docs/ja/LANGUAGE_GUIDE.md）](docs/ja/LANGUAGE_GUIDE.md)
 - [設計書 v0（docs/ja/DESIGN-v0.md）](docs/ja/DESIGN-v0.md)
+- [数理的基礎と形式意味論（docs/ja/MATHEMATICAL_FOUNDATIONS.md）](docs/ja/MATHEMATICAL_FOUNDATIONS.md)
 - [サーフェス構文 RFC（docs/ja/RFC-surface-syntax.md）](docs/ja/RFC-surface-syntax.md)
 - [ホスト制御プレーン RFC（docs/ja/RFC-host-control-hsm.md）](docs/ja/RFC-host-control-hsm.md)
 - [有界・商レンズ RFC（docs/ja/RFC-quotient-lens.md）](docs/ja/RFC-quotient-lens.md)

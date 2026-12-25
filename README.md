@@ -6,6 +6,9 @@ English | [日本語](README.ja.md)
 
 The Rust workspace has zero external `crates.io` dependencies (100% pure `std`, zero proc-macros). Combined with a 128-bit persistent SMT proof cache (`.erminea-cache/`), clean builds and repeated verification stay fast.
 
+> [!NOTE]
+> AI was used to create this repository and its documentation. Keep in mind that descriptions and code may contain errors, and review `.ermn` specifications, `erminea check` results, and generated code before relying on them.
+
 ## Core capabilities
 
 1. **Host `AoS`, `SoA`, and `groups` layout separation and C FFI lease proofs (`prove-host`, `emit-host-c`, `emit-host-wasm`).**
@@ -74,6 +77,7 @@ erminea sync --check
 
 - [Language, CLI, and MCP reference (docs/LANGUAGE_GUIDE.md)](docs/LANGUAGE_GUIDE.md)
 - [Design document v0 (docs/DESIGN-v0.md)](docs/DESIGN-v0.md)
+- [Mathematical foundations and formal semantics (docs/MATHEMATICAL_FOUNDATIONS.md)](docs/MATHEMATICAL_FOUNDATIONS.md)
 - [Surface syntax RFC (docs/RFC-surface-syntax.md)](docs/RFC-surface-syntax.md)
 - [Host control plane RFC (docs/RFC-host-control-hsm.md)](docs/RFC-host-control-hsm.md)
 - [Bounded quotient-lens RFC (docs/RFC-quotient-lens.md)](docs/RFC-quotient-lens.md)

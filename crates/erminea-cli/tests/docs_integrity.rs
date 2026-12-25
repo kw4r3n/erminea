@@ -9,6 +9,7 @@ const BILINGUAL_PAIRS: &[(&str, &str)] = &[
     ("CONTRIBUTING.md", "docs/ja/CONTRIBUTING.md"),
     ("SECURITY.md", "docs/ja/SECURITY.md"),
     ("docs/DESIGN-v0.md", "docs/ja/DESIGN-v0.md"),
+    ("docs/MATHEMATICAL_FOUNDATIONS.md", "docs/ja/MATHEMATICAL_FOUNDATIONS.md"),
     ("docs/LANGUAGE_GUIDE.md", "docs/ja/LANGUAGE_GUIDE.md"),
     ("docs/RFC-surface-syntax.md", "docs/ja/RFC-surface-syntax.md"),
     ("docs/RFC-host-control-hsm.md", "docs/ja/RFC-host-control-hsm.md"),
