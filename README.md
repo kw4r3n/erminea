@@ -1,46 +1,90 @@
 # Erminea
 
-**Erminea**（CLI: `erminea`、仕様拡張子: `.ermn` / 後方互換 `.sexp`；学名 *Mustela erminea*［オコジョ］由来）は、人間と AI が監査・合成する**純粋仕様・離散状態不変条件・C FFI ホスト Lease & `AoS ⇄ SoA` 物理レイアウト分離層**と、シリコンの物理限界（Roofline）まで変形し尽くす**異種計算スケジュール層（MLIR / WGSL / C11 単一ヘッダ）**を分離し、その間を **Bitwuzla SMT 形式証明（`QF_BV` / `QF_BVFP` / `QF_ABVFP`）と実機計測**で繋ぐゼロ依存コンパイラ・検証基盤です。
+English | [日本語](README.ja.md)
 
-外部 crates.io 依存を **完全にゼロ（100% Rust `std` のみ・proc-macro ゼロ）** に保っており、128-bit 永続 SMT 証明キャッシュ（`.erminea-cache/`）と `mold` リンカにより、全 121 テストのワークスペース検証が約 **1.4 秒**で完了します。
+**Erminea** (CLI: `erminea`, extensions: `.ermn` and legacy `.sexp`, named after *Mustela erminea*) is a zero-dependency compiler and verifier that separates human-audited specifications (state invariants, C FFI host leases, and `AoS` to `SoA` layouts) from hardware-tuned schedules (single-header C11, MLIR, Vulkan SPIR-V, Wasm SIMD128, and WebGPU WGSL). Bitwuzla SMT proofs (`QF_BV`, `QF_ABV`, and `QF_ABVFP`), explicit-state BFS model checking, and hardware measurements connect the two layers.
 
-## 主要機能
+The Rust workspace has zero external `crates.io` dependencies (100% pure `std`, zero proc-macros). Combined with a 128-bit persistent SMT proof cache (`.erminea-cache/`), clean builds and repeated verification stay fast.
 
-1. **ホスト層 `AoS ⇄ SoA ⇄ Groups` 物理メモリ分離 & C FFI Lease 検証（`erminea prove-host` / `emit-host-c` / `emit-host-wasm`）**:
-   - **マルチスレッド非同期リング & C FFI Lease（`(protocol ...)`）**: `(context ... (forbid alloc lock syscall))` によるスレッド実行制約、`(lease ... (pin buf len) (c_abi "..."))` による生ポインタ固定期間の排他性、古い世代の自動回収（`ERMN_STEP_STALE_RECLAIMED`）、および無制限帰納安全性・デッドロックフリー性を Bitwuzla `QF_BV` で証明し、`<stdatomic.h>` + `alignas(64)` 単一ヘッダ C11 を生成します。
-   - **単一スレッド超ホットパス向けゼロ Atomic レイアウト分離（`(single_owner ...)`）**: `(protocol ...)` と同一 `host_spec` 内に共存可能で、`u8`/`u16`/`i16`/`u32`/`i32`/`u64`/`f32` カラム群（固定 `(cap N)` および `(cap dynamic)`）、`(include ...)`、`(enum ...)`、`(bitflags ...)`、`{ let x = ... in ... }`、`abs`/`clamp`/`(match ...)` に対応します。C11 単一ヘッダ（`emit-host-c`）および Wasm SIMD128 + ES Module（`emit-host-wasm`）へ出力できます。
-2. **3 階層段階的検証（`proved` / `(bounded N)` / `assumed`）+ 仕様プローブ & 開発ツール（`probe` / `fmt` / `mcp`）**:
-   - `(action ...)` ごとに完全証明 `proved`・有界検査 `(bounded N)`・外部 C 境界 `assumed`（`#ifndef NDEBUG` 実行時 `ensures` アサーション自動生成 + `--lock-assumed` / `--forbid-assumed`）を指定可能です。
-   - `erminea probe <spec>` で空虚な `requires`・制約不足 `ensures`・決定性を SMT 検出し、`erminea fmt` でコメント・`{ ... }` を保持したまま正規 AST 等価性付きで整形します。
-   - `erminea mcp` は `Content-Length:` / 改行区切りの両フレームを自動判定するゼロ依存 JSON-RPC 2.0 MCP サーバーです。主要コマンドは `--json` 出力に対応します。
-3. **128-bit コンテンツハッシュ SMT 証明キャッシュ（`.erminea-cache/smt_proof_cache.tsv`）**:
-   - ソルバ種別・バージョン・SMT2 クエリの 128-bit ハッシュをキーに `unsat` 証明義務を永続キャッシュし、26 アクション規模の `QF_ABVFP` 検証を `11.3 s` → **`~39 ms`** へ短縮します（`ERMINEA_NO_CACHE=1` で無効化）。
-4. **マルチ環境ゼロコピー配布バンドル & パイプライン（`erminea emit-bundle`）**:
-   - C11 単一ヘッダ ABI（`erminea_rt.h` + `<spec>_bundle.h`）、外部インポートゼロの WebAssembly `simd128`（`.wasm` + `_wasm.mjs`）、および Zero-Readback WebGPU Compute WGSL（`.wgsl` + `_webgpu.mjs`；3 パス `scan_wg_local`/`spine`/`scatter` 統一）を一括出力します。
-   - `u8`/`u16`/`i16` カーネルカラム、`unpack_u8`/`pack_u8x4`、複数出力 `(reduce ...)`、`(kernel_template ...)` / `(instantiate_kernel ...)`、および `(pipeline ...)` ランナー生成に対応し、`autotune-host` は複数試行の **中央値 + IQR（四分位範囲）** でジッタ耐性のある最適化を行います。
+## Core capabilities
 
-## クイックスタート
+1. **Host `AoS`, `SoA`, and `groups` layout separation and C FFI lease proofs (`prove-host`, `emit-host-c`, `emit-host-wasm`).**
+   - `(protocol ...)` models `(context ... (forbid alloc lock syscall))` thread rules, `(lease ... (pin buf len) (c_abi "..."))` raw-pointer exclusivity, stale-epoch reclamation (`ERMN_STEP_STALE_RECLAIMED`), inductive safety, and deadlock freedom in Bitwuzla `QF_BV`. It emits a single `<stdatomic.h>` + `alignas(64)` C11 header.
+   - `(single_owner ...)` coexists with `(protocol ...)` in one `host_spec`, supporting fixed `(cap N)` and `(cap dynamic)` tables, `include`, `enum`, `bitflags`, closed `range`, two-state contracts (`old`, `slice_unchanged`), bounded `QF_ABV` `(law ...)` blocks, and 33-bit bounds-proved slice and wire operations. Canonical output is a freestanding C11 single header (`emit-host-c`), paired with Wasm SIMD128 (`emit-host-wasm`).
+2. **Tiered verification, spec probing, formatting, and MCP (`probe`, `fmt`, `check`, `sync`, `mcp`).**
+   - Each discrete `(action ...)` chooses exhaustive `proved`, bounded `(bounded N)`, or external `assumed` (debug `ensures` assertions plus `--lock-assumed` and `--forbid-assumed`).
+   - `erminea probe` detects vacuous `requires`, under-constrained `ensures`, missing write determinism, and pure-helper congruence issues via SMT.
+   - `erminea fmt` preserves comments, blank lines, and `{ ... }` blocks while gating edits on canonical AST equivalence.
+   - `erminea mcp` runs a zero-dependency JSON-RPC 2.0 MCP server auto-detecting `Content-Length:` and newline framing. External shell execution stays disabled unless `--allow-exec` is passed.
+3. **128-bit persistent SMT proof cache (`.erminea-cache/smt_proof_cache.tsv`).**
+   - Caches `unsat` obligations keyed by solver kind, solver version, and a 128-bit hash of each SMT-LIB2 query. Set `ERMINEA_NO_CACHE=1` to bypass the cache.
+4. **Multi-target zero-copy bundles (`emit-bundle`, `autotune`, `autotune-host`).**
+   - Emits C11 ABI (`erminea_rt.h`, `<stem>_bundle.h`, `<stem>_cpu.o`, `lib<stem>_cpu.so`), Vulkan 1.3 SPIR-V (`<stem>_gpu.spv`), zero-import Wasm `simd128` (`<stem>_simd128.wasm` and `<stem>_wasm.mjs`), and two-stage reduction or three-pass scan WebGPU WGSL (`<stem>_gpu.wgsl` and `<stem>_webgpu.mjs`) from one specification.
+   - `autotune-host` ranks physical layouts and loop schedules by multi-trial median and interquartile range (IQR).
+5. **Companion single-header C11 layers (`.ctrl.ermn`, `.lens.ermn`, `.model.ermn`).**
+   - Host control plane (`emit-ctrl-c`) emits orthogonal regions, inherited policy tables, LCA `hold` unwind, `preempt` locks, `watch_key` hooks, and a 64-entry ring trace (`"smt_verified": false`, `structural_static`).
+   - Experimental bounded quotient lenses (`emit-lens-c`) emit `parse`, `emit`, `emit_marked`, `canon`, and `eq` from one spec while proving `QF_ABV` branch disjointness and `quotient` default acceptance.
+   - Experimental crash-recovery state models (`emit-model-c`) separate `durable` and `volatile` state, run explicit-state BFS checking, and emit freestanding C11 all-transition conformance runners.
+
+## Prerequisites
+
+- **Required.** Rust stable (`cargo`), `bitwuzla` (CI pins `0.11.1`), and `clang` for C11 builds and sanitizer tests.
+- **Optional (for data-parallel CPU/GPU bundles).** `mlir-opt`, `mlir-translate`, and a Vulkan 1.3 ICD (`libvulkan.so.1`).
+
+On Arch Linux or CachyOS, run [scripts/setup-toolchain.sh](scripts/setup-toolchain.sh) to install Bitwuzla and the MLIR tools, then run `erminea doctor` to verify detection.
+
+## Quickstart
 
 ```bash
-# 全 121 ワークスペーステスト + release ビルド (警告ゼロ)
-cargo test --workspace && cargo build --release
+# Run all workspace tests and build release binary with warnings denied
+RUSTFLAGS="-D warnings" cargo test --workspace && cargo build --release
 
-# 既存リポジトリへの導入（erminea.ermn 生成 + 検証 + ヘッダ出力を 2 コマンドで完結）
+# Embed erminea.ermn in an existing repository, verify, and emit headers
 erminea init --embed --sync
 erminea sync --check
 
-# ホスト Lease プロトコル & AoS ⇄ SoA C11 生成・実機ベンチマーク
-./examples/host_lease/build_and_run.sh
+# Verify proofs, probes, lenses, models, control specs, and formatting for all examples
+./target/release/erminea check examples --fmt-check
 
-# 離散アクションの --forbid-assumed 厳格証明
-./target/release/erminea prove-actions examples/rhifill_core/rhifill_core.spec.sexp --forbid-assumed
+# Four-layer verified Sans-I/O slotted-page KV engine
+./examples/erminea_kv/build_and_run.sh
+
+# Host lease protocol and AoS vs SoA C11 benchmark
+./examples/host_lease/build_and_run.sh
 ```
 
-設計思想は [docs/DESIGN-v0.md](docs/DESIGN-v0.md)、言語・CLI・MCP リファレンスは [docs/LANGUAGE_GUIDE.md](docs/LANGUAGE_GUIDE.md)、サーフェス構文 RFC は [docs/RFC-surface-syntax.md](docs/RFC-surface-syntax.md)、開発ガードレールは [AGENTS.md](AGENTS.md) を参照してください。
+## Examples (`examples/`)
 
-## ライセンス (License)
+| Directory | Description |
+| :--- | :--- |
+| [examples/erminea_kv](examples/erminea_kv) | Four-layer KV engine combining `.spec.ermn` (slotted-page ops and laws), `.lens.ermn` (wire framing), `.ctrl.ermn` (tx lifecycle), and `.model.ermn` (crash-recovery conformance) |
+| [examples/host_lease](examples/host_lease) | `(protocol ...)` and C FFI lease exclusivity proofs plus `AoS` vs `SoA` physical layout benchmarks |
+| [examples/domain_probes](examples/domain_probes) | Three host-domain probes covering a byte-slice parser, a wire-codec encoder, and a DSP modulation graph |
+| [examples/lens_probes](examples/lens_probes) | Four bounded quotient-lens codecs for CLAP state, WAL frames, VR IPC, and WAV RIFF |
+| [examples/rhifill_core](examples/rhifill_core) | `--forbid-assumed` proofs for terminal emulator pane-split, focus, and session state transitions |
+| [examples/poly_synth](examples/poly_synth) | Polyphonic synth kernels with `QF_BVFP` error bounds across CPU AVX2/AVX-512, Vulkan GPU, and intentional bad-approximation checks |
+| [examples/realtime_demo](examples/realtime_demo) | Real-time SDL3 and PipeWire audio demo embedding `emit-bundle` output |
+| [examples/wasm_demo](examples/wasm_demo) | Zero-import Wasm SIMD128 and browser WebGPU compute (WGSL) verification demo |
+| [examples/gui_demo](examples/gui_demo) | Browser Flexbox GUI demo combining discrete actions and zero-readback WebGPU |
+| [examples/box_layout](examples/box_layout) | Flexbox layout compute kernel spec comparing CPU and GPU schedules |
+| [examples/event_analytics](examples/event_analytics) | Parallel reduction kernel specs for telemetry counting and SLA evaluation |
+| [examples/host_demo](examples/host_demo) | Minimal C host embedding a generated single-header bundle |
 
-Erminea は [MIT License](LICENSE-MIT) と [Apache License, Version 2.0](LICENSE-APACHE) のデュアルライセンス (`MIT OR Apache-2.0`) で提供されます。利用者はいずれかのライセンスを選択できます。
+## Documentation
 
-- **生成コードの扱い**: `erminea` (`emit-host-c`、`emit-bundle`、`emit-host-wasm`) が利用者の `.ermn` / `.sexp` 仕様から生成した出力コードには、Erminea 側からの著作権制限はありません。利用者は任意のライセンスで組み込み・配布できます。
-- **同梱ランタイムヘッダ**: [host/c/erminea_rt.h](host/c/erminea_rt.h) は `MIT OR Apache-2.0` の下で提供されます。
+- [Language, CLI, and MCP reference (docs/LANGUAGE_GUIDE.md)](docs/LANGUAGE_GUIDE.md)
+- [Design document v0 (docs/DESIGN-v0.md)](docs/DESIGN-v0.md)
+- [Surface syntax RFC (docs/RFC-surface-syntax.md)](docs/RFC-surface-syntax.md)
+- [Host control plane RFC (docs/RFC-host-control-hsm.md)](docs/RFC-host-control-hsm.md)
+- [Bounded quotient-lens RFC (docs/RFC-quotient-lens.md)](docs/RFC-quotient-lens.md)
+- [Improvement backlog and ideas (docs/IDEAS.md)](docs/IDEAS.md)
+- [Engineering guardrails (AGENTS.md)](AGENTS.md)
+- [Contributing guide (CONTRIBUTING.md)](CONTRIBUTING.md)
+- [Security policy and trust boundaries (SECURITY.md)](SECURITY.md)
+
+## License
+
+Erminea is dual-licensed under the [MIT License](LICENSE-MIT) and the [Apache License, Version 2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`). You may choose either license.
+
+- **Generated code.** Code emitted by `erminea` (`emit-host-c`, `emit-actions-c`, `emit-ctrl-c`, `emit-lens-c`, `emit-model-c`, `emit-bundle`, and `emit-host-wasm`) from your specifications carries no copyright restriction from Erminea and can be distributed under any license.
+- **Bundled runtime header.** [host/c/erminea_rt.h](host/c/erminea_rt.h) is licensed under `MIT OR Apache-2.0`.

@@ -1,52 +1,54 @@
-# RFC: 1:1 同型サーフェス構文 (`{ ... }` 中置式ブロック) の設計と実装仕様
+# RFC: 1:1 isomorphic surface syntax (`{ ... }` infix blocks)
 
-- **ステータス**: Implemented（`.ermn` S式構造＋`{ ... }` Pratt 中置式ハイブリッドとして実装完了、`erminea canon-sexp` 対応）
-- **作成日**: 2026-12-18（2026-12-20 実装・更新）
-- **対象クレート**: `crates/erminea-spec`, `crates/erminea-cli`
-- **外部依存バジェット**: `0` crates（100% Rust `std` のみ、Clean Release ビルド増分 50 ms 未満）
+English | [日本語](ja/RFC-surface-syntax.md)
 
-## 1. 背景と採用アーキテクチャ（S式トップ構造 × `{ ... }` 1:1 中置数式ブロック）
+- **Status:** Implemented (`.ermn` S-expression structure with `{ ... }` Pratt infix blocks and `erminea canon-sexp`)
+- **Date:** 2026-12-18 (implemented and updated 2026-12-20)
+- **Crates:** `crates/erminea-spec`, `crates/erminea-cli`
+- **External dependency budget:** `0` crates (100% Rust `std`, under 50 ms clean release build overhead)
 
-Erminea（`.ermn`）では、テーブル定義・物理スケジュール（`aos` / `soa` / `(groups ...)`）・コンテキスト制約（`(forbid alloc lock syscall)`）といった**宣言的ツリー構造**には S式が最適である一方、`requires` / `ensures` / `invariant` / `kernel` / `proc` 内の**数式・ビット条件・添字式**では多重括弧が人間の目視監査コストを押し上げる。
+## 1. Background and chosen architecture
 
-そこで Erminea は、トップレベルの宣言木を S式のまま維持（`erminea autotune` / `erminea autotune-host` との完全同型性・ゼロ依存 TCB を保持）しつつ、**任意の式・述語・添字位置に波括弧 `{ ... }` で Pratt 中置式ブロックを直接記述できるハイブリッド 1:1 同型構文**を採用した。
+In Erminea (`.ermn`), S-expressions fit declarative trees such as table definitions, physical schedules (`aos`, `soa`, `(groups ...)`), and context rules (`(forbid alloc lock syscall)`). Inside `requires`, `ensures`, `invariant`, `kernel`, and `proc`, however, nested parentheses raise human audit cost for arithmetic, bitwise conditions, and indexing.
 
-- `{ ... }` ブロックは `crates/erminea-spec/src/sexp.rs` のトークナイザ段階で正規 S式ノード `Sexp::List` へ **1:1 無損失変換**されるため、`spec`（`kernel` / `action` / `invariant`）および `host_spec`（`proc` の `requires` / `ensures` / `let` / `when` / `for` / `return`）の**全構文で統一的に動作**する。
-- `erminea canon-sexp <file.ermn>` により、任意の `.ermn` ファイルを展開済みの正規 S式へ決定論的にダンプ・監査できる。
+Erminea keeps top-level declarations as S-expressions to preserve isomorphism with `erminea autotune` and `erminea autotune-host` and keep the parser zero-dependency. Inside any expression, predicate, or index slot, authors can write `{ ... }` Pratt infix blocks.
 
-## 2. 形式検証器としての構文安全規約（4つの罠の排除 — 実装済）
+- The tokenizer in `crates/erminea-spec/src/sexp.rs` lowers `{ ... }` blocks 1:1 into canonical `Sexp::List` nodes without loss. The same lowering works uniformly across `spec` (`kernel`, `action`, `invariant`) and `host_spec` (`proc` `requires`, `ensures`, `let`, `when`, `for`, `return`).
+- Run `erminea canon-sexp <file.ermn>` to dump and audit the exact expanded S-expression form.
 
-一般的な C 系言語の中置優先順位をそのまま持ち込むと、「人間が読んだ意味」と「Bitwuzla が証明した SMT 式」の間に乖離が生じる。`sexp.rs` の `{ ... }` Pratt パーサは以下の 4 規約を構文レベルで強制する。
+## 2. Syntax safety rules enforced by the parser
 
-### 2.1 ビット演算子の非混在・括弧強制（C言語優先順位バグの排除）
+Copying C operator precedence verbatim creates a gap between what a human reads and what Bitwuzla proves. The `{ ... }` Pratt parser in `sexp.rs` enforces four safety rules at parse time.
 
-C言語由来の `flags & 1 == 0` が `flags & (1 == 0)` と解釈される事故、および `a << 1 | 1` の優先順位誤読を根絶するため、ビット演算子（`&`, `|`, `^`, `<<`, `>>`, `~`）を算術・比較・論理演算子や異種ビット演算子と**括弧なしで混在させた場合は即座にパースエラー**とする（`(flags & 1) == 0` のように明示括弧を要求する）。
+### 2.1 No unparenthesized mixing of bitwise operators
 
-| 優先度（高→低） | 演算子 | 正規 S式への 1:1 変換 | 結合性・安全制約 |
+To eliminate C precedence bugs such as `flags & 1 == 0` parsing as `flags & (1 == 0)` and misreads of `a << 1 | 1`, mixing bitwise operators (`&`, `|`, `^`, `<<`, `>>`, `~`) with arithmetic, comparison, logical, or different bitwise operators without parentheses is a parse error. Write `(flags & 1) == 0` explicitly.
+
+| Precedence (high to low) | Operators | Canonical S-expression | Associativity and safety rule |
 | :--- | :--- | :--- | :--- |
-| 1（最高） | `f(a, b)` / `col[i]` / `FT.fld[i]` / `-x` / `!x` / `~x` | `(f a b)` / `(at col i)` / `(fk_at FT fld i)` / `(neg x)` / `(not x)` / `(~ x)` | 前置・後置 |
-| 2 | `*`, `/`, `%` | `(* a b)`, `(/ a b)`, `(% a b)` | 左結合（ビット演算との無括弧混在禁止） |
-| 3 | `+`, `-` | `(+ a b)`, `(- a b)` | 左結合（ビット演算との無括弧混在禁止） |
-| 4 | `<<`, `>>`, `&`, `^`, `\|` | `(<< a b)`, `(>> a b)`, `(& a b)`, `(^ a b)`, `(\| a b)` | **異種演算子との無括弧混在は構文エラー** |
-| 5 | `==`, `!=`, `<`, `<=`, `>`, `>=` | `(== a b)`, `(!= a b)`, `(< a b)`, `(<= a b)`, `(> a b)`, `(>= a b)` | **非連鎖**（`a < b < c` は構文エラー） |
-| 6 | `&&` | `(and a b)` | 左結合（短絡パス感度付き SMT 検証） |
-| 7 | `\|\|` | `(or a b)` | 左結合（短絡パス感度付き SMT 検証） |
-| 8（最低） | `==>`（または `=>`） | `(=> p q)` | **右結合**（`p && q ==> r` は `(=> (and p q) r)`） |
+| 1 (highest) | `f(a, b)`, `col[i]`, `FT.fld[i]`, `-x`, `!x`, `~x` | `(f a b)`, `(at col i)`, `(fk_at FT fld i)`, `(neg x)`, `(not x)`, `(~ x)` | Prefix and postfix |
+| 2 | `*`, `/`, `%` | `(* a b)`, `(/ a b)`, `(% a b)` | Left-associative (no unparenthesized mixing with bitwise ops) |
+| 3 | `+`, `-` | `(+ a b)`, `(- a b)` | Left-associative (no unparenthesized mixing with bitwise ops) |
+| 4 | `<<`, `>>`, `&`, `^`, `\|` | `(<< a b)`, `(>> a b)`, `(& a b)`, `(^ a b)`, `(\| a b)` | Parse error if mixed with distinct operators without parentheses |
+| 5 | `==`, `!=`, `<`, `<=`, `>`, `>=` | `(== a b)`, `(!= a b)`, `(< a b)`, `(<= a b)`, `(> a b)`, `(>= a b)` | Non-chaining (`a < b < c` is a parse error) |
+| 6 | `&&` | `(and a b)` | Left-associative (short-circuit path-sensitive SMT) |
+| 7 | `\|\|` | `(or a b)` | Left-associative (short-circuit path-sensitive SMT) |
+| 8 (lowest) | `==>` (or `=>`) | `(=> p q)` | Right-associative (`p && q ==> r` lowers to `(=> (and p q) r)`) |
 
-### 2.2 IEEE-754 浮動小数点の結合順序保存
+### 2.2 Preserve IEEE-754 floating-point associativity
 
-`QF_BVFP` / `QF_ABVFP` において `(a + b) + c` と `a + (b + c)` は丸め結果が異なる。Pratt パーサは左結合の 2 項木 `(+ (+ a b) c)` を機械的に構築するのみとし、パーサ段階での代数変形・定数畳み込み・再結合を一切行わない。
+In `QF_BVFP` and `QF_ABVFP`, `(a + b) + c` and `a + (b + c)` round differently. The Pratt parser builds a left-associated binary tree `(+ (+ a b) c)` verbatim and performs zero constant folding, algebraic rewriting, or reassociation during parsing.
 
-### 2.3 `else` 必須の純粋条件式 `if cond { a } else { b }`
+### 2.3 Require `else` on pure conditional expressions
 
-式位置の条件分岐は必ず両分岐を持つ `if cond { then_expr } else { else_expr }`（正規 S式 `(if cond then_expr else_expr)`）のみを許可し、`else` を欠く片側 `if` 式は構文エラーとする（手続き `proc` 内の片側ガード文には明示キーワード `(when { cond } ...)` を用いる）。
+Expression-position conditionals require both branches (`if cond { then_expr } else { else_expr }`, lowered to `(if cond then_expr else_expr)`). Omitting `else` is a parse error. Use `(when { cond } ...)` for single-branch guard statements inside `proc`.
 
-### 2.4 暗黙キャストの完全禁止と 16 進リテラル対応
+### 2.4 Forbid implicit casts and support hexadecimal literals
 
-- `0`（整数リテラル）と `0.0`（`f32` リテラル）を厳密に区別し、型変換は `to_i32(...)` / `to_u32(...)` / `to_f32(...)` で明示する。
-- `{ 0xFFFFFFFF }` などの 16 進整数リテラルをサポートし、正規 10 進アトム文字列へ無損失変換する。
+- Integer `0` and float `0.0` remain distinct. Use `to_i32(...)`, `to_u32(...)`, or `to_f32(...)` for explicit casts.
+- Hexadecimal integer literals such as `{ 0xFFFFFFFF }` lower losslessly to canonical decimal atoms.
 
-## 3. 実コード記述例（`single_owner` + `proc` + `{ ... }`）
+## 3. Example (`single_owner` procedure with `{ ... }`)
 
 ```lisp
 (proc hit_test_row_proved

@@ -1,58 +1,54 @@
-# RFC: 有界・商レンズ双方向コーデック層 (`erminea-lens` / `.lens.ermn` → C11 単一ヘッダ生成) 設計メモ
+# RFC: Bounded quotient-lens bidirectional codecs (`erminea-lens`, `.lens.ermn` to C11)
 
-- **ステータス**: Experimental (v0.1 Implemented — `crates/erminea-lens`)
-- **作成日**: 2026-12-24
-- **実装クレート / サブコマンド**: `crates/erminea-lens`（`erminea-spec` のみ依存、`erminea emit-lens-c`、`erminea check`、`erminea fmt`、`erminea sync` `(lens_c ...)`、MCP `erminea_emit_lens_c`）
-- **外部依存バジェット**: `0` crates（`100% std` Rust、出力はフリースタンディング互換 C11 単一ヘッダ `.h`）
+English | [日本語](ja/RFC-quotient-lens.md)
 
-## 1. 背景と解決したい本質的課題
+- **Status:** Experimental (v0.1 implemented, `crates/erminea-lens`)
+- **Date:** 2026-12-24
+- **Crates and commands:** `crates/erminea-lens` (depends only on `erminea-spec`, `erminea emit-lens-c`, `erminea check`, `erminea fmt`, `erminea sync` `(lens_c ...)`, MCP `erminea_emit_lens_c`)
+- **External dependency budget:** `0` crates (100% pure-`std` Rust, freestanding C11 single-header output)
 
-Erminea（`.spec.ermn`）は 33-bit 幅境界証明付きのスライス読み書き（`read_u*_le/be` / `write_u*_le/be` / `eq_bytes`）を備えており、デコーダとエンコーダをそれぞれ安全性証明付きで C11 単一ヘッダへ落とすことができる。
+## 1. Background and core problem
 
-しかし、実用的なワイヤプロトコル・永続レコード・設定行フォーマットを実装する際、**「デコーダ（`parse`）」と「エンコーダ（`emit`）」を別々の手続きとして二重記述する構造**には以下の本質的な摩擦が残る。
+Erminea (`.spec.ermn`) already provides 33-bit bounds-proved slice reads and writes (`read_u*_le/be`, `write_u*_le/be`, `eq_bytes`), allowing separate decoders and encoders to compile to verified C11 single headers.
 
-1. **仕様ドリフトと往復則（Round-Trip）記述の冗長性**:
-   フィールド追加やエンディアン・タグ値の変更時に `parse` 側と `emit` 側の両方を同期修正する必要があり、`parse(emit(v)) == v` を毎回手書きの `ensures` 契約として書き起こすコストがかかる。
-2. **ヘッダ長・要素数フィールドと実スライス長の不整合**:
-   C11 構造体側に `uint16_t payload_len` とスライス本体を独立に持たせると、シリアライズ時の長さ更新漏れや上限超過がバグの温床になる。
-3. **パディング・予約ビット・空白文字の非対称性（情報漏洩と正規化漏れ）**:
-   パース時に読み飛ばすパディングや空白に対し、シリアライズ時に何を書き出すかが型で強制されないと、未初期化スタック領域の漏洩や出力バイト列の非決定性が生じる。
-4. **分岐タグ・プレフィックス重複によるパース曖昧性**:
-   複数バリアントの条件範囲が 1 値でも重なっていると、「`emit` した値を `parse` したら別バリアントとして解釈される」致命的な往復破綻が起きる。
+Writing `parse` and `emit` as two separate procedures still creates four sources of friction for wire protocols, persistent records, and framing formats.
 
-### Erminea 本体・`erminea-ctrl` との責務境界（非重複原則）
+1. **Specification drift and redundant round-trip contracts.** Adding a field or changing endianness requires updating both `parse` and `emit` and rewriting `parse(emit(v)) == v` manually in `ensures`.
+2. **Header length mismatch.** Storing `uint16_t payload_len` separately from a C11 slice causes stale lengths and overflow bugs during serialization.
+3. **Asymmetric padding and reserved bits.** Skipping padding on parse without constraining what emit writes leaks uninitialized stack memory and produces non-deterministic bytes.
+4. **Overlapping branch tags or prefixes.** If two variants overlap by even one byte value, `parse(emit(v))` decodes into the wrong variant.
 
-- **`erminea-lens` は「構造フレーミングと全単射／商同型変換」のみを扱う**:
-  情報を不可逆に潰す集計演算、テーブル状態更新、ループによる任意数値計算（チェックサム本体の算術や DSP 等）、および複数ティックを跨ぐ状態遷移は一切持たない。
-- **既存の `erminea-spec` / `erminea-ir` / `erminea-judge` 境界を汚さない**:
-  `crates/erminea-ctrl` と同様、`crates/erminea-lens` は **`erminea-spec` のみ**に依存し、`erminea-ir` や `erminea-judge` へは依存しない。`QF_ABV` SMT-LIB2 クエリ生成のみを `erminea-lens` 内に置き、Bitwuzla 実行＋128-bit 証明キャッシュ（`.erminea-cache/`）は `erminea-cli` 側で `erminea_judge::run_smtlib2_query` をクロージャ注入する。
+### Boundary with core Erminea and `erminea-ctrl`
 
-## 2. 理論モデル：有界・商レンズ（Bounded Quotient Lens）
+- **`erminea-lens` handles structural framing and bijective or quotient conversion only.** It excludes lossy aggregation, table state updates, arbitrary loop computation (checksum math, DSP), and cross-tick state machines.
+- **Clean dependency isolation.** Like `crates/erminea-ctrl`, `crates/erminea-lens` depends only on `erminea-spec`, never `erminea-ir` or `erminea-judge`. It constructs `QF_ABV` SMT-LIB2 queries; `erminea-cli` injects `erminea_judge::run_smtlib2_query` to run Bitwuzla with the shared 128-bit `.erminea-cache/`.
 
-通常の片方向関数 $A \to B$ を廃し、すべてのプリミティブおよびコンビネータを **ワイヤ表現集合 $S$（同値関係 $\sim_S$ による商）とメモリ上の型付き値集合 $V$ の間の部分同型** として構成する。
+## 2. Theoretical model
+
+Rather than one-way functions $A \to B$, every primitive and combinator defines a partial isomorphism between wire bytes $S$ (quotiented by an equivalence relation $\sim_S$) and typed in-memory values $V$.
 
 $$L : S / \!\sim_S \;\Longleftrightarrow\; V$$
 
-各レンズ項 $L$ はコンパイル時に以下の 4 要素を同時に合成する。
+Each lens term $L$ synthesizes four artifacts at compile time.
 
-1. **順方向デコーダ (`get`)**: `(buf: slice u8, cur: u32) -> Result<(V, next_cur: u32), Err>`
-2. **逆方向エンコーダ (`put`)**: `(val: V, out: mut_slice u8, cur: u32) -> Result<next_cur: u32, Err>`
-3. **ワイヤ受理領域述語 (`WirePred`) と値域述語 (`ValPred`)**: Bitwuzla `QF_BV`（固定幅プレフィックス／スカラ領域）上で表現される決定可能述語。
-4. **合成時に自動保証される 2 つの往復定理**:
-   - **`PutGet`（意味保存定理）**:
+1. **Forward decoder (`get`).** `(buf: slice u8, cur: u32) -> Result<(V, next_cur: u32), Err>`
+2. **Reverse encoder (`put`).** `(val: V, out: mut_slice u8, cur: u32) -> Result<next_cur: u32, Err>`
+3. **Wire predicate (`WirePred`) and value predicate (`ValPred`).** Decidable Bitwuzla `QF_BV` predicates over fixed prefixes and scalar domains.
+4. **Two round-trip laws guaranteed by construction.**
+   - **`PutGet` (semantics preservation).**
      $$\forall v \in \text{ValPred}(L).\; \text{get}(\text{put}(v)) = \text{Ok}(v)$$
-   - **`GetPut`（商正規化定理）**:
+   - **`GetPut` (quotient canonicalization).**
      $$\forall s \in \text{WirePred}(L).\; \text{get}(s) = \text{Ok}(v) \implies \text{put}(v) = \text{canon}(s) \;\land\; \text{canon}(s) \sim_S s$$
-     これにより、`canon(s) := put(get(s))` がべき等なバイト列正規化器（フォーマッタ／サニタイザ）として自動的に得られる。
+     Thus `canon(s) := put(get(s))` yields an idempotent byte-level canonicalizer and sanitizer.
 
-### 決定可能性とゼロ動的確保を守るための境界制約
+### Constraints preserving decidability and zero allocation
 
-- **一般再帰の禁止（非再帰有界 DAG）**: レンズ間の参照は非循環 DAG に限定し、最大ワイヤ長 `max_wire_bytes(L)`（またはスライス上限）がコンパイル時に `33-bit` 整数演算で静的に求まることを保証する。これによりスタック消費 $O(1)$ とヒープ確保ゼロを維持する。
-- **ゼロコピー・スライス参照**: 可変長ペイロードはヒープへコピーせず、入力バッファ上の `{ const uint8_t *ptr; uint32_t len; }` スライスビューとして C11 値構造体に束縛する。
+- **No general recursion (acyclic DAG only).** Lens references form a DAG so `max_wire_bytes(L)` (or bounded slice limits) compute statically in 33-bit arithmetic. Stack usage stays $O(1)$ with zero heap allocation.
+- **Zero-copy slice views.** Variable payloads bind directly to `{ const uint8_t *ptr; uint32_t len; }` views over the caller's input buffer.
 
-## 3. コア言語仕様（v0.1 最小コンビネータセット）
+## 3. Core language (v0.1 combinators)
 
-拡張子は `.lens.ermn` とし、`erminea fmt` 互換の純 S式で記述する。
+Files use the `.lens.ermn` extension and pure S-expressions compatible with `erminea fmt`.
 
 ```lisp
 (lens_module ermn_frame
@@ -65,7 +61,7 @@ $$L : S / \!\sim_S \;\Longleftrightarrow\; V$$
       (_magic  (const_bytes "ERMN"))
       (version (u8_in 1 1))
       (op      (as_enum OpKind u8))
-      ;; 商（Quotient）: parse時は任意の2バイト予約領域を受理して捨て、emit時は必ず 0x0000 で正規化
+      ;; Quotient: accepts any 2 reserved bytes on parse, writes 0x0000 on emit
       (_rsv    (quotient (bytes 2) (default "\x00\x00")))))
 
   (lens Packet
@@ -77,67 +73,55 @@ $$L : S / \!\sim_S \;\Longleftrightarrow\; V$$
                (seq_no u32_le)))
         (branch DataChunk
           (seq (_tag (const_u8 0x01))
-               ;; 依存長スライス: C11構造体から独立した len 変数を消去し data.len に単一化
+               ;; Dependent slice: eliminates duplicate len field by unifying into data.len
                (data (dep_slice u16_le (max_len 4096)))))
         (branch ParamBatch
           (seq (_tag (const_u8 0x02))
-               ;; 依存要素数配列: 固定上限インライン配列 + count (<= 16) に射影
+               ;; Dependent array: fixed inline storage + count (<= 16)
                (items (dep_array u8 (max_count 16) u32_le)))))))))
 ```
 
-### 3.1 スカラ・定数・ドメインレンズ
-- **整数・エンディアン**: `u8`, `i8`, `u16_le`, `u16_be`, `i16_le`, `i16_be`, `u32_le`, `u32_be`, `i32_le`, `i32_be`, `u64_le`, `u64_be`
-- **閉区間・集合制約**: `(u8_in <lo> <hi>)`, `(u16_le_in <lo> <hi>)`, `(u32_le_in <lo> <hi>)`, `(as_enum <Enum> <repr_ty>)`, `(as_bitflags <Flags> <repr_ty>)`
-  - `get` と `put` の**双方**で `ValPred`（区間・有効ビットマスク）を検証し、C11 側から不正な `enum` 値を渡して `emit` しようとした場合もフェイルクローズ（`false`）で拒否する。
-- **固定定数（単位型への射影）**: `(const_bytes "...")`, `(const_u8 0x01)` 等。アンダースコア始まりのフィールド名（`_magic`, `_tag`）は C11 構造体メンバを生成せず、`get` では一致照合、`put` では定数自動出力を行う。
-- **ワイヤオフセットマーカ（`wire_offset`）**: 0 バイトの観測フィールド（C11 上は `uint32_t`）であり、パース時および `*_emit_marked` / `*_try_emit_marked` 実行時に先頭からのバイト位置を記録する。チェックサム／署名等の外部 `.spec.ermn` 手続きと連携する際に C11 側へハードコードオフセット（`16u`, `20u` 等）を書かずに済む。`*_eq` 比較では無視され、`ERR_NEED_GROW` 等の失敗時には構造体を書き換えない。
+### 3.1 Scalars, constants, and domain lenses
 
-### 3.2 長さ保存バイナリ商コンビネータ（`pad_bytes` / `quotient` / `align_pad`）
-- **`(pad_bytes <N> (fill <u8_lit>) [(strict_fill <bool>)])`**:
-  - 固定 `N` バイトのパディング商レンズ。`put`/`canon` 時は必ず `<u8_lit>` で埋める。
-- **`(quotient <sub_lens> (default <str>) | (default_hex <hex>))`**:
-  - 定数長（`min == max == W > 0`、`align_pad` 非含有）の `sub_lens` が受理する任意のバイト列を読み捨て（C11 構造体にフィールドを持たない）、`put`/`canon` 時は常に `<default>` を出力する。
-  - **コンパイル時証明義務**: `default.len() == W` かつ `<default>` が `<sub_lens>` によって**完全消費**で受理されることを、基準認識器および Bitwuzla `QF_ABV` の双方で検証する。
-- **`(align_pad <2|4|8> (fill <u8_lit>) [(strict_fill <bool>)])`**:
-  - フレーム先頭からのカーソル `cur` を `2 | 4 | 8` バイト境界へ揃える商レンズ。
-- **`(cstr_padded <N>)`**（実験拡張）:
-  - 固定 `N` バイト（`1 <= N <= 65535`）のゼロパディング C 文字列商レンズ。メモリ側は常に NUL 終端済みの `{ uint32_t len; char bytes[N+1]; }` を持ち、ワイヤ上の最初の `0x00` 以降のゴミバイトは `canon_in_place` で `0x00` に正規化する。`measure`/`emit` 時は `len <= N` と `bytes[0..len]` 内の埋め込み NUL 不在を検証する。
-- **設計上の意図的除外**: 可変長空白 `ascii_ws` は `seq` の自己区切り性（`PutGet`）とインプレース正準化（`|canon(s)| == |s|`）を破壊するため除外した。
+- **Integers and endianness.** `u8`, `i8`, `u16_le`, `u16_be`, `i16_le`, `i16_be`, `u32_le`, `u32_be`, `i32_le`, `i32_be`, `u64_le`, `u64_be`, `f32_le_finite`, and `f64_le_finite`.
+- **Closed ranges and value sets.** `(u8_in <lo> <hi>)`, `(u16_le_in <lo> <hi>)`, `(u32_le_in <lo> <hi>)`, `(as_enum <Enum> <repr_ty>)`, and `(as_bitflags <Flags> <repr_ty>)`. Both `get` and `put` validate `ValPred`, so invalid enum values passed to `emit` fail closed.
+- **Constants (projected to unit).** `(const_bytes "...")`, `(bytes_hex "...")`, `(const_u8 0x01)`, and similar forms. Fields starting with `_` (`_magic`, `_tag`) omit C11 struct members; `get` matches them and `put` emits them.
+- **Wire offset markers (`wire_offset`).** Zero-byte observation fields (`uint32_t` in C11) that record the byte offset from frame start during parsing and `*_emit_marked` / `*_try_emit_marked`. This avoids hardcoded offsets when chaining external `.spec.ermn` checksum or signature procs. `*_eq` ignores `wire_offset`, and failing calls such as `ERR_NEED_GROW` leave the struct unchanged.
 
-### 3.3 直積（`seq`）・固定配列（`bytes` / `array`）・依存フレーミング（`dep_slice` / `dep_array` / `repeat_until_end` / `length_prefixed`）
-- **`(bytes <N>)` / `(array <K> <elem_lens>)`**: 固定長バイト列および固定個配列。
-- **`(u8_except (<v1> ...))` / `(int_except <int_scalar> (<v1> ...))`**（実験拡張）: 指定した値集合を除外したスカラー。未知 TLV タグの前方互換 catch-all 分岐を `QF_ABV` 非交差証明付きで記述できる。
-- **`(seq (<field> <lens>) ...)`**: 固定順序連結。C11 の `struct` に対応する。
-- **`(dep_slice <len_scalar_lens> (max_len <N>))`**:
-  - ワイヤ上の長さフィールドと後続バイト列を 1 つの C11 スライス `{ const uint8_t *ptr; uint32_t len; }` に単一化する。
-- **`(dep_array <cnt_scalar_lens> (max_count <K>) <elem_lens>)`**:
-  - C11 上の固定上限構造体 `{ uint32_t count; <ElemC> items[K]; }` とワイヤ上の可変個要素列を双方向結合する（ヒープ確保ゼロ）。
-- **`(repeat_until_end (max_count <K>) <elem_lens>)`**（実験拡張）:
-  - 個数フィールドを持たない TLV 列・チャンク列をフレーム終端まで最大 `K` 個繰り返す。停止性のため `elem.min_wire_bytes >= 1` を要求し、自己区切り性を保つため `(length_prefixed ...)` 内または `(seq ...)` 末尾でのみ許可する。
-- **`(length_prefixed <len_scalar_lens> <sub_lens>)`**:
-  - 異種 TLV ストリームやネスト構造全体のバイト長を先行スカラー長に縛り、メモリ側には重複する長さフィールドを持たせない。
+### 3.2 Length-preserving quotient combinators
 
-### 3.4 非交差分岐（`alt` / `branch`）と `QF_ABV` 無曖昧性証明
-- **`(alt (branch <VariantName> <lens>)+)`**:
-  - C11 の公開密タグ `enum`（`-Wswitch` 完全対応）＋ `union` に対応する直和レンズ。疎な `(enum ...)` / `(bitflags ...)` は C11 `-Wpedantic` および C++17 `-fsanitize=enum` UB を避けるため固定幅整数 `typedef` ＋ `#define` 定数で保持する。
-  - **コンパイル時非交差証明（Bitwuzla `QF_ABV`）**:
-    固定 16 バイト打ち切りを廃し、記号バイト配列 `(Array (_ BitVec 32) (_ BitVec 8))` と記号長 `buf_len` 上で全異分岐ペア $i < j$ のプレフィックス重複が **`UNSAT`** であることを証明する（`align_pad` 含有分岐では `0 <= cur0 < 8` の全剰余を検証）。
+- **`(pad_bytes <N> (fill <u8_lit>) [(strict_fill <bool>)])`.** Fixed `N`-byte padding lens that always emits `<u8_lit>` on `put` and `canon`.
+- **`(quotient <sub_lens> (default <str>) | (default_hex <hex>))`.** Drops any bytes accepted by a constant-width `sub_lens` (`min == max == W > 0`, no `align_pad`) and emits `<default>` on `put` and `canon`. Compile-time checks prove `default.len() == W` and full-consumption acceptance under both the reference recognizer and Bitwuzla `QF_ABV`.
+- **`(align_pad <2|4|8> (fill <u8_lit>) [(strict_fill <bool>)])`.** Aligns cursor `cur` relative to frame start to a 2, 4, or 8 byte boundary.
+- **`(cstr_padded <N>)` (experimental).** Fixed `N`-byte (`1 <= N <= 65535`) NUL-padded C string quotient. The C11 representation stores `{ uint32_t len; char bytes[N+1]; }` always NUL-terminated. Trailing garbage after the first `0x00` canonicalizes to `0x00` in place, and `measure`/`emit` reject `len > N` or embedded NUL bytes in `bytes[0..len]`.
+- **Intentionally excluded.** Variable-length whitespace (`ascii_ws`) breaks self-delimiting `seq` (`PutGet`) and in-place canonicalization (`|canon(s)| == |s|`).
 
-## 4. 生成される C11 単一ヘッダ ABI（実装済み 2 フェーズ・明示ステータス版）
+### 3.3 Products, arrays, exclusions, and dependent framing
 
-`<stdbool.h>`, `<stddef.h>`, `<stdint.h>`, `<string.h>` のみに依存するフリースタンディング互換ヘッダを生成する（`<math.h>` 不要、`extern "C"` ガード付き）。`ERR_NEED_GROW` と `ERR_INVALID_VAL` を明確に区別する `<Prefix>LensStatus` を返す。
+- **`(bytes <N>)` and `(array <K> <elem_lens>)`.** Fixed-length byte arrays and fixed-count element arrays.
+- **`(u8_except (<v1> ...))` and `(int_except <int_scalar> (<v1> ...))` (experimental).** Scalars excluding a listed set of values, allowing forward-compatible unknown TLV catch-all branches with `QF_ABV` disjointness proofs.
+- **`(seq (<field> <lens>) ...)`.** Ordered concatenation mapped to a C11 `struct`.
+- **`(dep_slice <len_scalar_lens> (max_len <N>))`.** Unifies wire length and payload bytes into `{ const uint8_t *ptr; uint32_t len; }`.
+- **`(dep_array <cnt_scalar_lens> (max_count <K>) <elem_lens>)`.** Bidirectional fixed-capacity inline array `{ uint32_t count; <ElemC> items[K]; }`.
+- **`(repeat_until_end (max_count <K>) <elem_lens>)` (experimental).** Repeats up to `K` elements until frame end without a count field. Requires `elem.min_wire_bytes >= 1` for termination and is allowed only inside `(length_prefixed ...)` or at the tail of `(seq ...)`.
+- **`(length_prefixed <len_scalar_lens> <sub_lens>)`.** Bounds nested TLV streams or structures by a leading scalar length without duplicating the length field in memory.
 
-- `*_parse_prefix` / `*_parse_exact`: 冒頭で `memset(out_val, 0, sizeof(*out_val))` を実行して末尾配列・パディングの未初期化ゴミ漏洩を防ぐ。
-- `*_measure` / `*_emit` / `*_emit_marked`: 純粋な計測・値域検証パスを先行させる 2 フェーズ構成。`emit(&val, NULL, 0, &written, &needed)` が `ERR_NEED_GROW` と正確な `needed` を返し、容量不足・検証失敗時に `out_buf` を一切汚さない。`out_buf` から `restrict` を外し、`dep_slice` 書き込みには `memmove` を用いてゼロコピー再出力のエイリアシング UB を防ぐ。`emit_marked` と `try_emit_marked` は `wire_offset` を含むレンズに対してのみ生成され、成功時に `wire_offset` フィールドへ正確な書き込みバイト位置を書き戻す。
-- **型名重複除去と高速化パス**: PascalCase 語境界の重なり除去（例：`ClapState`、`WalFrameRecord`、`VrIpcPacket`、`WavRiffFile`）と衝突回避サフィックス（`_2`, `_3`, ...）を適用し、enum `#define` 定数名はモジュール接頭辞付きのまま維持する。固定長サブレンズの境界チェック巻き上げ（`_parse_uchk_impl` / `_validate_uchk_impl`、`seq` 先頭固定長プレフィックス統合、`array` / `dep_array` 事前境界チェック、スカラ配列 `<= 8` の展開）、定数タグ `alt` の直接 `switch` 分岐（バックトラック補助関数を抑制）、および `1 | 2 | 4 | 8` バイト `ConstBytes` の整数ワード比較／書き込みを生成する。
-- `*_canon_in_place` / `*_canon_exact_in_place` / `*_canon`: 値構造体をスタックに確保しない $O(1)$ スタック・2 パス方式（Pass 1 検証 -> Pass 2 インプレース正準化）。`in_buf == out_buf` でも安全に動作する。
-- `*_eq` / `*_try_parse` / `*_try_parse_exact` / `*_try_emit` / `*_try_emit_marked` / `*_try_canon`: 意味等価比較および `bool` 便利ラッパ。
+### 3.4 Disjoint branches (`alt` / `branch`) and `QF_ABV` proofs
 
-## 5. 段階的実装・検証プラン
+- **`(alt (branch <VariantName> <lens>)+)`.** Emits a dense public tag `enum` (friendly to `-Wswitch`) and `union`. Sparse `(enum ...)` and `(bitflags ...)` lower to fixed-width integer `typedef` plus `#define` constants to avoid C11 `-Wpedantic` warnings and C++17 `-fsanitize=enum` UB.
+- **Compile-time disjointness (`QF_ABV`).** Instead of a fixed 16-byte cap, Bitwuzla proves over symbolic byte arrays `(Array (_ BitVec 32) (_ BitVec 8))` and symbolic `buf_len` that prefix overlap between every distinct branch pair $i < j$ is `UNSAT`. Branches containing `align_pad` check all starting residues `0 <= cur0 < 8`.
 
-1. **Phase 1（`crates/erminea-lens` 最小コア — 目標 1,800〜2,500 行）**:
-   - AST・型検査・最大ワイヤ長計算・`default ∈ WirePred` 検査・Bitwuzla `QF_BV` 分岐非交差証明（`.erminea-cache/` 共有）・C11 単一ヘッダ出力（`erminea emit-lens-c`）。
-   - C11 サニタイザ統合テスト（ASan / UBSan）およびランダム生成値に対する `PutGet` / `GetPut` プロパティ検証。
-2. **Phase 2（CLI / MCP 統合 & 実戦ドッグフーディング）**:
-   - `erminea check`・`erminea fmt`・`erminea mcp`（`erminea_emit_lens_c`）への統合。
-   - `examples/domain_probes` の `byte_slice_parser` + `wire_codec_writer` 二重仕様の単一 `.lens.ermn` 置換比較、および OSC / 固定 4KB ページレコードフレーミングでの実測。
+## 4. Generated C11 single-header ABI
+
+Generated headers depend only on `<stdbool.h>`, `<stddef.h>`, `<stdint.h>`, and `<string.h>` (no `<math.h>`, wrapped in `extern "C"`). Functions return `<Prefix>LensStatus` distinguishing `ERR_NEED_GROW` from `ERR_INVALID_VAL`.
+
+- **`*_parse_prefix` and `*_parse_exact`.** Zero `out_val` with `memset` at entry so unused union padding or trailing array slots never leak uninitialized bytes.
+- **`*_measure`, `*_emit`, and `*_emit_marked`.** Two-phase validation and emission. Calling `emit(&val, NULL, 0, &written, &needed)` returns `ERR_NEED_GROW` with exact `needed` bytes and never mutates `out_buf` on failure. `out_buf` omits `restrict` and uses `memmove` for `dep_slice` copies so zero-copy re-emission stays free of aliasing UB. `emit_marked` and `try_emit_marked` exist only for lenses containing `wire_offset` and write exact byte offsets on success.
+- **Type deduplication and fast paths.** Deduplicates redundant PascalCase prefixes (`ClapState`, `WalFrameRecord`, `VrIpcPacket`, `WavRiffFile`) with numeric collision suffixes (`_2`, `_3`, ...), keeps module prefixes on `#define` enum constants, hoists bounds checks for fixed-size prefixes and arrays (`_parse_uchk_impl` and `_validate_uchk_impl`), unrolls scalar arrays up to length 8, lowers constant-tag `alt` to `switch`, and uses integer word compares/writes for 1, 2, 4, and 8 byte `ConstBytes`.
+- **`*_canon_in_place`, `*_canon_exact_in_place`, and `*_canon`.** Two-pass $O(1)$-stack canonicalizers that allocate no value struct on the stack and handle `in_buf == out_buf` safely.
+- **`*_eq` and `*_try_*`.** Semantic equality checks and `bool` convenience wrappers (`*_try_parse`, `*_try_parse_exact`, `*_try_emit`, `*_try_emit_marked`, `*_try_canon`).
+
+## 5. Implementation and verification status
+
+1. **Phase 1 (`crates/erminea-lens` core).** Implemented AST, type checking, static wire-length bounds, `default` acceptance checks, Bitwuzla `QF_ABV` disjointness proofs sharing `.erminea-cache/`, and C11 emission (`erminea emit-lens-c`). Verified with C11 ASan/UBSan tests and randomized `PutGet` / `GetPut` property tests.
+2. **Phase 2 (CLI, MCP, and reference codecs).** Integrated with `erminea check`, `erminea fmt`, `erminea sync` `(lens_c ...)`, and `erminea mcp` (`erminea_emit_lens_c`). Validated across CLAP state, WAL frame, VR IPC, and WAV RIFF codecs in [examples/lens_probes](../examples/lens_probes) and the wire layer of [examples/erminea_kv](../examples/erminea_kv).
