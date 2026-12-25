@@ -2,7 +2,7 @@
 //! MCP stdio framing, `fmt`, `probe`, CLI flags, and multi-kernel `emit-bundle`.
 
 mod common;
-use common::{clang_available, compile_and_run_c, erminea_bin, repo_root, TempDir};
+use common::{clang_available, clang_supports_wasm32, compile_and_run_c, erminea_bin, exe_path, filter_cc_flags, json_path, repo_root, TempDir};
 use erminea_ir::host_proto_c::emit_host_protocol_c11_header;
 use erminea_spec::host_proto::{load_host_schedule_sexp, load_host_spec_sexp};
 use erminea_spec::json::{parse_json, JsonValue};
@@ -125,25 +125,30 @@ fn ubsan_c11_arithmetic_casts_enum_bitflags_let_match_and_starts_with() {
         }
     "#;
     let c_path = tmp.path().join("driver.c");
-    let bin_path = tmp.path().join("ubsan_bin");
+    let bin_path = exe_path(tmp.path(), "ubsan_bin");
     fs::write(&c_path, driver).unwrap();
 
-    let build = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fsanitize=undefined",
-            "-fno-sanitize-recover=all",
-            "-I",
-        ])
+    let mut build_cmd = Command::new("clang");
+    build_cmd
+        .args(filter_cc_flags(
+            "clang",
+            &[
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=undefined",
+                "-fno-sanitize-recover=all",
+            ],
+        ))
+        .arg("-I")
         .arg(tmp.path())
-        .arg(&c_path)
-        .arg("-lm")
-        .arg("-o")
-        .arg(&bin_path)
+        .arg(&c_path);
+    if cfg!(not(windows)) {
+        build_cmd.arg("-lm");
+    }
+    let build = build_cmd.arg("-o").arg(&bin_path)
         .output()
         .expect("spawn clang UBSan");
     assert!(
@@ -164,6 +169,10 @@ fn ubsan_c11_arithmetic_casts_enum_bitflags_let_match_and_starts_with() {
 
 #[test]
 fn tsan_async_dma_ring_aos_and_soa_stress_is_race_free() {
+    if cfg!(windows) {
+        eprintln!("[SKIP] TSan pthread stress test is Unix-only");
+        return;
+    }
     if !clang_available() {
         eprintln!("[SKIP] clang not available");
         return;
@@ -394,6 +403,10 @@ fn tsan_async_dma_ring_aos_and_soa_stress_is_race_free() {
 
 #[test]
 fn emit_host_wasm_produces_valid_wasm_and_loader() {
+    if !clang_supports_wasm32() {
+        eprintln!("[SKIP] clang lacks wasm32 target support");
+        return;
+    }
     let tmp = TempDir::new("erminea_host_wasm");
     let spec_path = tmp.path().join("wasm_demo.spec.ermn");
     let sched_path = tmp.path().join("wasm_demo.sched.ermn");
@@ -436,10 +449,7 @@ fn emit_host_wasm_produces_valid_wasm_and_loader() {
 
 #[test]
 fn mcp_roundtrip_newline_and_content_length_framing() {
-    let probe_spec = repo_root()
-        .join("examples/domain_probes/dsp_mod_graph.spec.ermn")
-        .to_string_lossy()
-        .into_owned();
+    let probe_spec = json_path(&repo_root().join("examples/domain_probes/dsp_mod_graph.spec.ermn"));
     let reqs = [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#.to_string(),
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
@@ -918,6 +928,9 @@ int main(void) {
 
 #[test]
 fn stencil2d_row_slice_matches_full_frame_strict_c11() {
+    if erminea_ir::probe_mlir_toolchain().0.is_none() {
+        return;
+    }
     let tmp = TempDir::new("erminea_st2d_rowslice");
     let spec_path = tmp.path().join("st2d_slice.spec.sexp");
     let out_dir = tmp.path().join("out");
@@ -1116,19 +1129,22 @@ int main(void) {
     )
     .unwrap();
 
-    let bin = tmp.path().join("stateless_harness");
+    let bin = exe_path(tmp.path(), "stateless_harness");
     let cc = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Wstrict-prototypes",
-            "-Werror",
-            "-fsanitize=undefined",
-            "-fno-sanitize-recover=all",
-            "-I",
-        ])
+        .args(filter_cc_flags(
+            "clang",
+            &[
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Wstrict-prototypes",
+                "-Werror",
+                "-fsanitize=undefined",
+                "-fno-sanitize-recover=all",
+            ],
+        ))
+        .arg("-I")
         .arg(tmp.path())
         .arg(&c_harness)
         .arg("-o")
@@ -1198,9 +1214,15 @@ fn stateful_host_spec_req_rejects_null_before_member_deref_under_ubsan() {
         r#"
 #include <assert.h>
 #include <string.h>
+#ifdef _WIN32
+#include <stdlib.h>
+#endif
 #include "tbl_fk.h"
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    _set_abort_behavior(0, _CALL_REPORTFAULT);
+#endif
     MainTbl tbl;
     Lut lut;
     tbl_fk_init(&tbl);
@@ -1227,20 +1249,23 @@ int main(int argc, char **argv) {
     )
     .unwrap();
 
-    let bin = tmp.path().join("stateful_null_req");
+    let bin = exe_path(tmp.path(), "stateful_null_req");
     let cc = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-O0",
-            "-g",
-            "-Wall",
-            "-Wextra",
-            "-Wstrict-prototypes",
-            "-Werror",
-            "-fsanitize=undefined",
-            "-fno-sanitize-recover=all",
-            "-I",
-        ])
+        .args(filter_cc_flags(
+            "clang",
+            &[
+                "-std=c11",
+                "-O0",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wstrict-prototypes",
+                "-Werror",
+                "-fsanitize=undefined",
+                "-fno-sanitize-recover=all",
+            ],
+        ))
+        .arg("-I")
         .arg(tmp.path())
         .arg(&c_harness)
         .arg("-o")
@@ -1249,7 +1274,8 @@ int main(int argc, char **argv) {
         .expect("compile stateful null-req C11 harness");
     assert!(
         cc.status.success(),
-        "clang stateful null-req harness failed:\n{}",
+        "clang stateful null-req harness failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&cc.stdout),
         String::from_utf8_lossy(&cc.stderr)
     );
 
@@ -1359,7 +1385,7 @@ fn cli_flags_help_init_keywords_and_mcp_validation() {
 {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_prove_host\",\"arguments\":{{\"spec_path\":\"x\",\"sched_path\":123}}}}}}\n\
 {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_autotune_host\",\"arguments\":{{\"spec_path\":\"x\",\"bench_cmd\":\"echo hi\",\"metric\":\"ns\"}}}}}}\n\
 {{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_sync\",\"arguments\":{{\"path\":\"{}\",\"autotune\":true}}}}}}\n",
-        exec_manifest.display()
+        json_path(&exec_manifest)
     );
     let mut mcp_out = Vec::new();
     erminea_cli::handle_mcp_stream(mcp_req.as_bytes(), &mut mcp_out).expect("mcp stream");
@@ -1451,7 +1477,7 @@ fn iso_c11_chained_let_linear_size_and_single_owner_array_layouts() {
         let sched_p = tmp.path().join(format!("{label}.sched.ermn"));
         let hdr_p = tmp.path().join(format!("{label}.h"));
         let c_p = tmp.path().join(format!("{label}.c"));
-        let bin_p = tmp.path().join(format!("{label}_bin"));
+        let bin_p = exe_path(tmp.path(), &format!("{label}_bin"));
         fs::write(&sched_p, sched_src).unwrap();
         let emit = Command::new(erminea_bin())
             .args(["emit-host-c"])
@@ -1540,7 +1566,7 @@ int main(void) {{
         let sched_p = tmp.path().join(format!("{label}.sched.ermn"));
         let hdr_p = tmp.path().join(format!("{label}.h"));
         let c_p = tmp.path().join(format!("{label}.c"));
-        let bin_p = tmp.path().join(format!("{label}_bin"));
+        let bin_p = exe_path(tmp.path(), &format!("{label}_bin"));
         fs::write(&sched_p, sched_src).unwrap();
         let emit = Command::new(erminea_bin())
             .args(["emit-host-c"])
@@ -2010,9 +2036,9 @@ fn range_break_continue_out_probe_check_and_mcp_extensions() {
 
     // Fix companion schedule, format via MCP `erminea_fmt`, and run `erminea_check` on directory
     fs::write(&comp_sched, "(host_schedule good_ext_soa (layout Grid (mode soa)))\n").unwrap();
-    let spec_s = good_spec.to_string_lossy().into_owned();
-    let sched_s = comp_sched.to_string_lossy().into_owned();
-    let dir_s = check_dir.to_string_lossy().into_owned();
+    let spec_s = json_path(&good_spec);
+    let sched_s = json_path(&comp_sched);
+    let dir_s = json_path(&check_dir);
     let mcp_reqs = [
         format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"erminea_fmt","arguments":{{"paths":["{spec_s}","{sched_s}"]}}}}}}"#
@@ -2121,7 +2147,7 @@ fn range_break_continue_out_probe_check_and_mcp_extensions() {
         .arg(&ext_hdr)
         .args([
             "--build-cmd",
-            "true",
+            "echo build_ok",
             "--bench-cmd",
             "echo lat_us=nan",
             "--metric",
@@ -2143,7 +2169,7 @@ fn range_break_continue_out_probe_check_and_mcp_extensions() {
         .arg(&ext_hdr)
         .args([
             "--build-cmd",
-            "true",
+            "echo build_ok",
             "--bench-cmd",
             "echo lat_us=1.25",
             "--metric",
@@ -2168,9 +2194,9 @@ fn range_break_continue_out_probe_check_and_mcp_extensions() {
     );
     assert!(ext_json.get("winner").and_then(JsonValue::as_str).is_some());
 
-    let ext_hdr_s = ext_hdr.to_string_lossy().into_owned();
+    let ext_hdr_s = json_path(&ext_hdr);
     let mcp_metric_req = format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"erminea_autotune_host","arguments":{{"spec_path":"{spec_s}","header_out":"{ext_hdr_s}","build_cmd":"true","bench_cmd":"echo lat_us=1.5","metric":["lat_us"],"trials":1,"no_loop_tune":true}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"erminea_autotune_host","arguments":{{"spec_path":"{spec_s}","header_out":"{ext_hdr_s}","build_cmd":"echo build_ok","bench_cmd":"echo lat_us=1.5","metric":["lat_us"],"trials":1,"no_loop_tune":true}}}}}}"#
     );
     let mut mcp_metric_out = Vec::new();
     erminea_cli::mcp::handle_mcp_stream_with_options(
@@ -2206,7 +2232,7 @@ fn range_break_continue_out_probe_check_and_mcp_extensions() {
     );
 
     let c_driver = tmp.path().join("driver.c");
-    let bin_driver = tmp.path().join("driver_bin");
+    let bin_driver = exe_path(tmp.path(), "driver_bin");
     fs::write(
         &c_driver,
         r#"
@@ -2242,15 +2268,18 @@ int main(void) {
     )
     .unwrap();
     let cc = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fsanitize=address,undefined",
-            "-I",
-        ])
+        .args(filter_cc_flags(
+            "clang",
+            &[
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+            ],
+        ))
+        .arg("-I")
         .arg(tmp.path())
         .arg(&c_driver)
         .arg("-o")
@@ -2358,7 +2387,7 @@ fn host_proc_try_wrappers_fail_closed_under_asan_ubsan() {
     );
 
     let c_driver = tmp.path().join("try_driver.c");
-    let bin_driver = tmp.path().join("try_driver");
+    let bin_driver = exe_path(tmp.path(), "try_driver");
     fs::write(
         &c_driver,
         r#"
@@ -2409,17 +2438,20 @@ int main(void) {
     .unwrap();
 
     let cc = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wpedantic",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=all",
-            "-I",
-        ])
+        .args(filter_cc_flags(
+            "clang",
+            &[
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wpedantic",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+            ],
+        ))
+        .arg("-I")
         .arg(tmp.path())
         .arg(&c_driver)
         .arg("-o")
@@ -2516,7 +2548,7 @@ fn ctrl_c11_holds_fallback_reenter_preempt_watch_key_and_trace_asan_ubsan() {
     assert_eq!(ej.get("verification").and_then(JsonValue::as_str), Some("structural_static"));
 
     let driver = tmp.path().join("driver.c");
-    let bin = tmp.path().join("driver");
+    let bin = exe_path(tmp.path(), "driver");
     fs::write(
         &driver,
         r#"
@@ -2647,18 +2679,21 @@ int main(void) {
     .unwrap();
 
     let cc = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wswitch",
-            "-Wpedantic",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=all",
-            "-I",
-        ])
+        .args(filter_cc_flags(
+            "clang",
+            &[
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wswitch",
+                "-Wpedantic",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+            ],
+        ))
+        .arg("-I")
         .arg(tmp.path())
         .arg(&driver)
         .arg("-o")
@@ -2715,7 +2750,7 @@ fn emit_host_c_and_wasm_i64_f64_under_ubsan() {
     let hdr_path = tmp.path().join("wide_num.h");
     let wasm_path = tmp.path().join("wide_num.wasm");
     let driver = tmp.path().join("driver.c");
-    let bin = tmp.path().join("driver");
+    let bin = exe_path(tmp.path(), "driver");
 
     fs::write(
         &spec_path,
@@ -2813,17 +2848,20 @@ int main(void) {
     .unwrap();
 
     let cc = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wpedantic",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=all",
-            "-I",
-        ])
+        .args(filter_cc_flags(
+            "clang",
+            &[
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wpedantic",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+            ],
+        ))
+        .arg("-I")
         .arg(tmp.path())
         .arg(&driver)
         .arg("-o")
@@ -2846,7 +2884,7 @@ int main(void) {
     let scalar_spec = tmp.path().join("wide_scalar.spec.ermn");
     let scalar_hdr = tmp.path().join("wide_scalar.h");
     let scalar_drv = tmp.path().join("scalar_drv.c");
-    let scalar_bin = tmp.path().join("scalar_drv");
+    let scalar_bin = exe_path(tmp.path(), "scalar_drv");
     fs::write(
         &scalar_spec,
         r#"
@@ -2889,17 +2927,20 @@ int main(void) {
     )
     .unwrap();
     let cc_sc = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wpedantic",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=all",
-            "-I",
-        ])
+        .args(filter_cc_flags(
+            "clang",
+            &[
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wpedantic",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+            ],
+        ))
+        .arg("-I")
         .arg(tmp.path())
         .arg(&scalar_drv)
         .arg("-o")
@@ -2915,24 +2956,28 @@ int main(void) {
     assert!(run_sc.status.success());
 
     /* Verify freestanding wasm32 compilation with 0 imports */
-    let emit_w = Command::new(erminea_bin())
-        .args(["emit-host-wasm"])
-        .arg(&spec_path)
-        .arg(&wasm_path)
-        .arg("--json")
-        .output()
-        .expect("run emit-host-wasm");
-    assert!(
-        emit_w.status.success(),
-        "emit-host-wasm failed for i64/f64:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&emit_w.stdout),
-        String::from_utf8_lossy(&emit_w.stderr)
-    );
-    let wasm_bytes = fs::read(&wasm_path).expect("read wide_num.wasm");
-    assert!(
-        !wasm_has_import_section(&wasm_bytes),
-        "wide_num.wasm must have zero imports"
-    );
+    if clang_supports_wasm32() {
+        let emit_w = Command::new(erminea_bin())
+            .args(["emit-host-wasm"])
+            .arg(&spec_path)
+            .arg(&wasm_path)
+            .arg("--json")
+            .output()
+            .expect("run emit-host-wasm");
+        assert!(
+            emit_w.status.success(),
+            "emit-host-wasm failed for i64/f64:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&emit_w.stdout),
+            String::from_utf8_lossy(&emit_w.stderr)
+        );
+        let wasm_bytes = fs::read(&wasm_path).expect("read wide_num.wasm");
+        assert!(
+            !wasm_has_import_section(&wasm_bytes),
+            "wide_num.wasm must have zero imports"
+        );
+    } else {
+        eprintln!("[SKIP] clang lacks wasm32 target support");
+    }
 }
 
 #[test]
@@ -2984,7 +3029,7 @@ fn init_embed_and_sync_manifest_end_to_end() {
         .arg(&embed_dir)
         .arg(&drv)
         .arg("-o")
-        .arg(embed_dir.join("drv"))
+        .arg(exe_path(&embed_dir, "drv"))
         .output()
         .expect("clang compile generated header");
     assert!(cc.status.success(), "clang failed:\n{}", String::from_utf8_lossy(&cc.stderr));
@@ -3119,11 +3164,11 @@ fn init_embed_and_sync_manifest_end_to_end() {
         .arg(&multi)
         .arg(&act_drv)
         .arg("-o")
-        .arg(multi.join("act_drv"))
+        .arg(exe_path(&multi, "act_drv"))
         .output()
         .expect("compile act_drv");
     assert!(act_cc.status.success(), "clang failed for act_mod.h:\n{}", String::from_utf8_lossy(&act_cc.stderr));
-    assert!(Command::new(multi.join("act_drv")).status().unwrap().success());
+    assert!(Command::new(exe_path(&multi, "act_drv")).status().unwrap().success());
 
     let multi_chk = Command::new(erminea_bin())
         .args(["sync", "--check"])
@@ -3144,11 +3189,11 @@ fn init_embed_and_sync_manifest_end_to_end() {
         "{}\n{}\n",
         format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_init\",\"arguments\":{{\"target_dir\":\"{}\",\"embed\":true,\"template\":\"stateless\",\"name\":\"mcp_pure\",\"sync\":true}}}}}}",
-            bundle_dir.to_string_lossy()
+            json_path(&bundle_dir)
         ),
         format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_sync\",\"arguments\":{{\"path\":\"{}\",\"check\":true}}}}}}",
-            bundle_dir.to_string_lossy()
+            json_path(&bundle_dir)
         ),
     );
     let mut mcp_out = Vec::new();
@@ -3160,33 +3205,37 @@ fn init_embed_and_sync_manifest_end_to_end() {
     );
     assert!(bundle_dir.join("generated/mcp_pure.h").is_file());
 
-    // Bundle template sync + --check
-    let bdir = tmp.path().join("kern_repo");
-    let binit = Command::new(erminea_bin())
-        .args(["init", "--embed", "--template", "bundle", "--name", "demo_kern", "--sync", "--json"])
-        .arg(&bdir)
-        .output()
-        .expect("bundle init --sync");
-    assert!(
-        binit.status.success(),
-        "bundle init --sync failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&binit.stdout),
-        String::from_utf8_lossy(&binit.stderr)
-    );
-    let bchk = Command::new(erminea_bin())
-        .args(["sync", "--check"])
-        .arg(&bdir)
-        .output()
-        .expect("bundle sync --check");
-    assert!(
-        bchk.status.success(),
-        "bundle sync --check failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&bchk.stdout),
-        String::from_utf8_lossy(&bchk.stderr)
-    );
-    assert!(bdir.join("generated/erminea_bundle/demo_kern_bundle.h").is_file());
-    assert!(bdir.join("web/erminea/demo_kern_simd128.wasm").is_file());
-    assert!(bdir.join("web/erminea/demo_kern_gpu.wgsl").is_file());
+    // Bundle template sync + --check (requires MLIR toolchain)
+    if erminea_ir::probe_mlir_toolchain().0.is_some() {
+        let bdir = tmp.path().join("kern_repo");
+        let binit = Command::new(erminea_bin())
+            .args(["init", "--embed", "--template", "bundle", "--name", "demo_kern", "--sync", "--json"])
+            .arg(&bdir)
+            .output()
+            .expect("bundle init --sync");
+        assert!(
+            binit.status.success(),
+            "bundle init --sync failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&binit.stdout),
+            String::from_utf8_lossy(&binit.stderr)
+        );
+        let bchk = Command::new(erminea_bin())
+            .args(["sync", "--check"])
+            .arg(&bdir)
+            .output()
+            .expect("bundle sync --check");
+        assert!(
+            bchk.status.success(),
+            "bundle sync --check failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&bchk.stdout),
+            String::from_utf8_lossy(&bchk.stderr)
+        );
+        assert!(bdir.join("generated/erminea_bundle/demo_kern_bundle.h").is_file());
+        assert!(bdir.join("web/erminea/demo_kern_simd128.wasm").is_file());
+        assert!(bdir.join("web/erminea/demo_kern_gpu.wgsl").is_file());
+    } else {
+        eprintln!("[SKIP] MLIR toolchain unavailable for bundle template sync test");
+    }
 }
 
 #[test]
@@ -3328,8 +3377,8 @@ fn experimental_lens_c11_cpp17_sanitizers_and_cli_mcp() {
     let mcp_hdr = tmp.path().join("generated/ermn_frame_mcp.h");
     let mcp_req = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"erminea_emit_lens_c\",\"arguments\":{{\"lens_path\":\"{}\",\"out_path\":\"{}\"}}}}}}\n",
-        lens_path.display(),
-        mcp_hdr.display()
+        json_path(&lens_path),
+        json_path(&mcp_hdr)
     );
     let mut mcp_child = Command::new(erminea_bin())
         .arg("mcp")
@@ -3351,7 +3400,7 @@ fn experimental_lens_c11_cpp17_sanitizers_and_cli_mcp() {
 
     // 6. C11 ASan/UBSan + -Wpedantic driver verifying PutGet, GetPut, canon idempotence, aliasing, NULL sizing, ERR_INVALID_VAL
     let c_driver = tmp.path().join("test_lens.c");
-    let c_bin = tmp.path().join("test_lens_c11");
+    let c_bin = exe_path(tmp.path(), "test_lens_c11");
     fs::write(
         &c_driver,
         r#"#include <assert.h>
@@ -3473,15 +3522,18 @@ int main(void) {
     )
     .unwrap();
     let cc = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wpedantic",
-            "-fsanitize=address,undefined",
-            "-I",
-        ])
+        .args(filter_cc_flags(
+            "clang",
+            &[
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wpedantic",
+                "-fsanitize=address,undefined",
+            ],
+        ))
+        .arg("-I")
         .arg(tmp.path().join("generated"))
         .arg(&c_driver)
         .arg("-o")
@@ -3502,7 +3554,7 @@ int main(void) {
 
     // 7. C++17 -fsanitize=address,undefined,enum check with out-of-range sparse enum value
     let cpp_driver = tmp.path().join("test_lens.cpp");
-    let cpp_bin = tmp.path().join("test_lens_cpp17");
+    let cpp_bin = exe_path(tmp.path(), "test_lens_cpp17");
     fs::write(
         &cpp_driver,
         r#"#include <cassert>
@@ -3530,14 +3582,17 @@ int main() {
     )
     .unwrap();
     let cxx = Command::new("clang++")
-        .args([
-            "-std=c++17",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fsanitize=address,undefined,enum",
-            "-I",
-        ])
+        .args(filter_cc_flags(
+            "clang++",
+            &[
+                "-std=c++17",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined,enum",
+            ],
+        ))
+        .arg("-I")
         .arg(tmp.path().join("generated"))
         .arg(&cpp_driver)
         .arg("-o")
@@ -3585,7 +3640,7 @@ int main() {
         String::from_utf8_lossy(&em_mark.stderr)
     );
     let mark_c = tmp.path().join("test_marked.c");
-    let mark_bin = tmp.path().join("test_marked_c11");
+    let mark_bin = exe_path(tmp.path(), "test_marked_c11");
     fs::write(
         &mark_c,
         r#"#include <assert.h>
@@ -3625,15 +3680,18 @@ int main(void) {
     )
     .unwrap();
     let mcc = Command::new("clang")
-        .args([
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wpedantic",
-            "-fsanitize=address,undefined",
-            "-I",
-        ])
+        .args(filter_cc_flags(
+            "clang",
+            &[
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wpedantic",
+                "-fsanitize=address,undefined",
+            ],
+        ))
+        .arg("-I")
         .arg(tmp.path().join("generated"))
         .arg(&mark_c)
         .arg("-o")
@@ -3876,7 +3934,7 @@ fn compiler_fixes_pure_congruence_bool_keywords_and_cxx17_headers() {
 
     // 6. Compile and run all 4 headers together as C++17 with ZERO -D workarounds.
     let cpp_path = tmp.path().join("all_cxx17.cpp");
-    let cpp_bin = tmp.path().join("all_cxx17");
+    let cpp_bin = exe_path(tmp.path(), "all_cxx17");
     fs::write(
         &cpp_path,
         r#"#include <cassert>
@@ -3932,14 +3990,17 @@ int main() {
     .unwrap();
 
     let cxx = Command::new("clang++")
-        .args([
-            "-std=c++17",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fsanitize=address,undefined,enum",
-            "-I",
-        ])
+        .args(filter_cc_flags(
+            "clang++",
+            &[
+                "-std=c++17",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined,enum",
+            ],
+        ))
+        .arg("-I")
         .arg(tmp.path())
         .arg(&cpp_path)
         .arg("-o")
@@ -4212,17 +4273,19 @@ int main(void) {
         ("clang", "-std=c11", &[][..]),
         ("clang++", "-std=c++17", &["-x", "c++"][..]),
     ] {
-        let bin = tmp.path().join(format!("test_tlv_{cc}"));
+        let bin = exe_path(tmp.path(), &format!("test_tlv_{cc}"));
         let mut cmd = Command::new(cc);
-        cmd.args([
-            std_flag,
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fsanitize=address,undefined",
-            "-I",
-            tmp.path().to_str().unwrap(),
-        ]);
+        cmd.args(filter_cc_flags(
+            cc,
+            &[
+                std_flag,
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+            ],
+        ));
+        cmd.args(["-I", tmp.path().to_str().unwrap()]);
         cmd.args(lang_args);
         cmd.args([test_c.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
         let comp = cmd.output().expect("compile tlv test");

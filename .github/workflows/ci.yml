@@ -10,9 +10,31 @@ env:
   RUSTFLAGS: "-D warnings"
   BITWUZLA_VERSION: "0.11.1"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux
+            os: ubuntu-latest
+            bw_asset: Bitwuzla-Linux-x86_64-static.zip
+            bw_sha256: d826fd0ea337f30f988657b44ce3e4867fc81f093f54c8b92178093fad3b4cbb
+          - label: macOS
+            os: macos-15
+            bw_asset: Bitwuzla-macOS-arm64-static.zip
+            bw_sha256: 3fd4d94b30c1bfd0b61a735519b1d4a10af9991c2270424f19d7240085eaf4de
+          - label: Windows
+            os: windows-latest
+            bw_asset: Bitwuzla-Win64-x86_64-static.zip
+            bw_sha256: 09f3ba3303907e3e2d9745de93f0f1539daf5dc4fb9d58acbf66698de000578e
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,10 +42,22 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install clang
+      - name: Install clang (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang ca-certificates curl tar unzip xz-utils
+
+      - name: Add LLVM clang to PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          } else {
+            choco install llvm -y --no-progress
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
 
       - name: Cache Cargo registry and target
         uses: actions/cache@v4
@@ -40,24 +74,74 @@ jobs:
         id: bitwuzla-cache
         uses: actions/cache@v4
         with:
-          path: ~/.local/bin/bitwuzla
-          key: bitwuzla-linux-x86_64-${{ env.BITWUZLA_VERSION }}
+          path: ~/.local/bin
+          key: bitwuzla-${{ runner.os }}-${{ matrix.bw_asset }}-${{ env.BITWUZLA_VERSION }}
 
-      - name: Download static Bitwuzla
-        if: steps.bitwuzla-cache.outputs.cache-hit != 'true'
+      - name: Download static Bitwuzla (Unix)
+        if: runner.os != 'Windows' && steps.bitwuzla-cache.outputs.cache-hit != 'true'
+        shell: bash
         run: |
-          mkdir -p ~/.local/bin /tmp/bw
-          curl -fsSL "https://github.com/bitwuzla/bitwuzla/releases/download/${BITWUZLA_VERSION}/Bitwuzla-Linux-x86_64-static.zip" -o /tmp/bw/bw.zip
-          echo "d826fd0ea337f30f988657b44ce3e4867fc81f093f54c8b92178093fad3b4cbb  /tmp/bw/bw.zip" | sha256sum -c -
-          unzip -q /tmp/bw/bw.zip -d /tmp/bw
-          install -m 0755 /tmp/bw/Bitwuzla-Linux-x86_64-static/bin/bitwuzla ~/.local/bin/bitwuzla
-          rm -rf /tmp/bw
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL "https://github.com/bitwuzla/bitwuzla/releases/download/${BITWUZLA_VERSION}/${{ matrix.bw_asset }}" -o "$tmp_dir/bw.zip"
+          echo "${{ matrix.bw_sha256 }}  $tmp_dir/bw.zip" | shasum -a 256 -c -
+          unzip -q "$tmp_dir/bw.zip" -d "$tmp_dir/out"
+          bw_bin="$(find "$tmp_dir/out" -type f -name bitwuzla | head -n 1)"
+          if [[ -z "$bw_bin" ]]; then
+            echo "bitwuzla binary not found in archive" >&2
+            exit 1
+          fi
+          install -m 0755 "$bw_bin" "$HOME/.local/bin/bitwuzla"
 
-      - name: Add Bitwuzla to PATH and verify toolchain
+      - name: Download static Bitwuzla (Windows)
+        if: runner.os == 'Windows' && steps.bitwuzla-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $localBin = Join-Path $HOME ".local\bin"
+          New-Item -ItemType Directory -Force -Path $localBin | Out-Null
+          $tmpDir = Join-Path $env:RUNNER_TEMP "bw_dl"
+          Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $zip = Join-Path $tmpDir "bw.zip"
+          Invoke-WebRequest -Uri "https://github.com/bitwuzla/bitwuzla/releases/download/$env:BITWUZLA_VERSION/${{ matrix.bw_asset }}" -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne "${{ matrix.bw_sha256 }}") {
+            throw "SHA-256 mismatch: expected ${{ matrix.bw_sha256 }}, got $actual"
+          }
+          Expand-Archive -Path $zip -DestinationPath (Join-Path $tmpDir "out") -Force
+          $bwExe = Get-ChildItem -Path (Join-Path $tmpDir "out") -Recurse -Filter "bitwuzla.exe" | Select-Object -First 1
+          if (-not $bwExe) {
+            throw "bitwuzla.exe not found in archive"
+          }
+          Copy-Item -Path $bwExe.FullName -Destination (Join-Path $localBin "bitwuzla.exe") -Force
+          Remove-Item -Recurse -Force $tmpDir
+
+      - name: Add Bitwuzla to PATH and verify toolchain (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          ~/.local/bin/bitwuzla --version
+          "$HOME/.local/bin/bitwuzla" --version
           clang --version
+          clang++ --version
 
-      - name: Run workspace test suite (including UBSan/TSan/wasm/mcp/probe/fmt)
+      - name: Add Bitwuzla to PATH and verify toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $localBin = Join-Path $HOME ".local\bin"
+          $localBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $localBin "bitwuzla.exe") --version
+          clang --version
+          clang++ --version
+
+      - name: Run workspace test suite
         run: cargo test --workspace
+
+      - name: Build release binary and check examples
+        run: |
+          cargo build --release
+          cargo run --release -p erminea-cli -- check examples --fmt-check

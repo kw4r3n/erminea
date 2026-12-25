@@ -1347,7 +1347,11 @@ fn sync_bundle(
         cmd.args(["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-O3"]);
         if let Some(arch) = cpu_arch {
             if !has_arch_override(&hso.cflags) {
-                cmd.arg(format!("-march={arch}"));
+                if arch == "native" && cfg!(target_arch = "aarch64") {
+                    cmd.arg("-mcpu=native");
+                } else {
+                    cmd.arg(format!("-march={arch}"));
+                }
             }
         }
         cmd.args(["-fPIC", "-shared", "-Wall", "-Wextra", "-Werror"]);
@@ -1362,7 +1366,10 @@ fn sync_bundle(
             cmd.arg(resolve_rel(base_dir, src));
         }
         cmd.arg(tmp_dir.0.join(format!("{stem}_cpu.o")));
-        cmd.args(["-lpthread", "-ldl", "-lm", "-o"]);
+        if cfg!(not(windows)) {
+            cmd.args(["-lpthread", "-ldl", "-lm"]);
+        }
+        cmd.arg("-o");
         cmd.arg(&tmp_so.0);
         let output = cmd
             .output()

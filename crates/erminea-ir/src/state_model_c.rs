@@ -1214,7 +1214,7 @@ int main(void) {{
             bfs.reachable_states, bfs.transitions_checked
         );
         let c_path = dir.join("driver.c");
-        let bin_path = dir.join("driver");
+        let bin_path = dir.join(format!("driver{}", std::env::consts::EXE_SUFFIX));
         fs::write(&c_path, driver).expect("write driver");
         let status = Command::new("clang")
             .args([

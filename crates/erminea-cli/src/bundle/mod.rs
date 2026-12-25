@@ -116,7 +116,10 @@ pub fn run_emit_bundle_cmd(args: &[String]) -> i32 {
     }
 
     let mut spec_path_opt: Option<&str> = None;
-    let mut out_dir_str = "/tmp/erminea_bundle".to_string();
+    let mut out_dir_str = std::env::temp_dir()
+        .join("erminea_bundle")
+        .to_string_lossy()
+        .into_owned();
     let mut sweep_caps = vec![64usize, 256, 1024, 4096];
     let mut locked_assumed: Option<Vec<String>> = None;
     let mut cpu_arch: Option<String> = Some("native".to_string());

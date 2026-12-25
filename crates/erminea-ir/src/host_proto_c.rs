@@ -389,7 +389,7 @@ fn emit_single_owner_table_and_passes(
         out.push_str("    memset(t, 0, sizeof(*t));\n}\n\n");
 
         let _ = writeln!(out, "static inline void {fn_prefix}_free({tname} *t) {{");
-        out.push_str("    if (!t) return;\n    free(t->_priv_arena);\n    memset(t, 0, sizeof(*t));\n}\n\n");
+        out.push_str("    if (!t) return;\n    erminea_aligned_free(t->_priv_arena);\n    memset(t, 0, sizeof(*t));\n}\n\n");
 
         let _ = writeln!(
             out,
@@ -421,7 +421,7 @@ fn emit_single_owner_table_and_passes(
                 );
                 let _ = writeln!(
                     out,
-                    "    void *mem = aligned_alloc({max_align}u, total_bytes ? total_bytes : {max_align}u);"
+                    "    void *mem = erminea_aligned_alloc({max_align}u, total_bytes ? total_bytes : {max_align}u);"
                 );
                 out.push_str("    if (!mem) return false;\n");
                 out.push_str("    memset(mem, 0, total_bytes);\n");
@@ -429,7 +429,7 @@ fn emit_single_owner_table_and_passes(
                     out,
                     "    if (t->_priv_rows && t->cap > 0u) memcpy(mem, t->_priv_rows, (size_t)t->cap * sizeof({tname}_AosRow));"
                 );
-                out.push_str("    free(t->_priv_arena);\n");
+                out.push_str("    erminea_aligned_free(t->_priv_arena);\n");
                 out.push_str("    t->_priv_arena = mem;\n");
                 let _ = writeln!(out, "    t->_priv_rows = ({tname}_AosRow *)mem;");
                 out.push_str("    t->cap = min_cap;\n    return true;\n}\n\n");
@@ -461,7 +461,7 @@ fn emit_single_owner_table_and_passes(
                 }
                 let _ = writeln!(
                     out,
-                    "    void *mem = aligned_alloc({max_align}u, total_bytes ? total_bytes : {max_align}u);"
+                    "    void *mem = erminea_aligned_alloc({max_align}u, total_bytes ? total_bytes : {max_align}u);"
                 );
                 out.push_str("    if (!mem) return false;\n");
                 out.push_str("    memset(mem, 0, total_bytes);\n");
@@ -506,7 +506,7 @@ fn emit_single_owner_table_and_passes(
                         }
                     }
                 }
-                out.push_str("    free(t->_priv_arena);\n");
+                out.push_str("    erminea_aligned_free(t->_priv_arena);\n");
                 out.push_str("    t->_priv_arena = mem;\n");
                 for f in &tbl.fields {
                     let _ = writeln!(out, "    t->_priv_col_{} = next_{};", f.name, f.name);
@@ -554,7 +554,7 @@ fn emit_single_owner_table_and_passes(
                 }
                 let _ = writeln!(
                     out,
-                    "    void *mem = aligned_alloc({max_align}u, total_bytes ? total_bytes : {max_align}u);"
+                    "    void *mem = erminea_aligned_alloc({max_align}u, total_bytes ? total_bytes : {max_align}u);"
                 );
                 out.push_str("    if (!mem) return false;\n");
                 out.push_str("    memset(mem, 0, total_bytes);\n");
@@ -614,7 +614,7 @@ fn emit_single_owner_table_and_passes(
                         );
                     }
                 }
-                out.push_str("    free(t->_priv_arena);\n");
+                out.push_str("    erminea_aligned_free(t->_priv_arena);\n");
                 out.push_str("    t->_priv_arena = mem;\n");
                 for g in gs {
                     if g.fields.len() == 1 {
@@ -710,9 +710,31 @@ fn emit_c11_header_preamble(
     out.push_str("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n");
     if stdlib {
         out.push_str("#include <stdlib.h>\n");
+        out.push_str("#ifdef _WIN32\n#include <malloc.h>\n#endif\n");
     }
     out.push_str("#include <string.h>\n\n");
     emit_cxx_compat_open(out, true);
+    if stdlib {
+        out.push_str(
+            "#ifndef ERMINEA_HOST_ALIGNED_ALLOC_DEFINED\n\
+             #define ERMINEA_HOST_ALIGNED_ALLOC_DEFINED\n\
+             static inline void *erminea_aligned_alloc(size_t align, size_t size) {\n\
+             #ifdef _WIN32\n\
+                 return _aligned_malloc(size, align);\n\
+             #else\n\
+                 return aligned_alloc(align, size);\n\
+             #endif\n\
+             }\n\
+             static inline void erminea_aligned_free(void *ptr) {\n\
+             #ifdef _WIN32\n\
+                 _aligned_free(ptr);\n\
+             #else\n\
+                 free(ptr);\n\
+             #endif\n\
+             }\n\
+             #endif\n\n",
+        );
+    }
 }
 
 fn emit_field_c_assert_guard(
