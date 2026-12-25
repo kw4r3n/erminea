@@ -1270,7 +1270,8 @@ int main(int argc, char **argv) {
         .expect("compile stateful null-req C11 harness");
     assert!(
         cc.status.success(),
-        "clang stateful null-req harness failed:\n{}",
+        "clang stateful null-req harness failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&cc.stdout),
         String::from_utf8_lossy(&cc.stderr)
     );
 

@@ -603,7 +603,7 @@ fn run_smtlib2_uncached(
     let tmo = env::var("ERMINEA_SMT_TIMEOUT_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(5000);
+        .unwrap_or(30_000);
     if is_bw {
         cmd.arg(format!("--time-limit={tmo}"));
     } else {

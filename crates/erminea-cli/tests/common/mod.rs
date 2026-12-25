@@ -117,9 +117,18 @@ fn compiler_supports_sanitizer_flag(compiler: &str, flag: &str) -> bool {
         "probe.c"
     });
     let bin = exe_path(tmp.path(), "probe");
-    let ok = fs::write(&src, "int main(void) { return 0; }\n").is_ok()
+    let ok = fs::write(
+        &src,
+        "int main(int argc, char **argv) { (void)argv; int x = argc + 1; return x > 0 ? 0 : 1; }\n",
+    )
+    .is_ok()
         && Command::new(compiler)
-            .args([flag, "-fno-sanitize-recover=all"])
+            .args([
+                "-O0",
+                "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+                flag,
+                "-fno-sanitize-recover=all",
+            ])
             .arg(&src)
             .arg("-o")
             .arg(&bin)
@@ -150,7 +159,7 @@ pub fn filter_cc_flags<'a>(compiler: &str, flags: &[&'a str]) -> Vec<&'a str> {
             .iter()
             .filter(|f| f.starts_with("-fsanitize="))
             .all(|f| compiler_supports_sanitizer_flag(compiler, f));
-        flags
+        let mut out: Vec<&'a str> = flags
             .iter()
             .copied()
             .filter(|f| {
@@ -164,7 +173,9 @@ pub fn filter_cc_flags<'a>(compiler: &str, flags: &[&'a str]) -> Vec<&'a str> {
                 }
                 true
             })
-            .collect()
+            .collect();
+        out.push("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH");
+        out
     }
 }
 
