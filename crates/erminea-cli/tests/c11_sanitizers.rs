@@ -403,6 +403,10 @@ fn tsan_async_dma_ring_aos_and_soa_stress_is_race_free() {
 
 #[test]
 fn emit_host_wasm_produces_valid_wasm_and_loader() {
+    if !clang_supports_wasm32() {
+        eprintln!("[SKIP] clang lacks wasm32 target support");
+        return;
+    }
     let tmp = TempDir::new("erminea_host_wasm");
     let spec_path = tmp.path().join("wasm_demo.spec.ermn");
     let sched_path = tmp.path().join("wasm_demo.sched.ermn");
