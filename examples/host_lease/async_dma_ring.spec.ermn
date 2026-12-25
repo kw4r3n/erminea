@@ -3,16 +3,17 @@
 ;; Pointer-free logical table + Thread capabilities + FFI raw-pointer `(lease ...)` with epoch guard.
 
 (host_spec async_dma_ring
-  (table PacketSlots (cap 4096)
-    (field seq_id     u64 (class hot))
-    (field frame_len  u32 (class hot))
-    (field flags      u32 (class hot))
-    (field pcm_buf    (array f32 1024) (align 64) (class cold)))
+  (table PacketSlots
+    (cap 4096)
+    (field seq_id u64 (class hot))
+    (field frame_len u32 (class hot))
+    (field flags u32 (class hot))
+    (field pcm_buf (array f32 1024) (align 64) (class cold)))
 
-  (context ctrl_ui   (allow alloc lock syscall))
+  (context ctrl_ui (allow alloc lock syscall))
   (context io_worker (allow alloc syscall))
-  (context os_dma    (allow syscall))
-  (context audio_rt  (forbid alloc lock syscall))
+  (context os_dma (allow syscall))
+  (context audio_rt (forbid alloc lock syscall))
 
   (protocol slot_lifecycle
     (target PacketSlots)
@@ -37,10 +38,7 @@
       (pin pcm_buf frame_len)
       (c_abi "os_async_dma_submit"))
 
-    (step complete_dma
-      (ctx os_dma)
-      (from InFlightDMA)
-      (to Ready))
+    (step complete_dma (ctx os_dma) (from InFlightDMA) (to Ready))
 
     (step acquire_rt
       (ctx audio_rt)
@@ -50,12 +48,7 @@
       (stale_to Free)
       (read seq_id frame_len flags pcm_buf))
 
-    (step release_rt
-      (ctx audio_rt)
-      (from Consuming)
-      (to Free))
+    (step release_rt (ctx audio_rt) (from Consuming) (to Free))
 
-    (invariant no_stale_consume
-      (forbid_state_epoch_mismatch Consuming))
-    (invariant pin_exclusive_while_inflight
-      (forbid_access_in_state InFlightDMA pcm_buf))))
+    (invariant no_stale_consume (forbid_state_epoch_mismatch Consuming))
+    (invariant pin_exclusive_while_inflight (forbid_access_in_state InFlightDMA pcm_buf))))

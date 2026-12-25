@@ -1,2 +1,3 @@
 (host_schedule wire_codec_writer_soa
-  (layout TxChannelStats (mode soa)))
+  (layout TxChannelStats
+    (mode soa)))

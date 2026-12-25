@@ -5,12 +5,12 @@
   (table Voices
     (key id VoiceId)
     (capacity 256)
-    (col phase      f32 (range 0.0 1.0))
-    (col phase_inc  f32 (range 0.0005 0.04))
-    (col env        f32 (range 0.0 1.0))
-    (col decay      f32 (range 0.995 0.9999))
-    (col note       u8)
-    (col stage      Stage)
+    (col phase f32 (range 0.0 1.0))
+    (col phase_inc f32 (range 0.0005 0.04))
+    (col env f32 (range 0.0 1.0))
+    (col decay f32 (range 0.995 0.9999))
+    (col note u8)
+    (col stage Stage)
     (col started_at u64))
 
   (kernel render_step
@@ -24,5 +24,4 @@
     (slots 2)
     (max_epoch 2)
     (epoch_guard true)
-    (never (and (= mixed_slot_epoch stale)
-                (!= mixed_slot_epoch active_epoch)))))
+    (never (and (= mixed_slot_epoch stale) (!= mixed_slot_epoch active_epoch)))))

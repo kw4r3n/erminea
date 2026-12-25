@@ -6,8 +6,8 @@
   (binds_spec poly_synth)
 
   (layout Voices
-    (hot  (gpu_tiled (workgroup 64) (tile_items 64)) (cols phase phase_inc env decay))
-    (cold (soa       (align 64))                     (cols note stage started_at)))
+    (hot (gpu_tiled (workgroup 64) (tile_items 64)) (cols phase phase_inc env decay))
+    (cold (soa (align 64)) (cols note stage started_at)))
 
   (kernel_schedule render_step
     (target gpu "spirv1.6-vulkan1.3")

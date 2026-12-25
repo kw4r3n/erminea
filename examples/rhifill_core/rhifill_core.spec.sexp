@@ -13,7 +13,6 @@
 ;;      sustained 3,000ms work / 1,500ms idle notification FSM (`d29c6b7`), last-pane `session.json`
 ;;      freeze guard (`f952019`), and mouse button grab hygiene (`95dc308`)
 
-
 (spec rhifill_core
   (include "spec/01_schema.sexp")
   (include "spec/02_invariants.sexp")

@@ -1,2 +1,3 @@
 (host_schedule async_dma_ring_aos
-  (layout PacketSlots (mode aos)))
+  (layout PacketSlots
+    (mode aos)))

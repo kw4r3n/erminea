@@ -5,7 +5,7 @@
   (binds_spec event_telemetry_sla)
 
   (layout Streams
-    (hot  (aosoa (lanes 16) (align 64)) (cols flags status streak latency_ms latency_ewma))
+    (hot (aosoa (lanes 16) (align 64)) (cols flags status streak latency_ms latency_ewma))
     (cold (soa (align 64)) (cols route_symbol)))
 
   (kernel_schedule step_sla_window

@@ -1,2 +1,3 @@
 (host_schedule async_dma_ring_soa
-  (layout PacketSlots (mode soa)))
+  (layout PacketSlots
+    (mode soa)))

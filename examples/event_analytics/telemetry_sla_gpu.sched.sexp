@@ -5,7 +5,9 @@
   (binds_spec event_telemetry_sla)
 
   (layout Streams
-    (hot  (gpu_tiled (workgroup 32) (tile_items 32)) (cols flags status streak latency_ms latency_ewma))
+    (hot
+      (gpu_tiled (workgroup 32) (tile_items 32))
+      (cols flags status streak latency_ms latency_ewma))
     (cold (soa (align 64)) (cols route_symbol)))
 
   (kernel_schedule step_sla_window

@@ -5,7 +5,17 @@
   (binds_spec ui_flex_box_layout)
 
   (layout Boxes
-    (hot  (gpu_tiled (workgroup 256) (tile_items 256)) (cols style_flags min_w max_w flex_grow parent_slack computed_w computed_h computed_x visible_ids))
+    (hot
+      (gpu_tiled (workgroup 256) (tile_items 256))
+      (cols style_flags
+        min_w
+        max_w
+        flex_grow
+        parent_slack
+        computed_w
+        computed_h
+        computed_x
+        visible_ids))
     (cold (soa (align 64)) (cols dom_tag)))
 
   (kernel_schedule relax_flex_boxes

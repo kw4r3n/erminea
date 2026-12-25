@@ -5,7 +5,7 @@
   (binds_spec event_telemetry_count)
 
   (layout Streams
-    (hot  (gpu_tiled (workgroup 32) (tile_items 32)) (cols flags status streak latency_ms))
+    (hot (gpu_tiled (workgroup 32) (tile_items 32)) (cols flags status streak latency_ms))
     (cold (soa (align 64)) (cols route_symbol)))
 
   (kernel_schedule count_prod_incidents

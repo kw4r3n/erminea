@@ -5,7 +5,7 @@
   (binds_spec poly_synth)
 
   (layout Voices
-    (hot  (gpu_tiled (workgroup 32) (tile_items 32)) (cols phase phase_inc env decay))
+    (hot (gpu_tiled (workgroup 32) (tile_items 32)) (cols phase phase_inc env decay))
     (cold (soa (align 64)) (cols note stage started_at)))
 
   (kernel_schedule render_step

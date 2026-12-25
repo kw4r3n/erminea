@@ -5,11 +5,26 @@
   (binds_spec rhifill_core)
 
   (layout PaneSlots
-    (hot  (gpu_tiled (workgroup 32) (tile_items 32))
-          (cols slot_flags agent_state pane_width_px pulse_alpha))
-    (cold (soa (align 64))
-          (cols pane_height_px tab_id busy_ms idle_ms pane_x_px pane_y_px min_w_px min_h_px
-                node_kind tree_sync parent_node child_first child_second split_ratio_q8 pty_tag)))
+    (hot
+      (gpu_tiled (workgroup 32) (tile_items 32))
+      (cols slot_flags agent_state pane_width_px pulse_alpha))
+    (cold
+      (soa (align 64))
+      (cols pane_height_px
+        tab_id
+        busy_ms
+        idle_ms
+        pane_x_px
+        pane_y_px
+        min_w_px
+        min_h_px
+        node_kind
+        tree_sync
+        parent_node
+        child_first
+        child_second
+        split_ratio_q8
+        pty_tag)))
 
   (kernel_schedule step_pane_motion_and_width
     (target gpu "spirv1.6-vulkan1.3")
